@@ -1,0 +1,617 @@
+"""A graph run handles one customer turn. PostgreSQL checkpoints the next allowed action."""
+
+import asyncio, json, logging, os, re, time
+from datetime import datetime, timedelta, timezone
+from typing import TypedDict
+import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from langgraph.graph import StateGraph, START, END
+from sqlalchemy import select
+from . import db as d
+from .commerce import status
+from .catalog import normalize, combine
+from .intent import Intent, model_intent, parse
+
+log = logging.getLogger(__name__)
+weather_cache = {}
+
+
+async def weather(city):
+    if os.getenv("WEATHER", "off") != "on":
+        return None
+    ts, value = weather_cache.get(city, (0, None))
+    if time.monotonic() - ts < 900 and ts:
+        return value
+    lat, lng = d.CENTRES[city]
+    try:
+        async with httpx.AsyncClient(timeout=2) as client:
+            res = await client.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={
+                    "latitude": lat,
+                    "longitude": lng,
+                    "current": "temperature_2m,precipitation",
+                },
+            )
+            current = res.json()["current"]
+            value = (
+                "rain"
+                if current["precipitation"] > 0
+                else "heat"
+                if current["temperature_2m"] >= 32
+                else "clear"
+            )
+            weather_cache[city] = (time.monotonic(), value)
+            return value
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        return None
+
+
+def rank(dish, prefs, favourites, hour, conditions):
+    name = dish["name"].lower()
+    score = dish["rating"] - 0.01 * dish["eta_minutes"]
+    reasons = []
+
+    def boost(pattern, label):
+        nonlocal score
+        if re.search(pattern, name):
+            score += 1
+            reasons.append(label)
+
+    if 5 <= hour < 11:
+        boost("dosa|idli|upma|paratha", "breakfast")
+    elif 11 <= hour < 16:
+        boost("rice|thali|salad|biryani", "lunch")
+    elif 16 <= hour < 19:
+        boost("puri|vada|chaat", "evening snack")
+    else:
+        boost("khichdi|biryani|paneer|dal", "dinner")
+    if conditions == "rain":
+        boost("vada|pav|khichdi", "rainy weather")
+    if conditions == "heat":
+        boost("salad|custard|rasmalai", "warm weather")
+    if prefs.get("enabled", True):
+        if dish["id"] in favourites:
+            score += 3
+            reasons.append("ordered before")
+        if prefs.get("cuisine") and prefs["cuisine"].lower() == dish["cuisine"].lower():
+            score += 2
+            reasons.append("favourite cuisine")
+        if (prefs.get("spice") == "mild" and dish["spice_level"] <= 2) or (
+            prefs.get("spice") == "spicy" and dish["spice_level"] >= 4
+        ):
+            score += 1
+            reasons.append("spice preference")
+    return score, reasons
+
+
+class Flow(TypedDict):
+    phase: str
+    result: dict
+
+
+def result(text, kind="answer", **data):
+    return {"result": {"text": text, "kind": kind, **data}}
+
+
+YES = {
+    "yes",
+    "yes please",
+    "confirm",
+    "confirm order",
+    "haan",
+    "ha",
+    "हाँ",
+    "हां",
+    "place it",
+    "yes confirm",
+    "yes place it",
+    "confirm again",
+}
+NO = {
+    "no",
+    "nope",
+    "stop",
+    "no thanks",
+    "nahi",
+    "nahin",
+    "don't place it",
+    "cancel checkout",
+}
+
+
+class Turn:
+    def __init__(self, client, user, text, memory, cart_id, request_id, notify, live):
+        self.client, self.user, self.text, self.mem = client, user, text, memory
+        self.s = text.lower().strip(" \n.!?,")
+        self.cart_id, self.request_id = cart_id, request_id
+        self.notify = notify
+        self.trace = []
+        self.usage = {}
+        self.live = live
+        self.scope = {"cart_id": cart_id} if cart_id else {}
+
+    async def tool(self, name, **args):
+        started = time.monotonic()
+        answer = await self.client.call_tool(
+            name, {k: v for k, v in args.items() if v is not None}
+        )
+        data = answer.structuredContent
+        if answer.isError or not data:
+            raise RuntimeError("Tool failed: " + name)
+        row = {
+            "name": name,
+            "ms": round(1000 * (time.monotonic() - started)),
+            "code": data.get("code") or "OK",
+        }
+        self.trace.append(row)
+        if self.notify:
+            await self.notify({"tool": row})
+        return data
+
+    async def route(self, state):
+        s = self.s
+        if s in YES or s in NO:
+            return {"phase": "approval"}
+        self.mem.pop("pending", None)
+        if s in (
+            "review",
+            "preview",
+            "preview order",
+            "checkout",
+            "place order",
+            "order now",
+            "keep one",
+            "review cart",
+        ):
+            return {"phase": "review"}
+        if s in ("cart", "view cart", "show cart", "show my cart"):
+            cart = await self.tool("view_cart", **self.scope)
+            return result(f"Your cart totals ₹{cart['total']}.", "cart", cart=cart)
+        if re.match(r"^(track|where is|cancel)( my| the)?( last)? order", s):
+            oid = self.mem.get("order")
+            if not oid:
+                with d.transaction(False) as db:
+                    oid = db.scalar(
+                        select(d.Order.id)
+                        .where(d.Order.owner == self.user.id)
+                        .order_by(d.Order.created.desc())
+                    )
+            if not oid:
+                return result("There’s no recent order to check.", "clarify")
+            receipt = await self.tool(
+                "cancel_order" if s.startswith("cancel") else "track_order",
+                order_id=oid,
+            )
+            if not receipt["ok"]:
+                return result(receipt["message"], "blocked")
+            return result(
+                "Order " + receipt["status"].lower().replace("_", " ") + ".",
+                "order",
+                order=receipt,
+            )
+        if s.startswith(("remember ", "forget ", "disable memory")):
+            with d.transaction() as db:
+                u = db.get(d.User, self.user.id)
+                prefs = {**u.preferences}
+                if s.startswith(("forget", "disable")):
+                    prefs = {"enabled": False}
+                else:
+                    prefs["enabled"] = True
+                    if "mild" in s:
+                        prefs["spice"] = "mild"
+                    elif "spicy" in s:
+                        prefs["spice"] = "spicy"
+                    else:
+                        match = next(
+                            (
+                                r["cuisine"]
+                                for r in d.REST.values()
+                                if r["cuisine"].lower() in s
+                            ),
+                            None,
+                        )
+                        if not match:
+                            return result(
+                                "Which cuisine or spice level should I remember?",
+                                "clarify",
+                            )
+                        prefs["cuisine"] = match
+                u.preferences = prefs
+            return result(
+                "Preferences updated. You can change these in your profile.", "memory"
+            )
+        if m := re.fullmatch(
+            r"(?:set|raise|change)(?: my| the)? (?:limit|budget)(?: to)? ₹?(\d{1,6})", s
+        ):
+            limit = int(m[1])
+            res = await self.tool(
+                "add_to_cart", operation="limit", new_limit=limit, **self.scope
+            )
+            if res["ok"]:
+                self.mem.setdefault("rules", {})["max_total"] = limit
+                return result(
+                    f"This order’s chat limit is ₹{limit}. Your saved budget is unchanged.",
+                    "cart",
+                    cart=res,
+                )
+            return result(res["message"], "blocked")
+        if re.fullmatch(r"(?:add |shared )?d\d{4}", s) or s in (
+            "add it",
+            "add one",
+            "first one",
+            "second one",
+            "third one",
+            "add the first one",
+            "add the second one",
+        ):
+            return {"phase": "choice"}
+        return {"phase": "discover"}
+
+    async def approval(self, state):
+        pending = self.mem.pop("pending", {})
+        if self.s in NO:
+            return result(
+                "Okay. I haven’t placed an order. Your cart is still here.", "declined"
+            )
+        if not pending:
+            return result(
+                "What would you like me to confirm? Let’s review the cart first.",
+                "clarify",
+            )
+        if pending["kind"] == "budget":
+            return await self.edit(pending["args"])
+        payload = pending["args"]
+        answer = await self.tool("place_order", **payload, request_id=self.request_id)
+        if answer.get("second_confirmation_id"):
+            self.mem["pending"] = {
+                "kind": "second",
+                "args": {
+                    **payload,
+                    "second_confirmation_id": answer["second_confirmation_id"],
+                },
+            }
+            return result(
+                f"This order is over ₹2,000. Confirm once more to place it for ₹{answer['total']}?",
+                "second",
+                total=answer["total"],
+            )
+        if not answer["ok"]:
+            return result(answer["message"], "blocked")
+        self.mem.clear()
+        self.mem["order"] = answer["order_id"]
+        return result(
+            f"Order placed for ₹{answer['total']}. I’ll show delivery updates here.",
+            "order",
+            order=answer,
+        )
+
+    async def review(self, state=None):
+        quote = await self.tool("preview_order", **self.scope)
+        if not quote["ok"]:
+            return result(quote["message"], "blocked")
+        self.mem["pending"] = {
+            "kind": "preview",
+            "args": {"confirmation_id": quote.pop("confirmation_id")},
+        }
+        return result(
+            f"{quote['restaurant']} · {quote['eta_minutes']} min · {quote['destination'].strip()}. Place this order for ₹{quote['total']}?",
+            "preview",
+            cart=quote,
+        )
+
+    async def edit(self, args):
+        data = await self.tool("add_to_cart", **args)
+        if data["ok"]:
+            if not data["host"] or not data["items"]:
+                return result("I updated the cart.", "cart", cart=data)
+            return await self.review()
+        if data.get("budget_challenge"):
+            self.mem["pending"] = {
+                "kind": "budget",
+                "args": {**args, "budget_approval": data["budget_challenge"]},
+            }
+            return result(
+                f"That would cost ₹{data['proposed_total']}, above ₹{data['limit']}. Raise the limit for this order only?",
+                "budget",
+            )
+        if data["code"] == "BUDGET":
+            return result(
+                f"That would cost ₹{data['proposed_total']}. I kept your cart unchanged. Should I find something within ₹{data['limit']}?",
+                "blocked",
+            )
+        return result(data["message"], "blocked")
+
+    async def choice(self, state):
+        s = self.s
+        if m := re.search(r"d\d{4}", s):
+            did = m[0].upper()
+        else:
+            idx = 1 if "second" in s else 2 if "third" in s else 0
+            if len(self.mem.get("options", [])) <= idx:
+                return result("Which dish would you like?", "clarify")
+            did = self.mem["options"][idx]
+        return await self.edit(
+            {
+                **self.scope,
+                "dish_id": did,
+                "quantity": self.mem.get("quantity", 1),
+                "constraints": self.mem.get("rules") or None,
+                "shared": s.startswith("shared "),
+            }
+        )
+
+    async def discover(self, state):
+        ai = await model_intent(self.text, self.usage) if self.live else Intent()
+        try:
+            ai = parse(self.text, ai)
+            avoid = normalize(ai.allergens)
+        except ValueError:
+            return result(
+                "Please clarify the quantity or allergen before I change your cart.",
+                "clarify",
+            )
+        rules = combine(
+            self.mem.get("rules", {}),
+            {
+                "diet": ai.diet,
+                "allergens": avoid,
+                "max_total": ai.spend,
+                "max_eta": ai.minutes,
+            },
+        )
+        self.mem["rules"] = rules
+        if ai.mode == "clarify":
+            return result("What cuisine or dish are you in the mood for?", "clarify")
+        cart = await self.tool("view_cart", **self.scope)
+        if not cart["ok"]:
+            return result(cart["message"], "blocked")
+        lines = [it for it in cart["items"] if it["mine"]]
+        if ai.mode in ("quantity", "swap") or self.s.startswith("remove"):
+            selected = [
+                x
+                for x in lines
+                if any(t in self.s.split() for t in x["name"].lower().split())
+            ]
+            if not selected:
+                selected = lines
+            if len(selected) != 1:
+                return result("Which item should I change?", "clarify")
+            line = selected[0]
+            if ai.mode != "swap":
+                return await self.edit(
+                    {
+                        **self.scope,
+                        "line_id": line["line_id"],
+                        "operation": "remove" if self.s.startswith("remove") else "set",
+                        "quantity": ai.quantity,
+                        "expected_revision": cart["revision"],
+                        "constraints": rules if cart["host"] else None,
+                    }
+                )
+        filters = {
+            "query": ai.query,
+            "diet": rules.get("diet"),
+            "allergens": rules.get("allergens"),
+            "max_eta": rules.get("max_eta"),
+            "max_price": rules.get("max_total"),
+            "min_spice": 4 if ai.spice == "spicy" else None,
+            "max_spice": 2 if ai.spice == "mild" else None,
+        }
+        if ai.mode == "swap":
+            old = d.DISH[line["dish_id"]]
+            if "less spicy" in self.s:
+                filters["max_spice"] = old["spice_level"] - 1
+            restaurants = [{"id": old["restaurant_id"]}]
+        else:
+            found = await self.tool(
+                "search_restaurants", **filters, cuisine=ai.cuisine or None
+            )
+            restaurants = found["restaurants"]
+        fav = set()
+        if self.user.preferences.get("enabled", True):
+            with d.transaction(False) as db:
+                for order in db.scalars(
+                    select(d.Order)
+                    .where(d.Order.owner == self.user.id)
+                    .order_by(d.Order.created.desc())
+                    .limit(12)
+                ):
+                    if status(order)["status"] == "DELIVERED":
+                        fav.update(
+                            it["dish_id"]
+                            for it in order.snapshot["items"]
+                            if it["mine"] and not it["shared"]
+                        )
+        if "usual" in self.s and not fav:
+            return result(
+                "I don’t have a previous favourite yet. What should we try?", "clarify"
+            )
+        hour = datetime.now(timezone(timedelta(hours=5.5))).hour
+        sky = await weather(self.user.profile["city"])
+        choices = []
+        restaurants.sort(
+            key=lambda r: (
+                not bool(fav.intersection(r.get("matching_dish_ids", []))),
+                r.get("cuisine") != self.user.preferences.get("cuisine"),
+                r.get("price", 0) > cart["budget"],
+            )
+        )
+        for r in restaurants[: (2 if ai.mode == "order" else 4)]:
+            menu = await self.tool(
+                "get_menu",
+                restaurant_id=r["id"],
+                **(
+                    filters
+                    if not ai.query
+                    or ai.query.lower() not in d.REST[r["id"]]["name"].lower()
+                    else {**filters, "query": ""}
+                ),
+            )
+            if not menu["ok"] or not menu["restaurant"]["is_open"]:
+                continue
+            for dish in menu["dishes"]:
+                if ai.mode == "swap" and dish["id"] == line["dish_id"]:
+                    continue
+                if "usual" in self.s and dish["id"] not in fav:
+                    continue
+                if (
+                    "two" in self.s
+                    and ai.quantity == 2
+                    and dish["price"] * 2 > rules.get("max_total", 10**9)
+                ):
+                    continue
+                entry = {
+                    **dish,
+                    "restaurant": menu["restaurant"]["name"],
+                    "cuisine": menu["restaurant"]["cuisine"],
+                }
+                score, why = rank(entry, self.user.preferences, fav, hour, sky)
+                within = dish["price"] * ai.quantity <= cart["budget"]
+                choices.append(
+                    {**entry, "score": score + (20 if within else 0), "why": why}
+                )
+        choices.sort(key=lambda x: (-x["score"], x["eta_minutes"], x["id"]))
+        if not choices:
+            self.mem.pop("options", None)
+            return result(
+                "I couldn’t find a matching option in your city under these restrictions. Would you like another dish?",
+                "no_match",
+            )
+        selected = []
+        seen = set()
+        for x in choices:
+            if x["name"] not in seen:
+                seen.add(x["name"])
+                selected.append(x)
+            if len(selected) == 3:
+                break
+        self.mem.update(options=[x["id"] for x in selected], quantity=ai.quantity)
+        pick = selected[0]
+        if ai.mode in ("order", "swap"):
+            args = {
+                **self.scope,
+                "dish_id": pick["id"],
+                "quantity": ai.quantity,
+                "expected_revision": cart["revision"],
+                "constraints": rules if cart["host"] else None,
+            }
+            if ai.mode == "swap":
+                args.update(
+                    operation="swap", line_id=line["line_id"], quantity=line["quantity"]
+                )
+            return await self.edit(args)
+        msg = (
+            "Yeh options kaise hain?"
+            if ai.language == "hi"
+            else "Here’s what I found. Which would you like?"
+        )
+        return result(msg, "options", options=selected, weather=sky)
+
+    async def run(self):
+        graph = StateGraph(Flow)
+        graph.add_node("route", self.route)
+        graph.add_edge(START, "route")
+        for name in ("approval", "choice", "review", "discover"):
+            graph.add_node(name, getattr(self, name))
+            graph.add_edge(name, END)
+        graph.add_conditional_edges("route", lambda v: v.get("phase", END))
+        final = await graph.compile().ainvoke({"result": {}})
+        return {**final["result"], "trace": self.trace, "usage": self.usage}
+
+
+async def conversation(
+    raw,
+    user,
+    text,
+    request_id,
+    cart_id=None,
+    app=None,
+    base="http://127.0.0.1:8000",
+    notify=None,
+    live=False,
+):
+    key = d.digest(user.id + "|" + str(cart_id))
+    with d.transaction() as db:
+        db.scalar(select(d.User).where(d.User.id == user.id).with_for_update())
+        chat = db.get(d.Chat, key)
+        if not chat:
+            chat = d.Chat(id=key, owner=user.id, state={}, busy=0, revision=0)
+            db.add(chat)
+        if chat.last_id == request_id:
+            return chat.reply
+        if chat.busy > d.now():
+            raise d.Problem("BUSY", "Finish the previous message first.")
+        chat.busy = d.now() + 90
+        chat.revision += 1
+        revision = chat.revision
+        memory = dict(chat.state)
+    reply = None
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app) if app else None,
+            headers={"Authorization": "Bearer " + raw},
+            timeout=25,
+        ) as http:
+            async with streamable_http_client(base + "/mcp", http_client=http) as (
+                rx,
+                tx,
+                _,
+            ):
+                async with ClientSession(rx, tx) as client:
+                    await client.initialize()
+                    turn = Turn(
+                        client, user, text, memory, cart_id, request_id, notify, live
+                    )
+                    reply = await turn.run()
+        return reply
+    finally:
+        with d.transaction() as db:
+            chat = db.scalar(select(d.Chat).where(d.Chat.id == key).with_for_update())
+            if revision == chat.revision:
+                chat.busy = 0
+                if reply:
+                    chat.state = memory
+                    chat.last_id = request_id
+                    chat.reply = reply
+
+
+async def stream(app, raw, user, text, request_id, cart_id):
+    queue = asyncio.Queue()
+
+    async def produce():
+        try:
+            reply = await conversation(
+                raw,
+                user,
+                text,
+                request_id,
+                cart_id,
+                app=app,
+                notify=queue.put,
+                live=bool(os.getenv("GENIE_MODEL") or os.getenv("DEEPSEEK_API_KEY")),
+            )
+            for word in reply["text"].split(" "):
+                await queue.put({"delta": word + " "})
+                await asyncio.sleep(0.018)
+            await queue.put({"done": reply})
+        except Exception as e:
+            log.error("Chat request failed", exc_info=True)
+            await queue.put(
+                {
+                    "error": str(e)
+                    if isinstance(e, d.Problem)
+                    else "I couldn’t finish. Check your cart before retrying."
+                }
+            )
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(produce())
+    try:
+        while (entry := await queue.get()) is not None:
+            yield json.dumps(entry) + "\n"
+    finally:
+        if not task.done():
+            task.cancel()

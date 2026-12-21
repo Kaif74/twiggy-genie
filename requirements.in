@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+mcp==1.30.0
+sqlalchemy
+alembic
+psycopg[binary]
+argon2-cffi
+httpx
+langgraph
+python-dotenv
