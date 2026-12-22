@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useId, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 import {
   ArrowUp,
@@ -161,7 +161,7 @@ function IconBtn({
 }: {
   title: string;
   children: React.ReactNode;
-  onClick: () => void;
+  onClick: React.MouseEventHandler<HTMLButtonElement>;
   cls?: string;
 }) {
   return (
@@ -185,21 +185,30 @@ function Modal({
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    ref.current?.showModal();
-    return () => ref.current?.close();
+  const headingId = useId();
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    dialog.showModal();
+    return () => {
+      if (dialog.open) dialog.close();
+    };
   }, []);
   return (
     <dialog
       ref={ref}
-      onCancel={close}
+      aria-labelledby={headingId}
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
       onClick={(e) => {
         if (e.target === ref.current) close();
       }}
     >
       <div className="sheet">
         <div className="flex items-center justify-between mb-5">
-          <h2>{title}</h2>
+          <h2 id={headingId}>{title}</h2>
           <IconBtn title="Close" onClick={close}>
             <X />
           </IconBtn>
@@ -486,7 +495,29 @@ function App() {
     [shared, share] = useState(false);
   const scroll = useRef<HTMLDivElement>(null),
     rec = useRef<any>(null),
-    textbox = useRef<HTMLInputElement>(null);
+    textbox = useRef<HTMLInputElement>(null),
+    modalOpener = useRef<HTMLButtonElement>(null);
+
+  // A mobile drawer can be replaced by another dialog. Return to the
+  // original page control, not a button inside that now-unmounted drawer.
+  useLayoutEffect(() => {
+    if (modal || !modalOpener.current) return;
+    const opener = modalOpener.current;
+    modalOpener.current = null;
+    const canFocus = (el: HTMLElement | null): el is HTMLElement =>
+      !!el &&
+      el.isConnected &&
+      el.getClientRects().length > 0 &&
+      !el.matches(":disabled") &&
+      getComputedStyle(el).visibility !== "hidden";
+    const target = [
+      opener,
+      textbox.current,
+      document.querySelector<HTMLButtonElement>("header .location"),
+    ].find(canFocus);
+    target?.focus({ preventScroll: true });
+  }, [modal]);
+
   const active = orders.find(
     (o) => !["DELIVERED", "CANCELLED"].includes(o.status),
   );
@@ -761,7 +792,12 @@ function App() {
     );
   }
   const profile = user?.profile;
-  const open = (id: string) => () => show(id);
+  const open =
+    (id: string): React.MouseEventHandler<HTMLButtonElement> =>
+    (event) => {
+      if (id && !modal) modalOpener.current = event.currentTarget;
+      show(id);
+    };
   const side = (
     <>
       <div className="brand">
@@ -917,7 +953,7 @@ function App() {
       <div className="budget">
         <div className="flex justify-between">
           <b>Order budget</b>
-          <button onClick={open("profile")}>
+          <button aria-label="Edit order budget" onClick={open("profile")}>
             <SlidersHorizontal size={16} />
           </button>
         </div>
@@ -1131,8 +1167,8 @@ function App() {
               type="button"
               className={listen ? "icon on" : "icon"}
               title="Dictate a message"
-              onClick={() => {
-                if (!localStorage.voiceNotice) show("voice");
+              onClick={(event) => {
+                if (!localStorage.voiceNotice) open("voice")(event);
                 else dictate();
               }}
             >
@@ -1160,7 +1196,7 @@ function App() {
       {modal && user && (
         <Modal
           key={modal}
-          close={open("")}
+          close={() => show("")}
           title={
             (
               {
@@ -1275,6 +1311,7 @@ function App() {
               <label className="finder">
                 <Search />
                 <input
+                  aria-label="Search dishes or restaurants"
                   placeholder="Search dishes or restaurants"
                   value={search}
                   onChange={(e) => Q(e.target.value)}
