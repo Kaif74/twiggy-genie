@@ -677,25 +677,41 @@ function App() {
   }
   async function edit(line: Line, qty: number) {
     if (!cart || busy) return;
-    if (qty > 0) {
-      await send("make it " + qty + " " + line.name);
-      return;
-    }
+    B(true);
+    E("");
     try {
-      C(
-        await api("cart/items", {
-          line_id: line.line_id,
-          cart_id: group || null,
-          expected_revision: cart.revision,
-          operation: "remove",
-        }),
-      );
+      const updated =
+        qty > 0
+          ? await api(
+              "cart/items/" + encodeURIComponent(line.line_id),
+              {
+                cart_id: group || null,
+                quantity: qty,
+                expected_revision: cart.revision,
+              },
+              "PATCH",
+            )
+          : await api("cart/items", {
+              line_id: line.line_id,
+              cart_id: group || null,
+              expected_revision: cart.revision,
+              operation: "remove",
+            });
+      C(updated);
       M((old) => [
         ...old,
-        { text: "Item removed. Review your updated cart before ordering." },
+        {
+          text:
+            qty > 0
+              ? "Cart updated. Review the new total before ordering."
+              : "Item removed. Review your updated cart before ordering.",
+        },
       ]);
     } catch (e) {
       error(e);
+      refresh();
+    } finally {
+      B(false);
     }
   }
   function pick(id: string) {
