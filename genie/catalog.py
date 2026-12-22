@@ -1,7 +1,9 @@
 import math
 from typing import Literal
-from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
-from .db import REST, DISH, CENTRES, Problem, Restaurant, select
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .db import CENTRES, DISH, REST, Problem, Restaurant, select
 
 Diet = Literal["veg", "nonveg", "eggetarian", "jain"]
 ALLERGENS = {"peanut", "tree_nut", "gluten", "dairy", "egg", "shellfish", "soy"}
@@ -82,7 +84,8 @@ class Restrictions(Strict):
 
 def combine(old, new):
     if not new:
-        return old
+        return dict(old)
+    old = old or {}
     out = {
         **old,
         "allergens": sorted(set(old.get("allergens", []) + new.get("allergens", []))),
@@ -91,8 +94,10 @@ def combine(old, new):
         ranks = ["jain", "veg", "eggetarian", "nonveg"]
         out["diet"] = min(old.get("diet", "nonveg"), new["diet"], key=ranks.index)
     for k in ("max_total", "max_eta"):
-        if new.get(k) != None:
-            out[k] = min(old.get(k, new[k]), new[k])
+        value = new.get(k)
+        if value is not None:
+            previous = old.get(k)
+            out[k] = value if previous is None else min(previous, value)
     return out
 
 
@@ -158,6 +163,8 @@ def catalogue(
     opened = open_ids(db)
     if restaurant_id and restaurant_id not in REST:
         raise Problem("NOT_FOUND", "Restaurant not found.", 404)
+    if diet is not None and diet not in ("veg", "nonveg", "eggetarian", "jain"):
+        raise ValueError("Unsupported diet")
     area = (city or p["city"]).lower().replace("bangalore", "bengaluru")
     rules = {"diet": diet, "allergens": normalize(allergens or [])}
     matches = {}

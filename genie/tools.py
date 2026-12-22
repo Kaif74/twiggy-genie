@@ -2,13 +2,15 @@
 
 import os
 from contextvars import ContextVar
-from typing import Literal, Annotated
-from pydantic import BaseModel, Field, ConfigDict
+from typing import Annotated, Literal
+
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from .db import transaction, identify, Problem
-from .catalog import catalogue, Restrictions, Diet
-from .commerce import change, cart, preview, place, track, NeedsBudget
+from pydantic import BaseModel, ConfigDict, Field
+
+from .catalog import Diet, Restrictions, catalogue
+from .commerce import NeedsBudget, cart, change, place, preview, track
+from .db import Problem, identify, transaction
 
 bearer = ContextVar("bearer", default="")
 hosts = [
@@ -149,10 +151,13 @@ class Receipt(Result):
 
 def execute(raw, fn, args, web=False):
     try:
-        with transaction(fn is not catalogue) as db:
-            u = identify(db, raw, web)
-            result = fn(db, u, **args)
-            return {"ok": True, **result}
+        try:
+            with transaction(fn is not catalogue) as db:
+                u = identify(db, raw, web)
+                result = fn(db, u, **args)
+                return {"ok": True, **result}
+        except ValueError as error:
+            raise Problem("INVALID", str(error) or "Check the request.", 422) from error
     except NeedsBudget as e:
         with transaction() as db:
             return e.record(db, identify(db, raw, web))
@@ -162,7 +167,8 @@ def call(cls, fn, **args):
     try:
         return cls(**execute(bearer.get(), fn, args))
     except Problem as e:
-        return cls(**e.body)
+        body = {k: v for k, v in e.body.items() if k in cls.model_fields}
+        return cls(**body)
     except ValueError:
         return cls(ok=False, code="INVALID", message="Check your filter values.")
 
@@ -219,9 +225,13 @@ def add_to_cart(
 ) -> Basket:
     """Add a dish or set/remove/swap an own line. Persist explicit limits in constraints. Use limit and new_limit ONLY after the user changes the chat cap. Repeat a challenged edit with budget_approval only after explicit one-order permission. Never infer checkout."""
     args = locals().copy()
-    args["constraints"] = (
-        constraints.model_dump(exclude_none=True) if constraints else None
-    )
+    if constraints:
+        cleaned = constraints.model_dump(exclude_none=True)
+        args["constraints"] = (
+            {k: v for k, v in cleaned.items() if v not in (None, [], "")} or None
+        )
+    else:
+        args["constraints"] = None
     return call(Basket, change, **args)
 
 

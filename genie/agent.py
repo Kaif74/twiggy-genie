@@ -1,16 +1,23 @@
 """A graph run handles one customer turn. PostgreSQL checkpoints the next allowed action."""
 
-import asyncio, json, logging, os, re, time
+import asyncio
+import json
+import logging
+import os
+import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict
+
 import httpx
+from langgraph.graph import END, START, StateGraph
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from langgraph.graph import StateGraph, START, END
 from sqlalchemy import select
+
 from . import db as d
+from .catalog import combine, normalize
 from .commerce import status
-from .catalog import normalize, combine
 from .intent import Intent, model_intent, parse
 
 log = logging.getLogger(__name__)
@@ -155,6 +162,7 @@ class Turn:
         if s in YES or s in NO:
             return {"phase": "approval"}
         self.mem.pop("pending", None)
+        self.mem.pop("continuation", None)
         if s in (
             "review",
             "preview",
@@ -252,10 +260,14 @@ class Turn:
     async def approval(self, state):
         pending = self.mem.pop("pending", {})
         if self.s in NO:
+            self.mem.pop("continuation", None)
             return result(
                 "Okay. I haven’t placed an order. Your cart is still here.", "declined"
             )
         if not pending:
+            continuation = self.mem.pop("continuation", None)
+            if continuation and self.s in YES:
+                return await self.continue_search(continuation)
             return result(
                 "What would you like me to confirm? Let’s review the cart first.",
                 "clarify",
@@ -288,6 +300,7 @@ class Turn:
         )
 
     async def review(self, state=None):
+        self.mem.pop("continuation", None)
         quote = await self.tool("preview_order", **self.scope)
         if not quote["ok"]:
             return result(quote["message"], "blocked")
@@ -304,10 +317,12 @@ class Turn:
     async def edit(self, args):
         data = await self.tool("add_to_cart", **args)
         if data["ok"]:
+            self.mem.pop("continuation", None)
             if not data["host"] or not data["items"]:
                 return result("I updated the cart.", "cart", cart=data)
             return await self.review()
         if data.get("budget_challenge"):
+            self.mem.pop("continuation", None)
             self.mem["pending"] = {
                 "kind": "budget",
                 "args": {**args, "budget_approval": data["budget_challenge"]},
@@ -317,32 +332,130 @@ class Turn:
                 "budget",
             )
         if data["code"] == "BUDGET":
+            limit = data.get("limit")
+            if limit is None:
+                return result(
+                    f"That would cost ₹{data.get('proposed_total', 'more')}. I kept your cart unchanged.",
+                    "blocked",
+                )
+            last = self.mem.get("last_search", {})
+            self.mem["continuation"] = {
+                "kind": "search",
+                "limit": limit,
+                "query": last.get("query", ""),
+                "cuisine": last.get("cuisine", ""),
+                "min_spice": last.get("min_spice"),
+                "max_spice": last.get("max_spice"),
+            }
             return result(
-                f"That would cost ₹{data['proposed_total']}. I kept your cart unchanged. Should I find something within ₹{data['limit']}?",
+                f"That would cost ₹{data['proposed_total']}. I kept your cart unchanged. Should I find something within ₹{limit}?",
                 "blocked",
             )
         return result(data["message"], "blocked")
 
     async def choice(self, state):
         s = self.s
-        if m := re.search(r"d\d{4}", s):
-            did = m[0].upper()
+        explicit = re.search(r"d\d{4}", s)
+        if explicit:
+            did = explicit[0].upper()
         else:
             idx = 1 if "second" in s else 2 if "third" in s else 0
             if len(self.mem.get("options", [])) <= idx:
                 return result("Which dish would you like?", "clarify")
             did = self.mem["options"][idx]
-        return await self.edit(
-            {
-                **self.scope,
-                "dish_id": did,
-                "quantity": self.mem.get("quantity", 1),
-                "constraints": self.mem.get("rules") or None,
-                "shared": s.startswith("shared "),
-            }
+        args = {
+            **self.scope,
+            "dish_id": did,
+            "quantity": self.mem.get("quantity", 1),
+            "constraints": self.mem.get("rules") if self.mem.get("host") else None,
+            "shared": s.startswith("shared "),
+        }
+        if not explicit and self.mem.get("options_revision") is not None:
+            args["expected_revision"] = self.mem["options_revision"]
+        return await self.edit(args)
+
+    async def continue_search(self, request):
+        rules = self.mem.get("rules", {})
+        limit = request.get("limit")
+        if limit is not None:
+            rules = combine(rules, {"max_total": limit})
+            self.mem["rules"] = rules
+        quantity = self.mem.get("last_search", {}).get("quantity", 1)
+        filters = {
+            "query": request.get("query", ""),
+            "diet": rules.get("diet"),
+            "allergens": rules.get("allergens"),
+            "max_eta": rules.get("max_eta"),
+            "max_price": limit if limit is not None else rules.get("max_total"),
+            "min_spice": request.get("min_spice"),
+            "max_spice": request.get("max_spice"),
+        }
+        cart = await self.tool("view_cart", **self.scope)
+        if not cart["ok"]:
+            return result(cart["message"], "blocked")
+        self.mem["host"] = cart["host"]
+
+        async def gather(query):
+            found = await self.tool(
+                "search_restaurants",
+                **{**filters, "query": query},
+                cuisine=request.get("cuisine") or None,
+            )
+            rows = []
+            seen = set()
+            for r in found.get("restaurants", [])[:4]:
+                menu = await self.tool(
+                    "get_menu",
+                    restaurant_id=r["id"],
+                    **{**filters, "query": query},
+                )
+                if not menu["ok"] or not menu["restaurant"]["is_open"]:
+                    continue
+                for dish in menu["dishes"]:
+                    if limit is not None and dish["price"] * quantity > limit:
+                        continue
+                    if dish["name"] in seen:
+                        continue
+                    seen.add(dish["name"])
+                    rows.append(
+                        {
+                            **dish,
+                            "restaurant": menu["restaurant"]["name"],
+                            "cuisine": menu["restaurant"]["cuisine"],
+                        }
+                    )
+                if len(rows) >= 3:
+                    break
+            return rows[:3]
+
+        rows = await gather(filters["query"])
+        if not rows and filters["query"]:
+            rows = await gather("")
+        if not rows:
+            self.mem.pop("options", None)
+            self.mem.pop("options_revision", None)
+            return result(
+                "I still couldn’t find a matching option in your city under these restrictions. Would you like to change a filter?",
+                "no_match",
+            )
+        sky = await weather(self.user.profile["city"])
+        for entry in rows:
+            entry["why"] = []
+        self.mem.update(
+            options=[x["id"] for x in rows],
+            quantity=quantity,
+            options_revision=cart["revision"],
         )
+        msg = (
+            "Yeh options kaise hain?"
+            if self.mem.get("last_search", {}).get("language") == "hi"
+            else "Here’s what I found. Which would you like?"
+        )
+        return result(msg, "options", options=rows, weather=sky)
 
     async def discover(self, state):
+        self.mem.pop("options", None)
+        self.mem.pop("options_revision", None)
         ai = await model_intent(self.text, self.usage) if self.live else Intent()
         try:
             ai = parse(self.text, ai)
@@ -362,11 +475,28 @@ class Turn:
             },
         )
         self.mem["rules"] = rules
+        previous = self.mem.get("last_search", {})
+        if ai.mode == "quantity" and previous:
+            search = {**previous, "quantity": ai.quantity}
+        else:
+            search = {
+                "query": ai.query,
+                "cuisine": ai.cuisine,
+                "quantity": ai.quantity,
+                "min_spice": 4 if ai.spice == "spicy" else None,
+                "max_spice": 2 if ai.spice == "mild" else None,
+                "language": ai.language,
+            }
+        self.mem["last_search"] = search
         if ai.mode == "clarify":
-            return result("What cuisine or dish are you in the mood for?", "clarify")
+            return result(
+                ai.clarify_message or "What cuisine or dish are you in the mood for?",
+                "clarify",
+            )
         cart = await self.tool("view_cart", **self.scope)
         if not cart["ok"]:
             return result(cart["message"], "blocked")
+        self.mem["host"] = cart["host"]
         lines = [it for it in cart["items"] if it["mine"]]
         if ai.mode in ("quantity", "swap") or self.s.startswith("remove"):
             selected = [
@@ -399,16 +529,42 @@ class Turn:
             "min_spice": 4 if ai.spice == "spicy" else None,
             "max_spice": 2 if ai.spice == "mild" else None,
         }
+        restaurants = []
+        target_id = None
         if ai.mode == "swap":
             old = d.DISH[line["dish_id"]]
             if "less spicy" in self.s:
                 filters["max_spice"] = old["spice_level"] - 1
             restaurants = [{"id": old["restaurant_id"]}]
         else:
-            found = await self.tool(
-                "search_restaurants", **filters, cuisine=ai.cuisine or None
-            )
-            restaurants = found["restaurants"]
+            if ai.restaurant:
+                target = next(
+                    (
+                        r
+                        for r in d.REST.values()
+                        if r["name"].casefold() == ai.restaurant.casefold()
+                    ),
+                    None,
+                )
+                if not target:
+                    return result(
+                        f"I couldn’t find a restaurant named {ai.restaurant}. Could you check the name or tell me a dish?",
+                        "clarify",
+                    )
+                if not target["is_open"]:
+                    return result(
+                        f"{target['name']} is closed right now. Should I look for another option?",
+                        "blocked",
+                    )
+                target_id = target["id"]
+                restaurants = [{"id": target_id}]
+            else:
+                found = await self.tool(
+                    "search_restaurants",
+                    **filters,
+                    cuisine=ai.cuisine or None,
+                )
+                restaurants = found["restaurants"]
         fav = set()
         if self.user.preferences.get("enabled", True):
             with d.transaction(False) as db:
@@ -457,9 +613,8 @@ class Turn:
                 if "usual" in self.s and dish["id"] not in fav:
                     continue
                 if (
-                    "two" in self.s
-                    and ai.quantity == 2
-                    and dish["price"] * 2 > rules.get("max_total", 10**9)
+                    rules.get("max_total") is not None
+                    and dish["price"] * ai.quantity > rules["max_total"]
                 ):
                     continue
                 entry = {
@@ -475,6 +630,15 @@ class Turn:
         choices.sort(key=lambda x: (-x["score"], x["eta_minutes"], x["id"]))
         if not choices:
             self.mem.pop("options", None)
+            self.mem.pop("options_revision", None)
+            self.mem["continuation"] = {
+                "kind": "search",
+                "limit": None,
+                "query": ai.query,
+                "cuisine": ai.cuisine,
+                "min_spice": search.get("min_spice"),
+                "max_spice": search.get("max_spice"),
+            }
             return result(
                 "I couldn’t find a matching option in your city under these restrictions. Would you like another dish?",
                 "no_match",
@@ -487,7 +651,11 @@ class Turn:
                 selected.append(x)
             if len(selected) == 3:
                 break
-        self.mem.update(options=[x["id"] for x in selected], quantity=ai.quantity)
+        self.mem.update(
+            options=[x["id"] for x in selected],
+            quantity=ai.quantity,
+            options_revision=cart["revision"],
+        )
         pick = selected[0]
         if ai.mode in ("order", "swap"):
             args = {
@@ -553,18 +721,16 @@ async def conversation(
             transport=httpx.ASGITransport(app=app) if app else None,
             headers={"Authorization": "Bearer " + raw},
             timeout=25,
-        ) as http:
-            async with streamable_http_client(base + "/mcp", http_client=http) as (
-                rx,
-                tx,
-                _,
-            ):
-                async with ClientSession(rx, tx) as client:
-                    await client.initialize()
-                    turn = Turn(
-                        client, user, text, memory, cart_id, request_id, notify, live
-                    )
-                    reply = await turn.run()
+        ) as http, streamable_http_client(base + "/mcp", http_client=http) as (
+            rx,
+            tx,
+            _,
+        ), ClientSession(rx, tx) as client:
+            await client.initialize()
+            turn = Turn(
+                client, user, text, memory, cart_id, request_id, notify, live
+            )
+            reply = await turn.run()
         return reply
     finally:
         with d.transaction() as db:
@@ -597,7 +763,7 @@ async def stream(app, raw, user, text, request_id, cart_id):
                 await asyncio.sleep(0.018)
             await queue.put({"done": reply})
         except Exception as e:
-            log.error("Chat request failed", exc_info=True)
+            log.exception("Chat request failed")
             await queue.put(
                 {
                     "error": str(e)

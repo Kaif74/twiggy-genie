@@ -1,24 +1,29 @@
 """Persistent records, transactions and the immutable catalogue."""
 
-import hashlib, json, os, secrets, time
+import hashlib
+import json
+import os
+import secrets
+import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from argon2 import PasswordHasher
 from dotenv import load_dotenv
 from sqlalchemy import (
-    Column as C,
-    String as S,
+    JSON,
+    Boolean,
     Float,
     Integer,
-    Boolean,
-    JSON,
-    ForeignKey as FK,
     create_engine,
-    select,
-    func,
     event,
+    func,
+    select,
 )
+from sqlalchemy import Column as C
+from sqlalchemy import ForeignKey as FK
+from sqlalchemy import String as S
 from sqlalchemy.orm import DeclarativeBase, Session
-from argon2 import PasswordHasher
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
@@ -233,7 +238,7 @@ def seed():
             items = json.loads(
                 (ROOT / "data" / (fn + ".json")).read_text(encoding="utf8")
             )
-            if len(items) != count or len(set(x["id"] for x in items)) != count:
+            if len(items) != count or len({x["id"] for x in items}) != count:
                 raise ValueError(fn)
             db.execute(
                 tbl.__table__.insert(),

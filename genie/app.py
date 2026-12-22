@@ -1,29 +1,41 @@
 """ASGI entry point and HTTP adapters."""
 
-import asyncio, json, os, time
+import asyncio
+import json
+import os
+import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+
+from argon2.exceptions import VerifyMismatchError
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
-from argon2.exceptions import VerifyMismatchError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from . import db as d, commerce as co
-from .catalog import Profile, Strict, Restrictions, catalogue
-from .tools import bearer, transport, execute, hosts, mcp
+
+from . import commerce as co
+from . import db as d
+from .catalog import Diet, Profile, Restrictions, Strict, catalogue
+from .tools import bearer, execute, hosts, mcp, transport
 
 
 @asynccontextmanager
 async def lifespan(app):
     d.seed()
-    async with mcp.session_manager.run():
-        yield
+    manager = mcp.session_manager
+    try:
+        async with manager.run():
+            yield
+    finally:
+        # The SDK manager is single-use; allow tests and in-process restarts
+        # to enter the application lifespan again after a clean shutdown.
+        manager._has_started = False
 
 
 app = FastAPI(
@@ -263,6 +275,21 @@ def update(body: Account, req: Request):
         if body.profile:
             u.profile = body.profile.model_dump()
             u.version += 1
+            carts = list(
+                db.scalars(
+                    select(d.Cart)
+                    .where(
+                        (d.Cart.owner == u.id)
+                        | d.Cart.id.in_(
+                            select(d.Member.cart).where(d.Member.user == u.id)
+                        )
+                    )
+                    .with_for_update()
+                )
+            )
+            for c in carts:
+                c.extra = None
+                co.invalidate(db, c)
         if body.preferences:
             u.preferences = body.preferences.model_dump()
         return public(u)
@@ -274,10 +301,16 @@ def search(
     query: str = "",
     cuisine: str | None = None,
     city: str | None = None,
-    max_price: int | None = None,
-    max_eta: int | None = None,
+    diet: Diet | None = None,
+    allergens: Annotated[list[str] | None, Query()] = None,
+    max_price: Annotated[int | None, Query(ge=0)] = None,
+    max_eta: Annotated[int | None, Query(ge=0)] = None,
+    min_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
+    max_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
     min_rating: float | None = None,
     veg_only: bool = False,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ):
     args = locals().copy()
     args.pop("req")
@@ -285,8 +318,21 @@ def search(
 
 
 @app.get("/api/restaurants/{restaurant_id}/menu")
-def menu(req: Request, restaurant_id: str):
-    return execute(token(req), catalogue, {"restaurant_id": restaurant_id})
+def menu(
+    req: Request,
+    restaurant_id: str,
+    query: str = "",
+    diet: Diet | None = None,
+    allergens: Annotated[list[str] | None, Query()] = None,
+    max_price: Annotated[int | None, Query(ge=0)] = None,
+    max_eta: Annotated[int | None, Query(ge=0)] = None,
+    min_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
+    max_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
+    veg_only: bool = False,
+):
+    args = locals().copy()
+    args.pop("req")
+    return execute(token(req), catalogue, args)
 
 
 @app.get("/api/cart")
@@ -345,8 +391,8 @@ class Confirm(Strict):
 
 
 @app.post("/api/orders/preview")
-def quote(req: Request, body: Target = Target()):
-    return execute(token(req), co.preview, body.model_dump())
+def quote(req: Request, body: Target | None = None):
+    return execute(token(req), co.preview, (body or Target()).model_dump())
 
 
 @app.post("/api/orders")
@@ -380,7 +426,8 @@ def cancel(req: Request, order_id: str):
 
 
 @app.post("/api/groups")
-def group(req: Request, body: Target = Target()):
+def group(req: Request, body: Target | None = None):
+    body = body or Target()
     with d.transaction() as db:
         u = d.identify(db, token(req), True)
         c = (

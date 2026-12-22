@@ -1,27 +1,35 @@
-import os, secrets
+import os
+import secrets
+
 from sqlalchemy import select, update
+
+from .catalog import combine, eligible, open_ids, travel, violations
 from .db import (
-    Cart,
-    Preview,
-    Order,
-    Member,
-    Line,
-    User,
     DISH,
     REST,
+    Cart,
+    Line,
+    Member,
+    Order,
+    Preview,
+    Problem,
+    User,
     digest,
     now,
-    Problem,
     uid,
 )
-from .catalog import open_ids, combine, violations, eligible, travel
 
 
 def locked(db, u, cart_id=None, host=False):
     cid = cart_id or u.id
     c = db.scalar(select(Cart).where(Cart.id == cid).with_for_update())
-    if not c or (c.owner != u.id and (host or not db.get(Member, (cid, u.id)))):
+    if not c:
         raise Problem("NOT_FOUND", "Cart unavailable.", 404)
+    member = c.owner == u.id or (c.group and db.get(Member, (cid, u.id)))
+    if not member:
+        raise Problem("NOT_FOUND", "Cart unavailable.", 404)
+    if host and c.owner != u.id:
+        raise Problem("HOST", "Only the host can do that.", 403)
     return c
 
 
@@ -166,6 +174,8 @@ def change(
         raise Problem("CLOSED_CART", "This cart has already been ordered.")
     if expected_revision != None and expected_revision != c.revision:
         raise Problem("STALE", "The cart changed. Review it again.")
+    # A budget allowance applies to the single approved basket, never a later edit.
+    c.extra = None
     people = members(db, c)
     items = rows(db, c)
     if operation == "limit":
@@ -174,10 +184,15 @@ def change(
         c.rules = {**c.rules, "max_total": new_limit}
         invalidate(db, c)
         return cart(db, u, c.id)
+    cleaned = None
     if constraints:
+        cleaned = {
+            k: v for k, v in constraints.items() if v not in (None, [], "")
+        }
+    if cleaned:
         if c.owner != u.id:
             raise Problem("HOST", "Only the host can set group constraints.", 403)
-        c.rules = combine(c.rules, constraints)
+        c.rules = combine(c.rules, cleaned)
     if operation != "remove" and (type(quantity) != int or not 1 <= quantity <= 100):
         raise Problem("QUANTITY", "Choose 1 to 100 items.", 422)
     target = next((x for x in items if x.id == line_id and x.contributor == u.id), None)
@@ -282,7 +297,9 @@ class NeedsBudget(Exception):
 def snapshot(db, c, u):
     people = members(db, c)
     data = visible(summarize(db, c, people, rows(db, c)), c, u)
-    if not data["items"] or c.closed:
+    if c.closed:
+        raise Problem("CLOSED", "This cart has already been ordered.")
+    if not data["items"]:
         raise Problem("EMPTY", "Add an item first.")
     if data["blockers"]:
         key = data["blockers"][0]
