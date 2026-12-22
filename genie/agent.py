@@ -18,7 +18,15 @@ from sqlalchemy import select
 from . import db as d
 from .catalog import combine, normalize
 from .commerce import status
-from .intent import Intent, model_intent, parse
+from .intent import (
+    Intent,
+    cart_edit_target,
+    explicit_restaurant_choice,
+    model_intent,
+    parse,
+    quantity_request,
+    requested_allergens,
+)
 
 log = logging.getLogger(__name__)
 weather_cache = {}
@@ -159,6 +167,8 @@ class Turn:
 
     async def route(self, state):
         s = self.s
+        # One-turn line clarification, never an approval and never replayed later.
+        self.quantity_followup = self.mem.pop("quantity_followup", None)
         if s in YES or s in NO:
             return {"phase": "approval"}
         self.mem.pop("pending", None)
@@ -245,6 +255,9 @@ class Turn:
                     cart=res,
                 )
             return result(res["message"], "blocked")
+        if self.quantity_followup and re.fullmatch(r"d\d{4}", s):
+            # A bare code in a line clarification names that line; it is not add.
+            return {"phase": "discover"}
         if re.fullmatch(r"(?:add |shared )?d\d{4}", s) or s in (
             "add it",
             "add one",
@@ -475,6 +488,13 @@ class Turn:
             },
         )
         self.mem["rules"] = rules
+        if requested_allergens(self.text).intersection(
+            set(rules.get("allergens", [])) | set(self.user.profile["allergens"])
+        ):
+            return result(
+                "That request conflicts with an allergen to avoid. What would you like without it?",
+                "clarify",
+            )
         previous = self.mem.get("last_search", {})
         if ai.mode == "quantity" and previous:
             search = {**previous, "quantity": ai.quantity}
@@ -488,7 +508,9 @@ class Turn:
                 "language": ai.language,
             }
         self.mem["last_search"] = search
-        if ai.mode == "clarify":
+        if ai.mode == "clarify" and (
+            ai.clarify_message or not self.quantity_followup
+        ):
             return result(
                 ai.clarify_message or "What cuisine or dish are you in the mood for?",
                 "clarify",
@@ -498,15 +520,56 @@ class Turn:
             return result(cart["message"], "blocked")
         self.mem["host"] = cart["host"]
         lines = [it for it in cart["items"] if it["mine"]]
-        if ai.mode in ("quantity", "swap") or self.s.startswith("remove"):
-            selected = [
-                x
-                for x in lines
-                if any(t in self.s.split() for t in x["name"].lower().split())
+
+        def line_matches(target):
+            def norm(value):
+                return " ".join(re.findall(r"\w+", value.casefold()))
+            name = norm(target)
+            return [
+                item for item in cart["items"]
+                if name and name in (norm(item["name"]), norm(item["dish_id"]))
             ]
-            if not selected:
+
+        target = cart_edit_target(self.text, ai.mode)
+        if self.quantity_followup and target is None:
+            answer = re.sub(r"^(?:the|my)\s+", "", self.s)
+            answer = re.sub(r"\s+please$", "", answer)
+            if line_matches(answer):
+                if self.quantity_followup["revision"] != cart["revision"]:
+                    return result("The cart changed. Review it again.", "clarify")
+                ai.mode = "quantity"
+                ai.quantity = self.quantity_followup["quantity"]
+                target = answer
+                self.mem["last_search"] = {**previous, "quantity": ai.quantity}
+            elif not re.match(
+                r"^(?:order|add|get me|i want|show|find|search|suggest|something)\b",
+                self.s,
+            ):
+                return result("Which cart item? Use its exact name.", "clarify")
+        if ai.mode == "clarify":
+            return result(
+                ai.clarify_message or "What cuisine or dish are you in the mood for?",
+                "clarify",
+            )
+        if ai.mode in ("quantity", "swap") or self.s.startswith("remove"):
+            if target is None:
+                return result("Which item should I change, and how?", "clarify")
+            if target:
+                selected = line_matches(target)
+                if len(selected) == 1 and not selected[0]["mine"]:
+                    return result("Select your own cart item.", "blocked")
+            else:
                 selected = lines
             if len(selected) != 1:
+                if (
+                    not target
+                    and ai.mode == "quantity"
+                    and quantity_request(self.text) is not None
+                    and len(lines) > 1
+                ):
+                    self.mem["quantity_followup"] = {
+                        "quantity": ai.quantity, "revision": cart["revision"],
+                    }
                 return result("Which item should I change?", "clarify")
             line = selected[0]
             if ai.mode != "swap":
@@ -558,6 +621,10 @@ class Turn:
                     )
                 target_id = target["id"]
                 restaurants = [{"id": target_id}]
+                if ai.mode == "order" and not explicit_restaurant_choice(self.text, ai.query):
+                    # A named restaurant is not a named dish or delegated selection.
+                    ai.mode = "search"
+                    filters["query"] = ""
             else:
                 found = await self.tool(
                     "search_restaurants",

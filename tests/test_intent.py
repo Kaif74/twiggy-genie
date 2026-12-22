@@ -285,3 +285,44 @@ async def test_shared_ledger_stops_cumulative_requests(monkeypatch, tmp_path):
     assert len(called) == 1
     assert usage2["live"] is False
     assert "exhausted" in usage2["error"].lower()
+
+
+@pytest.mark.parametrize(
+    ("text", "target", "quantity"),
+    [
+        ("make Mysore Masala Dosa two", "mysore masala dosa", 2),
+        ("make Idli Sambar two", "idli sambar", 2),
+        ("make D0001 3", "d0001", 3),
+        ("change the quantity of Idli Sambar to 2", "idli sambar", 2),
+        ("actually make it three", "", 3),
+    ],
+)
+def test_named_quantity_is_an_edit_not_a_catalogue_search(text, target, quantity):
+    parsed = parse(text, Intent(mode="search"))
+    assert parsed.mode == "quantity"
+    assert parsed.quantity == quantity
+    assert intent.quantity_request(text) == (target, quantity)
+
+
+@pytest.mark.parametrize("text", [
+    "Something with peanuts, but I am allergic to peanuts. Please keep it peanut-free.",
+    "I am allergic to peanuts and please order something with peanuts",
+    "no peanuts and then add peanuts",
+    "I am allergic to peanuts and I want peanuts",
+])
+def test_conflicting_ingredient_intent_clarifies_even_with_prefilled_order(text):
+    parsed = parse(text, Intent(mode="order", query="rasmalai"))
+    assert parsed.mode == "clarify"
+    assert parsed.clarify_message
+    assert normalize(parsed.allergens) == ["peanut"]
+
+
+@pytest.mark.parametrize("text", [
+    "order a dosa with no peanuts",
+    "order a peanut-free dosa",
+    "avoid foods with peanuts",
+    "I am allergic to peanuts",
+    "don't order anything with peanuts",
+])
+def test_avoidance_is_not_a_positive_ingredient_request(text):
+    assert not intent.requested_allergens(text)

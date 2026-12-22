@@ -10,7 +10,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, Field
 
-from .catalog import Diet
+from .catalog import Diet, normalize
 from .db import ROOT
 
 DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
@@ -356,6 +356,101 @@ def _allergen_labels(subject):
     return labels
 
 
+def requested_allergens(text):
+    """Recognise explicit positive ingredient requests, not avoidance phrases."""
+    subject = text.casefold()
+    found = set()
+    for label, pattern in ALLERGEN_PATTERNS:
+        for match in re.finditer(pattern, subject):
+            before = subject[: match.start()]
+            cue = re.search(
+                r"\b(?:with|containing|include|includes|made with|want|add|order)\s+$",
+                before,
+            )
+            if not cue:
+                continue
+            clause = re.split(
+                r"[.,;!?]|\b(?:but|however)\b|\band\s+(?=(?:(?:then|please|i)\s+)*(?:order|add|get me|want|include)\b)",
+                before,
+            )[-1]
+            if AVOID_CUE.search(clause) or re.search(r"\b(?:not|never|don't|do not)\b", clause):
+                continue
+            if ALLERGEN_SUFFIX.match(subject[match.end() :]):
+                continue
+            found.add(label)
+    return set(normalize(found))
+
+
+_QUANTITY_WORDS = {
+    word: index
+    for index, word in enumerate(
+        ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"),
+        1,
+    )
+}
+_QUANTITY_PATTERN = r"\d+|" + "|".join(_QUANTITY_WORDS)
+
+
+def quantity_request(text):
+    """Return a deterministic (target, quantity) for explicit named/deictic edits."""
+    subject = text.casefold().strip(" \n.!?,")
+    amount = "(" + _QUANTITY_PATTERN + ")"
+    match = re.fullmatch(r"(?:actually\s+)?make\s+(.+?)\s+(?:to\s+)?" + amount + r"(?:\s+please)?", subject)
+    if not match:
+        match = re.fullmatch(
+            r"(?:actually\s+)?(?:change|set)\s+(?:the\s+)?quantity\s+(?:of\s+)?(.+?)\s+(?:to\s+)?" + amount + r"(?:\s+please)?",
+            subject,
+        )
+    if not match:
+        if re.fullmatch(r"(?:actually\s+)?(?:do kar do|double it)(?:\s+please)?", subject):
+            return "", 2
+        return None
+    target = re.sub(r"^(?:the|my)\s+", "", match[1]).strip()
+    if target in {"it", "this", "that", "item", "quantity"}:
+        target = ""
+    qty = int(match[2]) if match[2].isdigit() else _QUANTITY_WORDS[match[2]]
+    return target, qty
+
+
+def cart_edit_target(text, mode):
+    """Empty means explicitly targetless. None means no supported edit syntax."""
+    subject = text.casefold().strip(" \n.!?,")
+    if mode == "quantity":
+        edit = quantity_request(subject)
+        if edit is not None:
+            return edit[0]
+        # Preserve the original deterministic targetless forms with extra filters.
+        if re.search(r"\bmake it\s+(?:" + _QUANTITY_PATTERN + r")\b", subject) or re.search(
+            r"\b(?:double it|do kar do)\b", subject
+        ):
+            return ""
+        return None
+    if subject.startswith("remove"):
+        match = re.fullmatch(r"remove(?:\s+(.+?))?(?:\s+please)?", subject)
+    else:
+        match = re.fullmatch(
+            r"(?:swap|replace|change)\s+(.+?)\s+(?:for|with|to)\s+.+",
+            subject,
+        )
+        if not match and re.match(r"^(?:swap|replace)\s+(?:with|for|to)\s+", subject):
+            return ""
+    if not match:
+        return None
+    target = re.sub(r"^(?:the|my)\s+", "", match[1] or "").strip()
+    return "" if target in {"", "it", "this", "that", "item"} else target
+
+
+def explicit_restaurant_choice(text, query):
+    """Don't let an ungrounded query supplied by a model auto-select food."""
+    raw = text.replace("₹", "").replace(",", " ")
+    _, start, end = _extract_restaurant(raw)
+    subject = (raw if start is None else raw[:start] + " " + raw[end:]).casefold()
+    if re.search(r"\b(?:whatever (?:is good|you recommend|they recommend)|your (?:pick|choice)|you choose|pick something for me)\b", subject):
+        return True
+    query = query.casefold().strip()
+    return bool(query and query in subject)
+
+
 def _extract_restaurant(subject):
     pattern = re.compile(
         r"\b(?:from|at)\s+([A-Za-z0-9][A-Za-z0-9&'.-]*(?:\s+[A-Za-z0-9&'.-]+){0,4})",
@@ -364,8 +459,9 @@ def _extract_restaurant(subject):
     for match in pattern.finditer(subject):
         raw = match.group(1)
         words = []
-        for token in raw.split():
-            clean = token.strip(".,;:!?")
+        end = match.start(1)
+        for token in re.finditer(r"\S+", raw):
+            clean = token.group().strip(".,;:!?")
             if not clean or clean.lower() in STOP_WORDS or clean.lower() in {
                 "most",
                 "least",
@@ -376,10 +472,15 @@ def _extract_restaurant(subject):
             }:
                 break
             words.append(clean)
+            end = match.start(1) + token.end()
+            # The supplied catalogue's restaurant names end in their number.
+            # Leave following dish/selection words available for interpretation.
+            if clean.isdigit():
+                break
         name = " ".join(words).strip()
         if not name or not re.search(r"\d|r\d{3}", name, re.IGNORECASE):
             continue
-        return name, match.start(), match.end()
+        return name, match.start(), end
     return "", None, None
 
 
@@ -510,18 +611,23 @@ def parse(text, ai):
     if m := find(r"(\d+)\s*(?:mins?|minutes?|minute)\b"):
         ai.minutes = int(m[1])
     if m := find(
-        r"(?:order|add|make it|get me|want|for)\s+(\d+|one|two|three|four|ten)\b(?!\s*(?:min|rupee))"
+        r"(?:order|add|make it|get me|want|for)\s+(" + _QUANTITY_PATTERN + r")\b(?!\s*(?:min|rupee))"
     ):
         ai.quantity = (
             int(m[1])
             if m[1].isdigit()
-            else {"one": 1, "two": 2, "three": 3, "four": 4, "ten": 10}[m[1]]
+            else _QUANTITY_WORDS[m[1]]
         )
-    if find(r"do kar do|for two|make it two|double it"):
+    edit_quantity = quantity_request(s)
+    if edit_quantity is not None:
+        ai.quantity = edit_quantity[1]
+    elif find(r"do kar do|for two|make it two|double it"):
         ai.quantity = 2
     if find(r"\bdo\s+kar\s+do\b"):
         ai.quantity = 2
-    if find(r"\b(swap|replace|instead|change the)\b"):
+    if edit_quantity is not None:
+        ai.mode = "quantity"
+    elif find(r"\b(swap|replace|instead|change the)\b"):
         ai.mode = "swap"
     elif find(r"make it|do kar do|double it|change quantity"):
         ai.mode = "quantity"
@@ -531,8 +637,12 @@ def parse(text, ai):
         r"^(?:something nice|something|anything|order food|surprise me|hungry|hi|hello)[.!? ]*$"
     ):
         ai.mode = "clarify"
-    avoid = set(ai.allergens) | _allergen_labels(s)
+    explicit_avoid = _allergen_labels(s)
+    avoid = set(ai.allergens) | explicit_avoid
     ai.allergens = sorted(avoid)
+    if requested_allergens(s).intersection(normalize(explicit_avoid)):
+        ai.mode = "clarify"
+        ai.clarify_message = "That request conflicts with an allergen to avoid. What would you like without it?"
     if find("chinese"):
         ai.cuisine = "Chinese"
     if find("dessert"):
@@ -543,7 +653,7 @@ def parse(text, ai):
     if find("north indian"):
         ai.cuisine = "North Indian"
     match = find(
-        r"\b(paneer biryanis?|chicken biryanis?|egg fried rice|prawn curry|masala dosa|idli sambar|lemon rice|rava upma|medu vada|paneer tikka|veg dum biryani|veg thali|dosa|idli|biryanis?|prawns?|biryani|paratha|paneer|noodles|khichdi|chicken|salad|vada pav|pizza|burger|dal makhani)\b"
+        r"\b(paneer biryanis?|chicken biryanis?|egg fried rice|prawn curry|masala dosa|idli sambar|lemon rice|rava upma|medu vada|paneer tikka|gulab jamun|rasmalai|veg dum biryani|veg thali|dosa|idli|biryanis?|prawns?|biryani|paratha|paneer|noodles|khichdi|chicken|salad|vada pav|pizza|burger|dal makhani)\b"
     )
     if match:
         ai.query = match[1].removesuffix("s")
@@ -579,6 +689,6 @@ def parse(text, ai):
             + ". Supported allergen filters are peanut, tree nut, dairy, gluten, egg, shellfish and soy. "
             "Which of these should I avoid?"
         )
-    if ai.quantity > 100:
-        raise ValueError("Too many items")
+    if not 1 <= ai.quantity <= 100:
+        raise ValueError("Choose 1 to 100 items")
     return ai
