@@ -1,6 +1,10 @@
 """Fetch the published challenge dataset or supply a copy of the official zip."""
 
-import hashlib, sys, urllib.request, io, zipfile
+import hashlib
+import io
+import sys
+import urllib.request
+import zipfile
 from pathlib import Path
 
 URL = "https://d2ufls9ug2ki79.cloudfront.net/uploaded/1797832421911-twiggy_genie_v1.zip"
