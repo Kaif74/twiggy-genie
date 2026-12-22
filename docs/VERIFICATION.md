@@ -95,5 +95,9 @@ Implemented as the separate `EXTRA` suite in `evaluate.py` and exercised by the 
 ## Unverified or controlled-only checks
 
 - No live model calls; no provider-billing estimate; remaining request allowance 57.
-- No hosted public URL, external MCP Inspector CLI session or 20-minute idle remote check in this session.
+- Public Inspector CLI and a 20-minute idle remote check are still unverified.
 - No physical microphone, real speech service or two-device group verification.
+
+## Render acceptance run · 2026-12-22 17:59 UTC
+
+`python scripts/uat.py` with Chrome against https://twiggy-genie-a4yq.onrender.com passed all three suites. Desktop (1440×900) took 9.66 seconds and mobile emulation (390×844) took 6.53 seconds. Both checked the exact preview, no premature order, one confirmation, cancellation and persisted state after reload. The public SDK suite took 4.75 seconds including the readiness check. It passed F1–F4 in the [agent guide](UAT.md). These are single-run elapsed times including client startup. The deployed revision, model use, database provider and remaining manual scenarios were not established by this run.

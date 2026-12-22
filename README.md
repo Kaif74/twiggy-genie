@@ -2,7 +2,11 @@
 
 Round 2 AI Engineer (Build) submission for a food-ordering service where a React chat client, REST routes and an authenticated MCP endpoint share one commerce policy. FastAPI serves the API and UI; the official MCP Python SDK serves Streamable HTTP at `/mcp`; LangGraph drives Genie conversations against the same MCP tools.
 
-**Public HTTPS verification is pending.** [GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The evaluation results below used local rules. Earlier live model requests returned HTTP 402.
+[Live app](https://twiggy-genie-a4yq.onrender.com/) · [Agent UAT guide](docs/UAT.md) · [Health](https://twiggy-genie-a4yq.onrender.com/api/health)
+
+The public Streamable HTTP endpoint is `https://twiggy-genie-a4yq.onrender.com/mcp`. It requires a bearer token. Desktop, mobile and MCP suites passed against Render on 2026-12-22. See [verification](docs/VERIFICATION.md).
+
+[GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The evaluation results below used local rules. Earlier live model requests returned HTTP 402.
 
 ## Measured status at implementation commit `9f2bff6`
 
@@ -152,9 +156,7 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-
 
 ## Limitations and outstanding access
 
-- **No hosted deployment or public URL:** no hosting credentials/target were available. Local URLs are not a deployment.
 - **No live model inference:** provider access remains blocked (HTTP 402 in earlier attempts); the local rules path is what was measured. The remaining cumulative provider request allowance is 57; do not retry unchanged access or switch providers.
-- **Public MCP pending.** The official MCP Python SDK passed via HTTP on loopback and in the container job. Public Inspector verification and the 20-minute idle check still require a host.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
 - **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
 - The local results above were measured on commit `9f2bff6`. The Docker and HTTP verification used `b6efebb`.
