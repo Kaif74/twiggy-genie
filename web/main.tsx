@@ -468,6 +468,7 @@ function ProfileEditor({
   );
 }
 function App() {
+  const joiningGroup = useRef(false);
   const [user, U] = useState<User>(),
     [cart, C] = useState<Basket>(),
     [orders, O] = useState<Order[]>([]),
@@ -512,18 +513,34 @@ function App() {
   useEffect(() => {
     api("me")
       .catch(() => api("auth/demo", {}))
-      .then(async (u) => {
+      .then((u) => {
         U(u);
         load();
-        const code = new URLSearchParams(location.hash.slice(1)).get("join");
-        if (code) {
-          history.replaceState(null, "", "/");
-          const joined = await api("groups/join", { invite: code });
-          newGroup(joined.cart_id);
-        }
       })
       .catch(error);
   }, []);
+  useEffect(() => {
+    if (!user || busy) return;
+    async function joinFromHash() {
+      const code = new URLSearchParams(location.hash.slice(1)).get("join");
+      if (!code || joiningGroup.current) return;
+      history.replaceState(null, "", "/");
+      joiningGroup.current = true;
+      B(true);
+      try {
+        const joined = await api("groups/join", { invite: code });
+        newGroup(joined.cart_id);
+      } catch (e) {
+        error(e);
+      } finally {
+        joiningGroup.current = false;
+        B(false);
+      }
+    }
+    window.addEventListener("hashchange", joinFromHash);
+    void joinFromHash();
+    return () => window.removeEventListener("hashchange", joinFromHash);
+  }, [user?.id, busy]);
   useEffect(() => {
     if (!user) return;
     refresh();

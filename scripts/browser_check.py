@@ -65,7 +65,10 @@ try { localStorage.voiceNotice = "yes"; } catch (e) {}
 """
 
 with sync_playwright() as p:
+    from group_invite_check import check_group_invites
+
     browser = p.chromium.launch(channel=channel, headless=True)
+    check_group_invites(browser, url)
     for w, h in [(1440, 900), (390, 844)]:
         page = browser.new_page(viewport={"width": w, "height": h})
         errors = []
