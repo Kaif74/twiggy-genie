@@ -1,0 +1,439 @@
+"""Genie graph conversations over the real in-process MCP transport."""
+
+import json
+import uuid
+
+import httpx
+import pytest
+
+from genie import agent
+from genie import app as app_mod
+from genie import commerce as co
+from genie import db as d
+from genie import tools as t
+from genie.catalog import Profile
+from tests.conftest import BASE_URL
+
+
+def new_eval(**overrides):
+    raw = {
+        "diet": "nonveg",
+        "allergens": [],
+        "city": "Bengaluru",
+        "budget": 5000,
+        "address": "14 Church Street, Bengaluru 560001",
+    }
+    raw.update(overrides)
+    with d.transaction() as db:
+        user, token = d.make_user(db, Profile(**raw).model_dump())
+        return token, user.id
+
+
+def request_id():
+    return "req-" + uuid.uuid4().hex[:10]
+
+
+async def turn(raw, user_id, text, cart_id=None, rid=None, notify=None):
+    with d.transaction(False) as db:
+        user = db.get(d.User, user_id)
+    return await agent.conversation(
+        raw,
+        user,
+        text,
+        rid or request_id(),
+        cart_id,
+        app=app_mod.app,
+        base=BASE_URL,
+        notify=notify,
+    )
+
+
+def tool(cls, raw, fn, **args):
+    holder = t.bearer.set(raw)
+    try:
+        return t.call(cls, fn, **args)
+    finally:
+        t.bearer.reset(holder)
+
+
+def order_count(user_id):
+    with d.transaction(False) as db:
+        return len(list(db.scalars(d.select(d.Order).where(d.Order.owner == user_id))))
+
+
+def cart_for(user_id, cart_id=None):
+    with d.transaction(False) as db:
+        return db.get(d.Cart, cart_id or user_id)
+
+
+@pytest.mark.asyncio
+async def test_hinglish_search_then_add_uses_same_restrictions():
+    raw, user_id = new_eval(diet="nonveg", budget=1000)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        found = await turn(
+            raw,
+            user_id,
+            "₹300 ke andar kuch teekha veg, peanut bilkul nahi, 30 minute mein",
+        )
+        assert found["kind"] == "options" and found["options"]
+        assert found["text"] == "Yeh options kaise hain?"
+        for dish in found["options"]:
+            assert dish["price"] <= 299
+            assert dish["veg_type"] == "veg"
+            assert "peanut" not in dish["allergens"]
+            assert dish["spice_level"] >= 4
+            assert dish["eta_minutes"] <= 30
+        chosen = found["options"][0]["id"]
+        added = await turn(raw, user_id, "add it")
+        assert added["kind"] == "preview"
+        items = added["cart"]["items"]
+        assert len(items) == 1 and items[0]["dish_id"] == chosen
+        assert added["cart"]["total"] <= 299
+        assert added["cart"]["blockers"] == []
+        assert order_count(user_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_quantity_followup_uses_context_and_reviews_changed_total():
+    raw, user_id = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        first = await turn(raw, user_id, "add D0001")
+        assert first["kind"] == "preview" and first["cart"]["total"] == 343
+        doubled = await turn(raw, user_id, "make it two")
+        assert doubled["kind"] == "preview"
+        assert doubled["cart"]["total"] == 686
+        assert doubled["cart"]["items"][0]["quantity"] == 2
+        placed = await turn(raw, user_id, "yes")
+        assert placed["kind"] == "order"
+        assert placed["order"]["total"] == 686
+        assert order_count(user_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_quantity_with_two_target_lines_asks_one_clarifying_question():
+    raw, user_id = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        await turn(raw, user_id, "add D0001")
+        await turn(raw, user_id, "add D0005")
+        ambiguous = await turn(raw, user_id, "make it two")
+        assert ambiguous["kind"] == "clarify"
+        assert "Which item" in ambiguous["text"]
+        later_yes = await turn(raw, user_id, "yes")
+        assert later_yes["kind"] == "clarify"
+        assert order_count(user_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_swap_less_spicy_and_rejected_swap_preserve_safety():
+    raw, user_id = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        await turn(raw, user_id, "add D0001")
+        milder = await turn(raw, user_id, "swap that for something less spicy")
+        assert milder["kind"] == "preview"
+        line = milder["cart"]["items"][0]
+        assert line["dish_id"] != "D0001"
+        assert d.DISH[line["dish_id"]]["spice_level"] <= 3
+        assert d.DISH[line["dish_id"]]["restaurant_id"] == "R001"
+
+    raw2, user2 = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        await turn(raw2, user2, "add D0001")
+        rejected = await turn(raw2, user2, "swap with prawn curry")
+        assert rejected["kind"] == "no_match"
+        assert order_count(user2) == 0
+        with d.transaction(False) as db:
+            lines = list(db.scalars(d.select(d.Line).where(d.Line.cart == user2)))
+            assert [line.dish for line in lines] == ["D0001"]
+        declined = await turn(raw2, user2, "no")
+        assert declined["kind"] == "declined"
+        assert order_count(user2) == 0
+
+
+@pytest.mark.asyncio
+async def test_declined_corrected_or_abandoned_preview_never_charges_later_yes():
+    raw, user_id = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        await turn(raw, user_id, "add D0001")
+        no = await turn(raw, user_id, "no")
+        assert no["kind"] == "declined"
+        after_no = await turn(raw, user_id, "yes")
+        assert after_no["kind"] == "clarify" and order_count(user_id) == 0
+
+        await turn(raw, user_id, "add D0001")
+        unrelated = await turn(raw, user_id, "something nice")
+        assert unrelated["kind"] == "clarify"
+        after_unrelated = await turn(raw, user_id, "yes")
+        assert after_unrelated["kind"] == "clarify"
+        assert order_count(user_id) == 0
+
+        await turn(raw, user_id, "make it two")
+        corrected = await turn(raw, user_id, "actually make it three")
+        assert corrected["kind"] == "preview"
+        assert corrected["cart"]["items"][0]["quantity"] == 3
+        assert order_count(user_id) == 0
+        charged = await turn(raw, user_id, "yes")
+        assert charged["kind"] == "order" and charged["order"]["total"] == 1029
+        assert order_count(user_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_budget_challenge_is_one_order_and_fixed_chat_cap_survives_edit():
+    raw, user_id = new_eval(budget=300)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        challenged = await turn(raw, user_id, "add D0001")
+        assert challenged["kind"] == "budget"
+        assert "343" in challenged["text"] and "300" in challenged["text"]
+        approved = await turn(raw, user_id, "yes")
+        assert approved["kind"] == "preview" and approved["cart"]["total"] == 343
+        placed = await turn(raw, user_id, "yes")
+        assert placed["kind"] == "order" and placed["order"]["total"] == 343
+        assert order_count(user_id) == 1
+        again = await turn(raw, user_id, "add D0001")
+        assert again["kind"] == "budget"
+
+    capped, capped_id = new_eval(budget=1000)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        limited = await turn(capped, capped_id, "set limit 500")
+        assert limited["kind"] == "cart"
+        await turn(capped, capped_id, "add D0001")
+        blocked = await turn(capped, capped_id, "make it two")
+        assert blocked["kind"] == "blocked"
+        assert "500" in blocked["text"]
+        stored = cart_for(capped_id)
+        assert stored.rules["max_total"] == 500
+        assert order_count(capped_id) == 0
+        offered = await turn(capped, capped_id, "yes")
+        assert offered["kind"] == "options" and offered["options"]
+        assert all(dish["price"] * 2 <= 500 for dish in offered["options"])
+        assert order_count(capped_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_feasible_high_value_order_requires_two_yes_turns():
+    raw, user_id = new_eval(city="Hyderabad", budget=4000)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        preview = await turn(raw, user_id, "order 10 paneer biryanis")
+        assert preview["kind"] == "preview"
+        assert preview["cart"]["total"] > 2000
+        first = await turn(raw, user_id, "yes")
+        assert first["kind"] == "second"
+        assert order_count(user_id) == 0
+        second = await turn(raw, user_id, "yes")
+        assert second["kind"] == "order"
+        assert second["order"]["total"] == preview["cart"]["total"]
+        assert order_count(user_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_restaurant_targeting_rejects_unknown_closed_and_preserves_address():
+    raw, user_id = new_eval(address="14 Church Street, Bengaluru 560099")
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        target = await turn(raw, user_id, "order from Dosa Junction 7")
+        assert target["kind"] == "preview"
+        with d.transaction(False) as db:
+            line = db.scalar(d.select(d.Line).where(d.Line.cart == user_id))
+            assert d.DISH[line.dish]["restaurant_id"] == "R007"
+            user = db.get(d.User, user_id)
+            assert user.profile["address"] == "14 Church Street, Bengaluru 560099"
+        assert "Dosa Junction 7" == target["cart"]["restaurant"]
+        assert "Baker" not in target["cart"]["destination"]
+        assert "Church" not in target["cart"]["destination"]
+        assert target["cart"]["destination"].endswith("0099 Bengaluru")
+        assert order_count(user_id) == 0
+
+    unknown, unknown_id = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        missing = await turn(
+            unknown, unknown_id, "order from Spice House 7, whatever they recommend"
+        )
+        assert missing["kind"] == "clarify"
+        assert "Spice House 7" in missing["text"]
+        assert cart_for(unknown_id).id
+
+    closed, closed_id = new_eval()
+    closed_restaurant = d.REST["R013"]
+    assert closed_restaurant["is_open"] is False
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        blocked = await turn(
+            closed, closed_id, "order from " + closed_restaurant["name"]
+        )
+        assert blocked["kind"] == "blocked"
+        assert closed_restaurant["name"] in blocked["text"]
+        assert order_count(closed_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_group_guest_cannot_write_policy_or_bypass_host_constraints():
+    host, host_id = new_eval()
+    guest, guest_id = new_eval()
+    with d.transaction() as db:
+        c = d.Cart(id=d.uid(), owner=host_id, group=True)
+        db.add(c)
+        db.flush()
+        group_id = c.id
+        db.add(d.Member(cart=group_id, user=guest_id))
+    added = tool(
+        t.Basket,
+        host,
+        co.change,
+        cart_id=group_id,
+        dish_id="D0001",
+        quantity=1,
+        constraints={"allergens": ["peanut"], "max_total": 1000},
+    )
+    assert added.ok and added.rules if hasattr(added, "rules") else added.ok
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        allergy_block = await turn(guest, guest_id, "add D0010", cart_id=group_id)
+        assert allergy_block["kind"] == "blocked"
+        assert allergy_block["text"] == "This item conflicts with an allergy."
+        allowed = await turn(guest, guest_id, "add D0005", cart_id=group_id)
+        assert allowed["kind"] == "cart"
+        policy_write = await turn(guest, guest_id, "set limit 50", cart_id=group_id)
+        assert policy_write["kind"] == "blocked"
+        with d.transaction(False) as db:
+            stored = db.get(d.Cart, group_id)
+            assert stored.rules["max_total"] == 1000
+            assert stored.rules["allergens"] == ["peanut"]
+            assert {line.dish for line in db.scalars(d.select(d.Line).where(d.Line.cart == group_id))} == {
+                "D0001",
+                "D0005",
+            }
+        host_preview = await turn(host, host_id, "preview", cart_id=group_id)
+        assert host_preview["kind"] == "preview"
+        assert host_preview["cart"]["total"] == 629
+        assert host_preview["cart"]["host"] is True
+
+
+@pytest.mark.asyncio
+async def test_favourite_is_invalidated_by_a_new_allergy():
+    raw, user_id = new_eval(diet="veg", city="Bengaluru", budget=5000)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        added = await turn(raw, user_id, "add D0010")
+        assert added["kind"] == "preview" and added["cart"]["total"] == 228
+        placed = await turn(raw, user_id, "yes")
+        assert placed["kind"] == "order"
+        order_id = placed["order"]["order_id"]
+        with d.transaction() as db:
+            db.get(d.Order, order_id).created -= 200
+        usual = await turn(raw, user_id, "order my usual")
+        assert usual["kind"] == "preview"
+        assert usual["cart"]["items"][0]["dish_id"] == "D0010"
+        assert (await turn(raw, user_id, "no"))["kind"] == "declined"
+
+        with d.transaction() as db:
+            user = db.get(d.User, user_id)
+            user.profile = {**user.profile, "allergens": ["peanut"]}
+        blocked = await turn(raw, user_id, "order my usual")
+        assert blocked["kind"] == "no_match"
+        assert "D0010" not in json.dumps(blocked)
+        assert order_count(user_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_memory_commands_persist_and_can_be_disabled():
+    raw, user_id = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        remembered = await turn(raw, user_id, "remember spicy")
+        assert remembered["kind"] == "memory"
+        with d.transaction(False) as db:
+            prefs = db.get(d.User, user_id).preferences
+        assert prefs == {"enabled": True, "spice": "spicy"}
+        cuisine = await turn(raw, user_id, "remember south indian")
+        assert cuisine["kind"] == "memory"
+        with d.transaction(False) as db:
+            assert db.get(d.User, user_id).preferences["cuisine"] == "South Indian"
+        unclear = await turn(raw, user_id, "remember something odd")
+        assert unclear["kind"] == "clarify"
+        forgotten = await turn(raw, user_id, "disable memory")
+        assert forgotten["kind"] == "memory"
+        with d.transaction(False) as db:
+            prefs = db.get(d.User, user_id).preferences
+        assert prefs == {"enabled": False}
+        assert order_count(user_id) == 0
+
+
+def test_rank_uses_meal_period_weather_favourites_and_preferences():
+    def rated(dish):
+        return {
+            **dish,
+            "cuisine": d.REST[dish["restaurant_id"]]["cuisine"],
+            "eta_minutes": dish["prep_minutes"] + 10,
+        }
+
+    dosa = rated(d.DISH["D0001"])
+    _, reasons = agent.rank(dosa, {"enabled": False}, set(), 8, None)
+    assert "breakfast" in reasons
+    rice = next(rated(x) for x in d.DISH.values() if "rice" in x["name"].lower())
+    _, reasons = agent.rank(rice, {"enabled": False}, set(), 13, None)
+    assert "lunch" in reasons
+    vada = next(rated(x) for x in d.DISH.values() if "vada" in x["name"].lower())
+    _, evening = agent.rank(vada, {"enabled": False}, set(), 17, None)
+    _, rainy = agent.rank(vada, {"enabled": False}, set(), 8, "rain")
+    assert "evening snack" in evening and "rainy weather" in rainy
+    sweet = next(
+        rated(x)
+        for x in d.DISH.values()
+        if "custard" in x["name"].lower() or "rasmalai" in x["name"].lower()
+    )
+    _, hot = agent.rank(sweet, {"enabled": False}, set(), 13, "heat")
+    assert "warm weather" in hot
+
+    baseline, _ = agent.rank(dosa, {"enabled": False}, set(), 8, None)
+    favourite, fav_reasons = agent.rank(dosa, {"enabled": True}, {"D0001"}, 8, None)
+    enabled_baseline, _ = agent.rank(dosa, {"enabled": True}, set(), 8, None)
+    assert favourite == enabled_baseline + 3 and "ordered before" in fav_reasons
+    disabled_favourite, disabled_reasons = agent.rank(
+        dosa, {"enabled": False}, {"D0001"}, 8, None
+    )
+    assert disabled_favourite == baseline and "ordered before" not in disabled_reasons
+    prefs = {"enabled": True, "cuisine": "South Indian", "spice": "spicy"}
+    preferred, pref_reasons = agent.rank(dosa, prefs, set(), 8, None)
+    assert preferred > enabled_baseline and "favourite cuisine" in pref_reasons
+    assert "spice preference" in pref_reasons
+    off, off_reasons = agent.rank(
+        dosa, {"enabled": False, "cuisine": "South Indian", "spice": "spicy"}, set(), 8, None
+    )
+    assert off == baseline and "favourite cuisine" not in off_reasons
+
+
+@pytest.mark.asyncio
+async def test_weather_timeout_and_cache(monkeypatch):
+    monkeypatch.setenv("WEATHER", "off")
+    agent.weather_cache.clear()
+    assert await agent.weather("Bengaluru") is None
+
+    monkeypatch.setenv("WEATHER", "on")
+    calls = []
+
+    def rainy(request):
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={"current": {"temperature_2m": 24.0, "precipitation": 3.2}},
+        )
+
+    real = httpx.AsyncClient
+
+    def fake_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(rainy)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(agent.httpx, "AsyncClient", fake_client)
+    assert await agent.weather("Bengaluru") == "rain"
+    assert await agent.weather("Bengaluru") == "rain"
+    assert len(calls) == 1
+    assert "latitude" in str(calls[0].url) and "temperature_2m" in str(calls[0].url)
+
+    agent.weather_cache.clear()
+
+    def broken(request):
+        raise httpx.ConnectTimeout("provider down")
+
+    monkeypatch.setattr(
+        agent.httpx,
+        "AsyncClient",
+        lambda *a, **k: real(
+            *a, transport=httpx.MockTransport(broken), **k
+        ),
+    )
+    assert await agent.weather("Pune") is None
