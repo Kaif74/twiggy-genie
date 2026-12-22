@@ -1,6 +1,6 @@
 # Verification matrix
 
-Tested implementation commit: `9f2bff69671ea691cf6144af6aec333bab139f29` (documentation files follow in a later commit). All checks below are local; no hidden tests, hosted endpoint, live model inference, physical microphone or two-device session was available.
+The local measurements below used `9f2bff69671ea691cf6144af6aec333bab139f29`. The [container job on b6efebb](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) also built the Docker image, started Compose with PostgreSQL and passed `scripts/verify_mcp.py` from outside the containers on the same runner. The SDK verified eight schemas, dietary and budget limits, authentication, isolation, a confirmed simulated order, replay rejection, tracking and cancellation.
 
 ## Commands and observed results
 
@@ -96,6 +96,4 @@ Implemented as the separate `EXTRA` suite in `evaluate.py` and exercised by the 
 
 - No live model calls; no provider-billing estimate; remaining request allowance 57.
 - No hosted public URL, external MCP Inspector CLI session or 20-minute idle remote check in this session.
-- No Docker build or Compose run (no daemon).
 - No physical microphone, real speech service or two-device group verification.
-- CI workflow was newly added; its remote GitHub Actions result must be checked after pushing.

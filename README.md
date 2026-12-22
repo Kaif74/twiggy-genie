@@ -2,7 +2,7 @@
 
 Round 2 AI Engineer (Build) submission for a food-ordering service where a React chat client, REST routes and an authenticated MCP endpoint share one commerce policy. FastAPI serves the API and UI; the official MCP Python SDK serves Streamable HTTP at `/mcp`; LangGraph drives Genie conversations against the same MCP tools.
 
-**No hosted public URL is verified for this revision.** Everything below was exercised locally. Docker setup is included but was not built because no Docker daemon was available here. Live model inference was not run because provider credentials are unavailable (earlier attempts returned HTTP 402); the evaluation results below are local rules only.
+**Public HTTPS verification is pending.** [GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The evaluation results below used local rules. Earlier live model requests returned HTTP 402.
 
 ## Measured status at implementation commit `9f2bff6`
 
@@ -16,8 +16,7 @@ Round 2 AI Engineer (Build) submission for a food-ordering service where a React
 | Evaluator, real HTTP + local PostgreSQL, local rules | Original 40 started: **34 passed, 6 catalogue-unreachable, 0 failed, 0 violations**; extras A01–A12: **12 passed, 0 violations** |
 | `scripts/pg_check.py` on local PostgreSQL | **1 order from 8 simultaneous placements** with one confirmation |
 | Provider usage | Each run used local rules for **52 conversations** (40 supplied and 12 companion cases). Both runs combined used **0 live model calls** and **0 model requests** at **$0 measured cost**. The remaining request allowance stayed at **57**. |
-| Docker build / Compose | Not run (no daemon available); configuration only |
-| Hosted deployment / external MCP client / physical microphone / two-device group | Not verified |
+| Hosted deployment / physical microphone / two-device group | Not verified |
 
 ### Local-rule evaluation detail
 
@@ -51,7 +50,7 @@ Open `http://127.0.0.1:8031`. Raw dataset JSON, local databases, `.env`, `.local
 
 For PostgreSQL, create a dedicated database, set a secret-injected `DATABASE_URL` such as `postgresql+psycopg://user:password@host:5432/twiggy`, and run `alembic upgrade head` against that same database before starting the service. Never point development tests at a user database.
 
-### Docker and Compose (included, not verified here)
+### Docker and Compose
 
 `Dockerfile` builds the React bundle in a Node stage, installs pinned `requirements.txt`, downloads and SHA-verifies the dataset, and starts Uvicorn after running migrations. `docker-compose.yml` starts PostgreSQL plus the app:
 
@@ -61,6 +60,12 @@ docker compose up --build
 ```
 
 Set `PUBLIC_HOSTS` to the deployed hostname, `SECURE_COOKIE=1` behind HTTPS, and remove the default local password in any real environment. Disable proxy buffering for `/mcp`, `/api/chat` and `/api/events` and forward the original `Host` header. Restart recovery, rollback and rollback caveats are described in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+### Render deployment
+
+The optional [Blueprint](render.yaml) targets a Docker web service and private PostgreSQL in Singapore. Select `feature/twiggy-genie` as the Blueprint source while the PR is open. Review both free plans before provisioning. Render injects the database connection string and the app reads `RENDER_EXTERNAL_HOSTNAME` for HTTP and MCP host validation. Automatic code deploys are disabled. The Blueprint enables secure cookies and leaves model access disabled.
+
+After deployment, run `python scripts/verify_mcp.py https://<service-hostname>` from a separate machine. Repeat after 20 idle minutes and record cold-start time. [Render Free](https://render.com/docs/free) spins down idle web services after 15 minutes and expires free databases after 30 days. Check availability through the judging window.
 
 ## Public contract
 
@@ -149,8 +154,7 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-
 
 - **No hosted deployment or public URL:** no hosting credentials/target were available. Local URLs are not a deployment.
 - **No live model inference:** provider access remains blocked (HTTP 402 in earlier attempts); the local rules path is what was measured. The remaining cumulative provider request allowance is 57; do not retry unchanged access or switch providers.
-- **Docker not built:** no Docker daemon was running, so `Dockerfile` and `docker-compose.yml` are configuration-only until built elsewhere.
-- **No external MCP Inspector CLI rerun or 20-minute idle remote check in this session:** the official MCP Python SDK client over Streamable HTTP exercised discovery, all eight schemas/tools and cross-account isolation in-process. A public HTTPS client has not been verified.
+- **Public MCP pending.** The official MCP Python SDK passed via HTTP on loopback and in the container job. Public Inspector verification and the 20-minute idle check still require a host.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
 - **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
-- **CI:** workflow is committed; verify the latest run on GitHub before treating it as passing. The local results above were measured on commit `9f2bff6`.
+- The local results above were measured on commit `9f2bff6`. The Docker and HTTP verification used `b6efebb`.
