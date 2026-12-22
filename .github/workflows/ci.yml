@@ -83,6 +83,28 @@ jobs:
           curl -fsS "$TEST_URL/api/health"
           python scripts/browser_check.py
 
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Build Docker image and start PostgreSQL and Twiggy
+        run: docker compose up --build --wait --wait-timeout 150
+      - name: Verify the HTTP endpoint with the MCP SDK
+        run: python scripts/verify_mcp.py http://127.0.0.1:8000
+      - name: Show startup diagnostics if the check failed
+        if: failure()
+        run: docker compose logs --tail 60 app
+      - name: Stop the test stack
+        if: always()
+        run: docker compose down
+
   postgres:
     runs-on: ubuntu-latest
     services:

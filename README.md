@@ -82,6 +82,8 @@ Response: `{"token":"<opaque bearer>"}`. Use `Authorization: Bearer <token>` on 
 
 ### MCP connection
 
+To verify a deployment, run `python scripts/verify_mcp.py https://your-app.example` with your service origin. The script creates two synthetic profiles and places and cancels one simulated order. It checks readiness, authentication, eight typed tools, dietary and spending rules, isolation, and confirmation replay. It makes no model requests. For Compose, use `http://127.0.0.1:8000`.
+
 The exact MCP path is **`/mcp`** over Streamable HTTP. There is no redirect and no query-string token; send the bearer header directly:
 
 ```text
