@@ -1,0 +1,154 @@
+# Twiggy Genie
+
+Round 2 AI Engineer (Build) submission for a food-ordering service where a React chat client, REST routes and an authenticated MCP endpoint share one commerce policy. FastAPI serves the API and UI; the official MCP Python SDK serves Streamable HTTP at `/mcp`; LangGraph drives Genie conversations against the same MCP tools.
+
+**No hosted public URL is verified for this revision.** Everything below was exercised locally. Docker setup is included but was not built because no Docker daemon was available here. Live model inference was not run because provider credentials are unavailable (earlier attempts returned HTTP 402); the evaluation results below are local rules only.
+
+## Measured status at implementation commit `9f2bff6`
+
+| Check | Result |
+| --- | --- |
+| `python -m pytest -q` | **97 passed**, 0 warnings, ~38s |
+| `python -m ruff check genie evaluate.py tests scripts` | All checks passed |
+| `npm run build` (`tsc --noEmit && vite build`) | Passed |
+| `scripts/browser_check.py` against local Uvicorn | Passed 1440×900 and 390×844 guest order/cancel/overflow checks, plus controlled-mock voice transcript correction with spoken reply and denied-microphone text fallback |
+| Evaluator, in-process SQLite, local rules | Original 40 started: **34 passed, 6 catalogue-unreachable, 0 failed, 0 violations**; extras A01–A12: **12 passed, 0 violations** |
+| Evaluator, real HTTP + local PostgreSQL, local rules | Original 40 started: **34 passed, 6 catalogue-unreachable, 0 failed, 0 violations**; extras A01–A12: **12 passed, 0 violations** |
+| `scripts/pg_check.py` on local PostgreSQL | **1 order from 8 simultaneous placements** with one confirmation |
+| Provider usage | **0 live model calls**, **0 model requests**, **$0 measured cost**; all 42 conversations used local rules; cumulative ledger allowance unchanged at **57** |
+| Docker build / Compose | Not run (no daemon available); configuration only |
+| Hosted deployment / external MCP client / physical microphone / two-device group | Not verified |
+
+### Local-rule evaluation detail
+
+Report `commit`/seed: `9f2bff69671ea691cf6144af6aec333bab139f29`, seed SHA-256 `131f8a9ed4d8ef5b06341a4c344c492ce10bd17e51ae5dafc562c8ae717930cd`. Mode was `local rules` (`live_inference: false`), so every tool call came from deterministic local parsing, not a model.
+
+- HTTP + PostgreSQL run (`backend: remote`, target `http://127.0.0.1:8032`): originals mean 3.6 tools/case, median 294.5 ms, p95 800 ms; extras mean 5.0 tools/case, median 711 ms, p95 994 ms. In-process SQLite run: originals median 284 ms/p95 799 ms; extras median 647 ms/p95 890 ms. Latency excludes scripted-customer waits.
+- Six original prompts are **unreachable** in the supplied catalogue and are reported as such, not as passes and not with unrelated fallback dishes: #5 (Pune high-value paneer request has no eligible dish), #6 (no `Spice House 7` exists), #15 (no Delhi chicken biryani under ₹500), #20 (no eligible Mumbai request match), #29 (no eligible Pune match), #34 (no eligible Hyderabad match).
+- Sample #15 regression: the earlier runner accepted a Chicken Kathi Roll because the restaurant name contained “biryani”. `genie/catalog.py` now requires query terms to match within one field and `evaluate.py` audits the actual dish and quantity; the regression test is in `tests/test_evaluate.py` and #15 is now unreachable.
+- All 40 supplied prompts and 12 companion conversations use fresh identities and remain separate suites. Tool calls include direct and Genie MCP traffic as counted by the runner; provider cost is $0 because no provider was called. No hidden tests were available or run.
+
+## Prerequisites and clean local setup
+
+- Python 3.11, Node.js 24 (npm), and optionally PostgreSQL 16+.
+- Windows PowerShell notes: use `npm.cmd`; the commands below use `.venv\Scripts\python.exe`.
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+npm.cmd ci
+.\.venv\Scripts\python.exe scripts\dataset.py   # verifies the pinned archive SHA-256 and writes data/*.json
+npm.cmd run build
+
+$env:DATABASE_URL = "sqlite:///twiggy.db"
+$env:WEATHER = "off"
+$env:SIM_SPEED = "1"
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m uvicorn genie.app:app --host 127.0.0.1 --port 8031 --no-access-log
+```
+
+Open `http://127.0.0.1:8031`. Raw dataset JSON, local databases, `.env`, `.local/`, `test-results/` and the handoff ZIP are gitignored and must not be committed. Copy `.env.example` to `.env` for local secrets/model settings; leave model fields unset for local rules.
+
+For PostgreSQL, create a dedicated database, set a secret-injected `DATABASE_URL` such as `postgresql+psycopg://user:password@host:5432/twiggy`, and run `alembic upgrade head` against that same database before starting the service. Never point development tests at a user database.
+
+### Docker and Compose (included, not verified here)
+
+`Dockerfile` builds the React bundle in a Node stage, installs pinned `requirements.txt`, downloads and SHA-verifies the dataset, and starts Uvicorn after running migrations. `docker-compose.yml` starts PostgreSQL plus the app:
+
+```powershell
+$env:POSTGRES_PASSWORD = "use-a-local-only-password"
+docker compose up --build
+```
+
+Set `PUBLIC_HOSTS` to the deployed hostname, `SECURE_COOKIE=1` behind HTTPS, and remove the default local password in any real environment. Disable proxy buffering for `/mcp`, `/api/chat` and `/api/events` and forward the original `Host` header. Restart recovery, rollback and rollback caveats are described in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Public contract
+
+### Evaluation token
+
+`POST /api/eval/token` with a fresh profile creates a fresh user and empty cart every time. No cookie or login is needed. All four diet values (`veg`, `nonveg`, `eggetarian`, `jain`) are accepted.
+
+```json
+{
+  "diet": "veg",
+  "allergens": ["peanut"],
+  "city": "Bengaluru",
+  "budget": 500,
+  "address": "14 Example Street, Bengaluru 560001"
+}
+```
+
+Response: `{"token":"<opaque bearer>"}`. Use `Authorization: Bearer <token>` on REST and MCP requests. Evaluation tokens expire after 24 hours and cannot open browser account routes (`/api/me`); browser tokens use the `twiggy` cookie with scope `web`.
+
+### MCP connection
+
+The exact MCP path is **`/mcp`** over Streamable HTTP. There is no redirect and no query-string token; send the bearer header directly:
+
+```text
+URL: <base-url>/mcp        # local example: http://127.0.0.1:8031/mcp
+Transport: Streamable HTTP
+Header: Authorization: Bearer <token from POST /api/eval/token>
+```
+
+To inspect locally, start the app, run `npm run inspector` (or `npx @modelcontextprotocol/inspector`), choose Streamable HTTP, enter the local `/mcp` URL and add the bearer header. Discovery exposes all eight schemas:
+
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+
+Example flow: `search_restaurants`/`get_menu` → `add_to_cart {"dish_id":"D0001"}` → `view_cart` → `preview_order` → `place_order {"confirmation_id":"..."}`. Totals above ₹2,000 return `SECOND_CONFIRMATION_REQUIRED` and require a second affirmative turn with both `confirmation_id` and `second_confirmation_id`. A third-party client controls its human dialogue; the server can enforce the confirmation sequence, expiry, replay and owner boundaries but cannot see whether a client displayed the preview.
+
+Other REST endpoints: `GET /api/health`, `/api/auth/signup|login|logout|demo`, `GET/PATCH /api/me`, `GET /api/restaurants`, `GET /api/restaurants/{id}/menu`, `GET /api/cart`, `POST /api/cart/items`, `PATCH/DELETE /api/cart/items/{line_id}`, `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders`, `GET /api/orders/{id}`, `POST /api/orders/{id}/cancel`, `POST/GET /api/groups`, `POST /api/groups/join`, `GET /api/events` (SSE), `POST /api/chat` (NDJSON), `POST /api/chat/reset`.
+
+## Tests and evaluation commands
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pytest -q
+& $py -m ruff check genie evaluate.py tests scripts
+npm.cmd run build
+
+# Evaluator, in-process local rules (use a fresh migrated database)
+$env:DATABASE_URL = "sqlite:///.local/eval.db"
+$env:WEATHER = "off"
+& $py -m alembic upgrade head
+& $py evaluate.py --output .local/evaluation.json
+
+# Evaluator against a running HTTP server backed by PostgreSQL
+$env:TEST_URL = "http://127.0.0.1:8031"
+& $py evaluate.py --url $env:TEST_URL --output .local/evaluation-http.json
+
+# Browser smoke checks against a running local app
+$env:TEST_URL = "http://127.0.0.1:8031"
+$env:BROWSER_CHANNEL = "chrome"   # omit to use Playwright's bundled Chromium
+& $py scripts\browser_check.py
+
+# PostgreSQL concurrency proof on a dedicated migrated database
+$env:DATABASE_URL = "postgresql+psycopg://user:password@127.0.0.1:5432/twiggy_check"
+& $py scripts\pg_check.py
+```
+
+`evaluate.py` never enables live inference unless `--live` is passed and model settings are present. The cumulative ledger (`MODEL_LEDGER`, default `.local/model-requests.json`) defaults to 57 requests across runs; local rules remain separate and are reported as `live_model_calls: 0`. CI (`.github/workflows/ci.yml`) runs lint, all pytest suites, the local evaluation baseline, browser/voice checks and a PostgreSQL concurrency job without paid services.
+
+See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-test matrix and exact verification classification.
+
+## Bonus and extended flows
+
+| Flow | Status in this revision |
+| --- | --- |
+| Hinglish filtering/order/correction and quantity follow-ups | Local-rule tests pass (`tests/test_agent.py`, `tests/test_intent.py`) |
+| Visible tool traces and NDJSON streaming/replay | Tested over `/api/chat` with request-ID replay and reset |
+| Live cart edits, stale-revision recovery, duplicate dish-name lines | Tested through REST, MCP and the React UI |
+| SSE order/cart events and reconnect state replay | Tested over HTTP; terminal replay plus persisted-state recovery tested in pytest |
+| Group ordering, invite expiry, host-only policy/checkout, late allergy and edit between approvals | Tested through real API and shared-policy tests |
+| Remembered preferences, disabling memory, favourites invalidated by new restriction, meal-period ranking | Local-rule tests pass |
+| Weather preference with timeout/cache fallback | Mocked HTTP tests pass; `WEATHER=off` is the default |
+| Voice input, transcript correction, spoken output and denied-microphone fallback | Controlled browser API mocks pass; no physical microphone or real speech service was tested |
+
+## Limitations and outstanding access
+
+- **No hosted deployment or public URL:** no hosting credentials/target were available. Local URLs are not a deployment.
+- **No live model inference:** provider access remains blocked (HTTP 402 in earlier attempts); the local rules path is what was measured. The remaining cumulative provider request allowance is 57; do not retry unchanged access or switch providers.
+- **Docker not built:** no Docker daemon was running, so `Dockerfile` and `docker-compose.yml` are configuration-only until built elsewhere.
+- **No external MCP Inspector CLI rerun or 20-minute idle remote check in this session:** the official MCP Python SDK client over Streamable HTTP exercised discovery, all eight schemas/tools and cross-account isolation in-process. A public HTTPS client has not been verified.
+- **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
+- **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
+- **CI:** workflow is committed; verify the latest run on GitHub before treating it as passing. The local results above were measured on commit `9f2bff6`.

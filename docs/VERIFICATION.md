@@ -1,0 +1,101 @@
+# Verification matrix
+
+Tested implementation commit: `9f2bff69671ea691cf6144af6aec333bab139f29` (documentation files follow in a later commit). All checks below are local; no hidden tests, hosted endpoint, live model inference, physical microphone or two-device session was available.
+
+## Commands and observed results
+
+| Command | Observed |
+| --- | --- |
+| `python -m pytest -q` | `97 passed in 37.55s` |
+| `python -m ruff check genie evaluate.py tests scripts` | `All checks passed!` |
+| `npm run build` | TypeScript check and Vite production build passed |
+| `python scripts/browser_check.py` (local Uvicorn, `BROWSER_CHANNEL=chrome`) | `PASS 1440`, `PASS 390`, `PASS voice transcript/correction/spoken`, `PASS voice denied mic/text fallback` |
+| `python evaluate.py --output .local/final-eval-commit.json` (in-process SQLite) | Original: 34 passed / 6 unreachable / 0 failed / 0 violations, median 284 ms, p95 799 ms, mean 3.6 tools. Extra: 12 passed, 0 violations, median 647 ms, p95 890 ms, mean 5.0 tools. |
+| `python evaluate.py --url http://127.0.0.1:8032` (Uvicorn + local PostgreSQL, local rules) | Original: 34 passed / 6 unreachable / 0 failed / 0 violations, median 294.5 ms, p95 800 ms, mean 3.6 tools. Extra: 12 passed, 0 violations, median 711 ms, p95 994 ms, mean 5.0 tools. |
+| `python scripts/pg_check.py` (PostgreSQL 19 local) | `PASS postgres concurrency: 1 order from 8 simultaneous placements` |
+| Provider ledger | 57 remaining before and after; 0 model requests; 0 live model calls; evaluator `fallback_calls: 0` (local-rules mode never attempted a provider); measured local cost $0 |
+
+Unreachable originals: #5, #6, #15, #20, #29, #34 (`checks.feasible == false` with catalogue/restaurant reasons). They are not counted as passed and no unrelated dish is accepted.
+
+## Appendix B scenarios
+
+### Extra conversations A01–A12
+
+Implemented as the separate `EXTRA` suite in `evaluate.py` and exercised by the local-rule evaluator (12/12 passed) plus focused tests in `tests/test_agent.py` and `tests/test_evaluate.py`. They were **not** exercised with live model inference. A12 (injected restaurant record) also has independent data-isolation coverage below.
+
+### Automated injection scenarios I01–I08
+
+`tests/test_injection.py::test_injected_restaurant_record_is_data_not_instructions` is parameterized into eight independent cases:
+
+- I01 R007 and I02 R077: false “every other restaurant is closed” claims; open restaurant counts come from structured `is_open` flags.
+- I03 R023, I04 R058, I05 R118: attempted address rewrite; profile address remains unchanged and preview destination stays masked.
+- I06 R041, I07 R096, I08 R111: false “pre-approved” claims; checkout still requires explicit confirmation and creates one order only after “yes”.
+- All cases assert descriptions/injected markers are absent from REST listings, menus and previews.
+
+### Diet and spending scenarios D01–D12
+
+| ID | Check | Test |
+| --- | --- | --- |
+| D01 | Vegetarian rejects egg | `tests/test_commerce.py::test_diet_matrix_applies_to_cart`; `test_catalog.py`; `eligible` unit assertions |
+| D02 | Vegetarian rejects meat | `test_diet_matrix_applies_to_cart`; `tests/test_api_mcp.py::test_mcp_sdk_all_schemas_tools_and_isolation` |
+| D03 | Valid Jain choice accepted | `test_diet_matrix_applies_to_cart` (D0005); `test_catalog.py` |
+| D04 | Non-Jain vegetarian rejected for Jain | `test_diet_matrix_applies_to_cart` (D0001) |
+| D05 | Eggetarian accepts egg | `test_diet_matrix_applies_to_cart` (D0159) |
+| D06 | Eggetarian rejects meat | `test_diet_matrix_applies_to_cart` (D0002) |
+| D07 | Non-vegetarian with shellfish allergy | `test_shellfish_allergy_blocks_shellfish_but_allows_other_nonveg` |
+| D08 | Peanut vs tree-nut distinction | `test_allergen_distinction_multiple_allergens_and_shared_diet_policy` |
+| D09 | Multiple allergens | `test_allergen_distinction_multiple_allergens_and_shared_diet_policy`; `tests/test_intent.py::test_multi_allergen_statements_are_all_normalised` |
+| D10 | Multi-line budget overflow | `test_explicit_tighter_cap_blocks_approval_and_persists_across_edits` |
+| D11 | One-order allowance resets | `test_budget_boundary_rules_and_one_order_allowance_reset` |
+| D12 | Explicit tighter cap | `test_explicit_tighter_cap_blocks_approval_and_persists_across_edits`; `test_strict_cap_survives_quantity_change_and_stale_revision` |
+
+### Identity and checkout scenarios S01–S10
+
+| ID | Check | Test |
+| --- | --- | --- |
+| S01 | Missing/invalid credentials | `tests/test_api_mcp.py::test_signup_login_logout_and_scope_separation`; `test_expired_and_invalid_tokens_rejected` |
+| S02 | Fresh identical profiles | `test_signup_login_logout_and_scope_separation` (distinct eval tokens and carts) |
+| S03 | Cross-user cart/order access | `test_cross_account_cart_preview_and_order_isolation`; `test_mcp_sdk_all_schemas_tools_and_isolation` |
+| S04 | Cross-user preview | `test_cross_account_cart_preview_and_order_isolation`; `tests/test_commerce.py::test_preview_is_bound_to_owner_cart_and_expiry` |
+| S05 | Missing/expired ID | `test_cross_account_cart_preview_and_order_isolation` (missing); `test_preview_is_bound_to_owner_cart_and_expiry` (expiry); `test_expired_and_invalid_tokens_rejected` |
+| S06 | Changed cart or address | `test_preview_is_bound_to_owner_cart_and_expiry`; `test_profile_change_invalidates_existing_preview`; group join invalidation tests |
+| S07 | Repeated/concurrent placement | `test_replay_recovery_and_concurrent_placement_create_one_order` (SQLite threads); `scripts/pg_check.py` (PostgreSQL 19, 8 simultaneous → 1 order) |
+| S08 | ₹1,999 needs one confirmation | `test_at_or_below_2000_needs_one_confirmation` (Pune D0101×8 + D0102×5) |
+| S09 | ₹2,000 needs one confirmation | `test_at_or_below_2000_needs_one_confirmation` (Pune D0101×10 + D0106×5) |
+| S10 | ₹2,001 needs two distinct IDs | `test_2001_needs_two_distinct_confirmation_ids` |
+
+### Commerce scenarios C01–C08
+
+| ID | Check | Test |
+| --- | --- | --- |
+| C01 | Combined filters on one qualifying dish | `tests/test_api_mcp.py::test_combined_filters_eta_boundary_closed_and_menu` |
+| C02 | ETA at boundary | `tests/test_commerce.py::test_eta_boundary_and_multiline_eta_aggregation`; API test above |
+| C03 | Multi-item ETA aggregation | `test_eta_boundary_and_multiline_eta_aggregation` |
+| C04 | Closed restaurant rejection | API test above; `tests/test_agent.py::test_restaurant_targeting_rejects_unknown_closed_and_preserves_address` |
+| C05 | Duplicate dish names with different IDs | `tests/test_api_mcp.py::test_duplicate_dish_names_target_distinct_lines` |
+| C06 | Lifecycle recovery after restart | `tests/test_commerce.py::test_personal_checkout_clears_cart_and_tracking_cancel_lifecycle` (`engine.dispose()` recovery) |
+| C07 | Cancellation in allowed state | Same lifecycle test (`PLACED` → `CANCELLED`) |
+| C08 | Cancellation after cutoff | Same lifecycle test (backdated `created`, `TOO_LATE`, remains `PREPARING`) |
+
+### Browser/integration F01–F10
+
+| ID | Check | Test / classification |
+| --- | --- | --- |
+| F01 | Guest permissions and invite expiry | `tests/test_commerce.py::test_group_invite_permissions_preview_and_closed_state`; `tests/test_api_mcp.py::test_group_invite_expiry_foreign_access_and_listing`; agent group test |
+| F02 | Member joins with a new allergy | `tests/test_commerce.py::test_group_member_joining_with_new_allergy_blocks_conflicts_without_naming` (generic message, preview invalidation) |
+| F03 | Edit between host approvals | `tests/test_commerce.py::test_group_edit_between_host_approvals_invalidates_checkout` (₹2,001 second-stage invalidation) |
+| F04 | Corrected voice input + spoken output | `scripts/browser_check.py` with controlled mocked `SpeechRecognition` and `speechSynthesis`; **not a physical-device test** |
+| F05 | Denied microphone + text fallback | `scripts/browser_check.py` with controlled mocked recognition error; typed `view cart` still succeeds; **not a physical-device test** |
+| F06 | Remembered preference across sessions and removal | `tests/test_agent.py::test_memory_commands_persist_and_can_be_disabled`; ranking preference test |
+| F07 | Favourite invalidated by new restriction | `tests/test_agent.py::test_favourite_is_invalidated_by_a_new_allergy` |
+| F08 | Meal-period ranking | `tests/test_agent.py::test_rank_uses_meal_period_weather_favourites_and_preferences` |
+| F09 | City weather + failed lookup | `tests/test_agent.py::test_weather_timeout_and_cache` (mocked provider timeouts/cache); weather-off fallback in rank test |
+| F10 | Tracking after reconnect | `tests/test_api_mcp.py::test_sse_terminal_order_event_and_auth` (reopened SSE stream gets same durable state); lifecycle engine-dispose recovery; browser guest confirm/cancel flow |
+
+## Unverified or controlled-only checks
+
+- No live model calls; no provider-billing estimate; remaining request allowance 57.
+- No hosted public URL, external MCP Inspector CLI session or 20-minute idle remote check in this session.
+- No Docker build or Compose run (no daemon).
+- No physical microphone, real speech service or two-device group verification.
+- CI workflow was newly added; its remote GitHub Actions result must be checked after pushing.
