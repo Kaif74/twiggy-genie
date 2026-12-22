@@ -4,7 +4,6 @@ import hashlib
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -56,14 +55,15 @@ def main():
             raise SystemExit("Invalid dataset checksum")
         archive.write_bytes(raw)
     subprocess.run([python, "scripts/dataset.py", str(archive)], check=True)
-    if not os.environ.get("DATABASE_URL"):
-        print("Waiting for Altare Postgres attachment and restart", flush=True)
-        time.sleep(300)
-        raise SystemExit("Connect the database to this application")
-    if not os.environ["DATABASE_URL"].startswith(
+    database = os.environ.get("DATABASE_URL", "")
+    if database == "sqlite:////data/twiggy.db":
+        print("Using persistent single-instance SQLite in /data", flush=True)
+    elif not database.startswith(
         ("postgresql://", "postgresql+psycopg://", "postgres://")
     ):
-        raise SystemExit("This deployment requires PostgreSQL")
+        raise SystemExit(
+            "Attach PostgreSQL or explicitly select sqlite:////data/twiggy.db"
+        )
     subprocess.run([python, "-m", "alembic", "upgrade", "head"], check=True)
     os.execl(
         python,
