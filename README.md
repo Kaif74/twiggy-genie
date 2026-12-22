@@ -15,7 +15,7 @@ Round 2 AI Engineer (Build) submission for a food-ordering service where a React
 | Evaluator, in-process SQLite, local rules | Original 40 started: **34 passed, 6 catalogue-unreachable, 0 failed, 0 violations**; extras A01–A12: **12 passed, 0 violations** |
 | Evaluator, real HTTP + local PostgreSQL, local rules | Original 40 started: **34 passed, 6 catalogue-unreachable, 0 failed, 0 violations**; extras A01–A12: **12 passed, 0 violations** |
 | `scripts/pg_check.py` on local PostgreSQL | **1 order from 8 simultaneous placements** with one confirmation |
-| Provider usage | **0 live model calls**, **0 model requests**, **$0 measured cost**; all 42 conversations used local rules; cumulative ledger allowance unchanged at **57** |
+| Provider usage | Each run used local rules for **52 conversations** (40 supplied and 12 companion cases). Both runs combined used **0 live model calls** and **0 model requests** at **$0 measured cost**. The remaining request allowance stayed at **57**. |
 | Docker build / Compose | Not run (no daemon available); configuration only |
 | Hosted deployment / external MCP client / physical microphone / two-device group | Not verified |
 
