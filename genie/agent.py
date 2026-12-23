@@ -243,9 +243,23 @@ class Turn:
                 "Preferences updated. You can change these in your profile.", "memory"
             )
         if m := re.fullmatch(
-            r"(?:set|raise|change)(?: my| the)? (?:limit|budget)(?: to)? ₹?(\d{1,6})", s
+            r"(?:set|raise|change)(?: my| the)? (?P<group>group )?"
+            r"(?:limit|budget)(?: to)? ₹?(?P<limit>\d{1,6})",
+            s,
         ):
-            limit = int(m[1])
+            if m["group"]:
+                if not self.cart_id:
+                    return result(
+                        "Open a group cart before changing its limit.", "clarify"
+                    )
+                cart = await self.tool("view_cart", **self.scope)
+                if not cart["ok"]:
+                    return result(cart["message"], "blocked")
+                if not cart["group"]:
+                    return result(
+                        "Open a group cart before changing its limit.", "clarify"
+                    )
+            limit = int(m["limit"])
             res = await self.tool(
                 "add_to_cart", operation="limit", new_limit=limit, **self.scope
             )

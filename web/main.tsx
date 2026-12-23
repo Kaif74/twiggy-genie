@@ -147,19 +147,75 @@ const statuses = [
   "DELIVERED",
 ];
 const pretty = (v: string) => v.toLowerCase().replaceAll("_", " ");
+// A rendered document never switches its account ID in place. Replacing the
+// document clears all previous account state, including pending forms, chat,
+// group membership, orders and streaming callbacks.
+let currentAccountId: string | undefined;
+let accountTransitioning = false;
+const ACCOUNT_SIGNAL = "twiggy-account-change";
+const ACCOUNT_INVALIDATED = "twiggy-account-invalidated";
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+function invalidateAccount() {
+  if (accountTransitioning) return;
+  accountTransitioning = true;
+  window.dispatchEvent(new Event(ACCOUNT_INVALIDATED));
+}
+function publishAccountChange() {
+  // Only signal that a cookie changed. Never transmit profile data or credentials.
+  try {
+    localStorage.setItem(ACCOUNT_SIGNAL, crypto.randomUUID());
+  } catch {
+    // Some browsers disable storage; focus revalidation is a fallback.
+  }
+  try {
+    const channel = new BroadcastChannel(ACCOUNT_SIGNAL);
+    channel.postMessage("changed");
+    channel.close();
+  } catch {
+    // BroadcastChannel is not available on all browsers.
+  }
+  invalidateAccount();
+}
+function accountHeaders(unbound = false): Record<string, string> {
+  if (accountTransitioning) throw Error("Your account is changing.");
+  if (unbound) return {};
+  if (!currentAccountId) throw Error("Your account is still loading.");
+  return { "X-Twiggy-User": currentAccountId };
+}
 async function api(
   path: string,
   body?: unknown,
   method = body ? "POST" : "GET",
+  unbound = false,
 ) {
+  const headers = accountHeaders(unbound);
   const r = await fetch("/api/" + path, {
     method,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: body ? JSON.stringify(body) : undefined,
   });
   const x = await r.json();
-  if (!r.ok || x.ok === false)
-    throw Error(x.message || "Unable to complete that request.");
+  if (accountTransitioning) throw Error("Your account is changing.");
+  if (!r.ok || x.ok === false) {
+    if (
+      headers["X-Twiggy-User"] &&
+      (x.code === "UNAUTHORIZED" || x.code === "ACCOUNT_CHANGED")
+    )
+      invalidateAccount();
+    throw new ApiError(
+      x.message || "Unable to complete that request.",
+      r.status,
+      x.code,
+    );
+  }
   return x;
 }
 function IconBtn({
@@ -486,6 +542,7 @@ function ProfileEditor({
   );
 }
 function App() {
+  const joiningGroup = useRef(false);
   const [user, U] = useState<User>(),
     [cart, C] = useState<Basket>(),
     [orders, O] = useState<Order[]>([]),
@@ -501,7 +558,8 @@ function App() {
     [sound, voice] = useState(false),
     [search, Q] = useState(""),
     [finds, F] = useState<any[]>([]),
-    [shared, share] = useState(false);
+    [shared, share] = useState(false),
+    [sessionChanging, setSessionChanging] = useState(false);
   const scroll = useRef<HTMLDivElement>(null),
     rec = useRef<any>(null),
     textbox = useRef<HTMLInputElement>(null),
@@ -550,26 +608,104 @@ function App() {
     load();
   }
   useEffect(() => {
-    api("me")
-      .catch(() => api("auth/demo", {}))
-      .then(async (u) => {
+    function reloadAccount() {
+      setSessionChanging(true);
+      try {
+        window.speechSynthesis?.cancel();
+        rec.current?.abort?.();
+      } finally {
+        location.reload();
+      }
+    }
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === ACCOUNT_SIGNAL && e.newValue) invalidateAccount();
+    };
+    let channel: BroadcastChannel | undefined;
+    window.addEventListener(ACCOUNT_INVALIDATED, reloadAccount);
+    window.addEventListener("storage", onStorage);
+    try {
+      channel = new BroadcastChannel(ACCOUNT_SIGNAL);
+      channel.onmessage = invalidateAccount;
+    } catch {
+      // Storage event and focus/visibility checks still provide recovery.
+    }
+    let checking = false;
+    async function validateAccount() {
+      if (
+        !currentAccountId ||
+        accountTransitioning ||
+        checking ||
+        document.visibilityState !== "visible"
+      )
+        return;
+      checking = true;
+      try {
+        const actual: User = await api("me", undefined, "GET", true);
+        if (actual.id !== currentAccountId) invalidateAccount();
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) invalidateAccount();
+        else if (!accountTransitioning) error(e);
+      } finally {
+        checking = false;
+      }
+    }
+    window.addEventListener("focus", validateAccount);
+    window.addEventListener("pageshow", validateAccount);
+    document.addEventListener("visibilitychange", validateAccount);
+    api("me", undefined, "GET", true)
+      .catch((e) => {
+        // Only an absent/expired session needs a demo account. A transport or
+        // server error must not replace an existing signed-in cookie.
+        if (e instanceof ApiError && e.status === 401)
+          return api("auth/demo", {}, "POST", true);
+        throw e;
+      })
+      .then((u: User) => {
+        if (accountTransitioning) return;
+        currentAccountId = u.id;
         U(u);
         load();
-        const code = new URLSearchParams(location.hash.slice(1)).get("join");
-        if (code) {
-          history.replaceState(null, "", "/");
-          const joined = await api("groups/join", { invite: code });
-          newGroup(joined.cart_id);
-        }
       })
       .catch(error);
+    return () => {
+      channel?.close();
+      window.removeEventListener(ACCOUNT_INVALIDATED, reloadAccount);
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", validateAccount);
+      window.removeEventListener("pageshow", validateAccount);
+      document.removeEventListener("visibilitychange", validateAccount);
+    };
   }, []);
+  useEffect(() => {
+    if (!user || busy) return;
+    async function joinFromHash() {
+      if (accountTransitioning) return;
+      const code = new URLSearchParams(location.hash.slice(1)).get("join");
+      if (!code || joiningGroup.current) return;
+      history.replaceState(null, "", "/");
+      joiningGroup.current = true;
+      B(true);
+      try {
+        const joined = await api("groups/join", { invite: code });
+        newGroup(joined.cart_id);
+      } catch (e) {
+        error(e);
+      } finally {
+        joiningGroup.current = false;
+        B(false);
+      }
+    }
+    window.addEventListener("hashchange", joinFromHash);
+    void joinFromHash();
+    return () => window.removeEventListener("hashchange", joinFromHash);
+  }, [user?.id, busy]);
   useEffect(() => {
     if (!user) return;
     refresh();
     if (!group) return;
     const s = new EventSource("/api/events?cart_id=" + group);
     s.onmessage = (e) => {
+      if (accountTransitioning) return;
       const x = JSON.parse(e.data);
       C(x);
       if (x.closed) {
@@ -583,6 +719,7 @@ function App() {
     if (!active) return;
     const s = new EventSource("/api/events?order_id=" + active.order_id);
     s.onmessage = (e) => {
+      if (accountTransitioning) return;
       const x: Order = JSON.parse(e.data);
       O((list) => list.map((o) => (o.order_id === x.order_id ? x : o)));
       if (x.status === "DELIVERED" || x.status === "CANCELLED") s.close();
@@ -615,7 +752,7 @@ function App() {
     };
   }, [modal, search, user]);
   async function send(text = input) {
-    if (!text.trim() || busy || !user) return;
+    if (!text.trim() || busy || !user || accountTransitioning) return;
     I("");
     B(true);
     show("");
@@ -637,19 +774,31 @@ function App() {
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...accountHeaders() },
         body: JSON.stringify({
           text,
           cart_id: group || null,
           request_id: crypto.randomUUID(),
         }),
       });
+      if (res.status === 401 || res.status === 409) {
+        const failure = await res
+          .clone()
+          .json()
+          .catch(() => ({}));
+        if (res.status === 401 || failure.code === "ACCOUNT_CHANGED")
+          invalidateAccount();
+      }
       if (!res.ok || !res.body)
         throw Error("Message failed. Review your cart before retrying.");
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let carry = "";
       while (true) {
         const { value, done } = await reader.read();
+        if (accountTransitioning) {
+          await reader.cancel();
+          throw Error("Your account is changing.");
+        }
         if (done) break;
         const parts = (carry + value).split("\n");
         carry = parts.pop() || "";
@@ -867,7 +1016,11 @@ function App() {
         {user && !user.demo && (
           <button
             className="nav"
-            onClick={() => api("auth/logout", {}).then(() => location.reload())}
+            onClick={() =>
+              api("auth/logout?as_guest=true", {})
+                .then(publishAccountChange)
+                .catch(error)
+            }
           >
             <LogOut />
             Log out
@@ -984,6 +1137,7 @@ function App() {
       </div>
     </>
   );
+  if (sessionChanging) return <p role="status">Refreshing your account…</p>;
   return (
     <div className="shell">
       <aside className="sidebar">{side}</aside>
@@ -1230,11 +1384,14 @@ function App() {
               auth={modal === "auth"}
               user={user}
               save={(u) => {
+                if (modal === "auth") {
+                  publishAccountChange();
+                  return;
+                }
                 U(u);
                 show("");
                 M([]);
-                if (modal === "auth") newGroup("");
-                else refresh();
+                refresh();
               }}
             />
           )}
