@@ -158,6 +158,7 @@ def catalogue(
     limit=20,
     offset=0,
     include_closed=False,
+    query_scope: Literal["any", "dish"] = "any",
 ):
     p = user.profile
     opened = open_ids(db)
@@ -175,7 +176,7 @@ def catalogue(
             continue
         if rid not in opened and not (restaurant_id or include_closed):
             continue
-        if cuisine and cuisine.lower() not in r["cuisine"].lower():
+        if not restaurant_id and cuisine and cuisine.lower() not in r["cuisine"].lower():
             continue
         if min_rating is not None and r["rating"] < min_rating:
             continue
@@ -191,6 +192,9 @@ def catalogue(
         r = matches.get(d["restaurant_id"])
         if not r:
             continue
+        # A named restaurant can still have an empty filtered menu.
+        if cuisine and cuisine.lower() not in r["cuisine"].lower():
+            continue
         eta = r["travel_minutes"] + d["prep_minutes"]
         if max_eta != None and eta > max_eta:
             continue
@@ -204,11 +208,10 @@ def catalogue(
             continue
         if violations(d, [p], rules):
             continue
-        # Never borrow a word from the restaurant name to complete a different dish.
-        if not any(
-            all(t in field.casefold() for t in terms)
-            for field in (r["name"], r["cuisine"], d["name"])
-        ):
+        # Chat's typed dish query must not be satisfied by a restaurant
+        # or category substring. Preserve broad matching for existing API/MCP clients.
+        fields = (d["name"],) if query_scope == "dish" else (r["name"], r["cuisine"], d["name"])
+        if not any(all(t in field.casefold() for t in terms) for field in fields):
             continue
         r["dishes"].append({**d, "dish_id": did, "eta_minutes": eta})
     for r in matches.values():

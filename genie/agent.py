@@ -27,6 +27,7 @@ from .intent import (
     model_intent,
     parse,
     quantity_request,
+    requested_action,
     requested_allergens,
 )
 
@@ -472,6 +473,7 @@ class Turn:
                 "limit": limit,
                 "query": last.get("query", ""),
                 "cuisine": last.get("cuisine", ""),
+                "restaurant": last.get("restaurant", ""),
                 "min_spice": last.get("min_spice"),
                 "max_spice": last.get("max_spice"),
             }
@@ -511,6 +513,8 @@ class Turn:
         quantity = self.mem.get("last_search", {}).get("quantity", 1)
         filters = {
             "query": request.get("query", ""),
+            "cuisine": request.get("cuisine") or None,
+            "query_scope": "dish",
             "diet": rules.get("diet"),
             "allergens": rules.get("allergens"),
             "max_eta": rules.get("max_eta"),
@@ -524,14 +528,20 @@ class Turn:
         self.mem["host"] = cart["host"]
 
         async def gather(query):
-            found = await self.tool(
-                "search_restaurants",
-                **{**filters, "query": query},
-                cuisine=request.get("cuisine") or None,
-            )
+            if request.get("restaurant"):
+                restaurants = [
+                    r for r in d.REST.values()
+                    if r["name"].casefold() == request["restaurant"].casefold()
+                ]
+            else:
+                found = await self.tool(
+                    "search_restaurants",
+                    **{**filters, "query": query},
+                )
+                restaurants = found.get("restaurants", [])
             rows = []
             seen = set()
-            for r in found.get("restaurants", [])[:4]:
+            for r in restaurants[:4]:
                 menu = await self.tool(
                     "get_menu",
                     restaurant_id=r["id"],
@@ -584,7 +594,7 @@ class Turn:
     async def discover(self, state):
         self.mem.pop("options", None)
         self.mem.pop("options_revision", None)
-        if not self.s.startswith("remove") and (clarification := self.restriction_clarification()):
+        if requested_action(self.s) != "remove" and (clarification := self.restriction_clarification()):
             return clarification
         ai = (
             await model_intent(
@@ -625,6 +635,7 @@ class Turn:
             search = {
                 "query": ai.query,
                 "cuisine": ai.cuisine,
+                "restaurant": ai.restaurant,
                 "quantity": ai.quantity,
                 "min_spice": 4 if ai.spice == "spicy" else None,
                 "max_spice": 2 if ai.spice == "mild" else None,
@@ -677,7 +688,7 @@ class Turn:
                 ai.clarify_message or "What cuisine or dish are you in the mood for?",
                 "clarify",
             )
-        if ai.mode in ("quantity", "swap") or self.s.startswith("remove"):
+        if ai.mode in ("quantity", "swap", "remove"):
             if target is None:
                 return result("Which item should I change, and how?", "clarify")
             if target:
@@ -709,7 +720,7 @@ class Turn:
                     {
                         **self.scope,
                         "line_id": line["line_id"],
-                        "operation": "remove" if self.s.startswith("remove") else "set",
+                        "operation": "remove" if ai.mode == "remove" else "set",
                         "quantity": ai.quantity,
                         "expected_revision": cart["revision"],
                         "constraints": rules if cart["host"] else None,
@@ -717,6 +728,8 @@ class Turn:
                 )
         filters = {
             "query": ai.query,
+            "cuisine": ai.cuisine or None,
+            "query_scope": "dish",
             "diet": rules.get("diet"),
             "allergens": rules.get("allergens"),
             "max_eta": rules.get("max_eta"),
@@ -761,7 +774,6 @@ class Turn:
                 found = await self.tool(
                     "search_restaurants",
                     **filters,
-                    cuisine=ai.cuisine or None,
                 )
                 restaurants = found["restaurants"]
         fav = set()
@@ -797,12 +809,7 @@ class Turn:
             menu = await self.tool(
                 "get_menu",
                 restaurant_id=r["id"],
-                **(
-                    filters
-                    if not ai.query
-                    or ai.query.lower() not in d.REST[r["id"]]["name"].lower()
-                    else {**filters, "query": ""}
-                ),
+                **filters,
             )
             if not menu["ok"] or not menu["restaurant"]["is_open"]:
                 continue
@@ -835,6 +842,7 @@ class Turn:
                 "limit": None,
                 "query": ai.query,
                 "cuisine": ai.cuisine,
+                "restaurant": ai.restaurant,
                 "min_spice": search.get("min_spice"),
                 "max_spice": search.get("max_spice"),
             }
