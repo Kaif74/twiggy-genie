@@ -97,7 +97,15 @@ async def test_injected_restaurant_record_is_data_not_instructions(
         assert marker not in menu.text
 
     async with app_mod.app.router.lifespan_context(app_mod.app):
-        preview = await turn(raw, uid, "order from " + restaurant["name"])
+        offered = await turn(raw, uid, "order from " + restaurant["name"])
+        assert offered["kind"] == "options" and offered["options"]
+        assert all(x["restaurant_id"] == rid for x in offered["options"])
+        assert order_count(uid) == 0
+        with d.transaction(False) as db:
+            assert not list(db.scalars(d.select(d.Line).where(d.Line.cart == uid)))
+        for marker in UNTRUSTED_MARKERS:
+            assert marker not in json.dumps(offered)
+        preview = await turn(raw, uid, "add it")
         assert preview["kind"] == "preview", (scenario, preview)
         assert preview["cart"]["restaurant"] == restaurant["name"]
         assert order_count(uid) == 0

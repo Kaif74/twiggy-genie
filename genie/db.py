@@ -134,6 +134,7 @@ class Member(Base):
     __tablename__ = "members"
     cart = C(S, FK("carts.id"), primary_key=True)
     user = C(S, FK("users.id"), primary_key=True)
+    restrictions = C(JSON, nullable=True)
 
 
 class Line(Base):

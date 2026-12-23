@@ -285,3 +285,124 @@ async def test_shared_ledger_stops_cumulative_requests(monkeypatch, tmp_path):
     assert len(called) == 1
     assert usage2["live"] is False
     assert "exhausted" in usage2["error"].lower()
+
+
+@pytest.mark.parametrize(
+    ("text", "target", "quantity"),
+    [
+        ("make Mysore Masala Dosa two", "mysore masala dosa", 2),
+        ("make Idli Sambar two", "idli sambar", 2),
+        ("make D0001 3", "d0001", 3),
+        ("change the quantity of Idli Sambar to 2", "idli sambar", 2),
+        ("actually make it three", "", 3),
+    ],
+)
+def test_named_quantity_is_an_edit_not_a_catalogue_search(text, target, quantity):
+    parsed = parse(text, Intent(mode="search"))
+    assert parsed.mode == "quantity"
+    assert parsed.quantity == quantity
+    assert intent.quantity_request(text) == (target, quantity)
+
+
+@pytest.mark.parametrize("text", [
+    "Something with peanuts, but I am allergic to peanuts. Please keep it peanut-free.",
+    "I am allergic to peanuts and please order something with peanuts",
+    "no peanuts and then add peanuts",
+    "I am allergic to peanuts and I want peanuts",
+])
+def test_conflicting_ingredient_intent_clarifies_even_with_prefilled_order(text):
+    parsed = parse(text, Intent(mode="order", query="rasmalai"))
+    assert parsed.mode == "clarify"
+    assert parsed.clarify_message
+    assert normalize(parsed.allergens) == ["peanut"]
+
+
+@pytest.mark.parametrize("text", [
+    "order a dosa with no peanuts",
+    "order a peanut-free dosa",
+    "avoid foods with peanuts",
+    "I am allergic to peanuts",
+    "don't order anything with peanuts",
+])
+def test_avoidance_is_not_a_positive_ingredient_request(text):
+    assert not intent.requested_allergens(text)
+
+
+@pytest.mark.parametrize("phrase", [
+    "I can’t eat dairy. Order rasmalai from Dosa Junction 7.",
+    "I cannot eat milk. Order rasmalai from Dosa Junction 7.",
+    "I can't have dairy and eggs.",
+    "I do not tolerate milk.",
+    "I am intolerant to dairy.",
+])
+def test_declared_dairy_is_an_exclusion_not_a_positive_command(phrase):
+    parsed = parse(phrase, Intent())
+    assert "dairy" in normalize(parsed.allergens)
+    assert not intent.requested_allergens(phrase)
+    assert not intent.declared_food_restrictions(phrase)[1]
+
+
+@pytest.mark.parametrize("phrase", [
+    "I am allergic to peanuts and cashews. Order rava upma from Chaat Hub 1.",
+    "I can't eat cashews or peanuts.",
+    "I am allergic to eggs, cashews and peanuts.",
+    "No peanuts or any cashews.",
+    "I am allergic to peanuts, and cashews.",
+])
+def test_unsupported_allergen_in_a_list_is_not_silently_dropped(phrase):
+    parsed = parse(phrase, Intent())
+    assert "peanut" in normalize(parsed.allergens)
+    assert parsed.mode == "clarify"
+    assert "cashew" in parsed.clarify_message
+
+
+
+@pytest.mark.parametrize("phrase", [
+    "I can’t eat any cashews.",
+    "I can't eat anything containing cashews.",
+    "I can't eat any foods made with cashews.",
+])
+def test_unsupported_allergen_with_determiner_or_food_wrapper(phrase):
+    assert "cashews" in intent.declared_food_restrictions(phrase)[1]
+
+
+
+def test_unsupported_named_allergy_suffix_requires_clarification():
+    parsed = parse("I have a cashew allergy. Order rava upma from Chaat Hub 1.", Intent())
+    assert parsed.mode == "clarify"
+    assert "cashew" in parsed.clarify_message
+    assert intent.declared_food_restrictions("I have a dairy allergy.") == (["dairy"], [])
+
+
+
+@pytest.mark.parametrize("phrase", [
+    "I have no allergies.",
+    "I have no known allergies.",
+    "No dietary restrictions.",
+    "I don't have any known allergies.",
+])
+def test_absence_of_known_food_restrictions_is_not_an_unknown_ingredient(phrase):
+    assert intent.declared_food_restrictions(phrase) == ([], [])
+    assert parse(phrase + " Order Idli Sambar from Chaat Hub 1.", Intent()).clarify_message == ""
+
+
+
+def test_no_other_allergies_retains_the_actual_declared_one():
+    assert intent.declared_food_restrictions("No dairy, no other allergies.") == (["dairy"], [])
+
+
+
+@pytest.mark.parametrize("phrase", [
+    "I have no allergies except cashews.",
+    "No dietary restrictions other than cashews.",
+    "No known allergies apart from cashews.",
+    "No allergies but cashews.",
+    "No restrictions besides cashews.",
+])
+def test_generic_absence_with_explicit_exception_is_still_an_allergy_declaration(phrase):
+    assert "cashews" in intent.declared_food_restrictions(phrase)[1]
+
+
+def test_known_exception_is_recognized_and_separate_positive_request_is_not():
+    assert intent.declared_food_restrictions("No allergies except dairy.") == (["dairy"], [])
+    assert intent.declared_food_restrictions("No allergies but I want dairy.") == ([], [])

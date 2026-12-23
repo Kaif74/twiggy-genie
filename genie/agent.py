@@ -17,8 +17,17 @@ from sqlalchemy import select
 
 from . import db as d
 from .catalog import combine, normalize
-from .commerce import status
-from .intent import Intent, model_intent, parse
+from .commerce import clear_unverified_food_restriction, declare_chat_allergens, status
+from .intent import (
+    Intent,
+    cart_edit_target,
+    declared_food_restrictions,
+    explicit_restaurant_choice,
+    model_intent,
+    parse,
+    quantity_request,
+    requested_allergens,
+)
 
 log = logging.getLogger(__name__)
 weather_cache = {}
@@ -169,12 +178,62 @@ class Turn:
             await self.notify({"tool": row})
         return data
 
+    def restriction_clarification(self):
+        names = self.mem.get("unverified_restrictions", [])
+        if names:
+            return result(
+                "I can’t safely check " + ", ".join(names)
+                + ". The catalogue only has peanut, tree nut, dairy, gluten, egg, shellfish and soy filters. "
+                "I won’t add food or review an order while this is unresolved. "
+                "If the restriction was entered in error, say 'clear unverified restriction'; "
+                "otherwise verify ingredients separately.",
+                "clarify",
+            )
+
+    async def record_food_restrictions(self):
+        known, unknown = declared_food_restrictions(self.text)
+        if not known and not unknown:
+            return None
+        prior_unknown = set(self.mem.get("unverified_restrictions", []))
+        # Write member declarations before discovery even if no compatible meal
+        # is found. Existing approvals must not outlive a new restriction.
+        try:
+            with d.transaction() as db:
+                declare_chat_allergens(
+                    db, self.user, self.cart_id, known,
+                    unresolved=bool(unknown),
+                )
+        except d.Problem as problem:
+            return result(str(problem), "blocked")
+        self.mem["rules"] = combine(self.mem.get("rules", {}), {"allergens": known})
+        if unknown:
+            self.mem["unverified_restrictions"] = sorted(prior_unknown | set(unknown))
+        return None
+
     async def route(self, state):
         s = self.s
+        # One-turn line clarification, never an approval and never replayed later.
+        self.quantity_followup = self.mem.pop("quantity_followup", None)
         if s in YES or s in NO:
             return {"phase": "approval"}
         self.mem.pop("pending", None)
         self.mem.pop("continuation", None)
+        if s == "clear unverified restriction":
+            # This explicit correction is distinct from reset, and cannot
+            # clear known/allergens from cart rules or saved preferences.
+            try:
+                with d.transaction() as db:
+                    clear_unverified_food_restriction(db, self.user, self.cart_id)
+            except d.Problem as problem:
+                return result(str(problem), "blocked")
+            self.mem.pop("unverified_restrictions", None)
+            return result(
+                "I cleared the unverified restriction from this chat. Known and saved allergens still apply.",
+                "clarify",
+            )
+        problem = await self.record_food_restrictions()
+        if problem:
+            return problem
         if s in (
             "review",
             "preview",
@@ -271,6 +330,9 @@ class Turn:
                     cart=res,
                 )
             return result(res["message"], "blocked")
+        if self.quantity_followup and re.fullmatch(r"d\d{4}", s):
+            # A bare code in a line clarification names that line; it is not add.
+            return {"phase": "discover"}
         if re.fullmatch(r"(?:add |shared )?d\d{4}", s) or s in (
             "add it",
             "add one",
@@ -290,6 +352,9 @@ class Turn:
             return result(
                 "Okay. I haven’t placed an order. Your cart is still here.", "declined"
             )
+        if clarification := self.restriction_clarification():
+            self.mem.pop("continuation", None)
+            return clarification
         if not pending:
             continuation = self.mem.pop("continuation", None)
             if continuation and self.s in YES:
@@ -327,6 +392,14 @@ class Turn:
 
     async def review(self, state=None):
         self.mem.pop("continuation", None)
+        if clarification := self.restriction_clarification():
+            return clarification
+        if self.mem.get("rules", {}).get("allergens"):
+            cart = await self.tool("view_cart", **self.scope)
+            if not cart["ok"]:
+                return result(cart["message"], "blocked")
+            if cart["host"] and "ALLERGEN" in cart["blockers"]:
+                return result("This cart contains an item that conflicts with an allergy. Remove it before reviewing.", "blocked")
         quote = await self.tool("preview_order", **self.scope)
         if not quote["ok"]:
             return result(quote["message"], "blocked")
@@ -341,10 +414,37 @@ class Turn:
         )
 
     async def edit(self, args):
+        operation = args.get("operation", "add")
+        if operation != "remove":
+            if clarification := self.restriction_clarification():
+                return clarification
+            # Check the requested line early. Commerce also enforces every
+            # member's declarations across the entire cart at checkout.
+            allergens = set(self.mem.get("rules", {}).get("allergens", []))
+            dish_id = args.get("dish_id")
+            if allergens and operation == "set":
+                cart = await self.tool("view_cart", **self.scope)
+                if not cart["ok"]:
+                    return result(cart["message"], "blocked")
+                line = next(
+                    (x for x in cart["items"] if x["mine"] and x["line_id"] == args.get("line_id")),
+                    None,
+                )
+                if line:
+                    dish_id = line["dish_id"]
+            dish = d.DISH.get(dish_id)
+            if dish and allergens.intersection(dish["allergens"]):
+                return result("This item conflicts with an allergy.", "blocked")
         data = await self.tool("add_to_cart", **args)
         if data["ok"]:
             self.mem.pop("continuation", None)
-            if not data["host"] or not data["items"]:
+            if (
+                not data["host"] or not data["items"]
+                or (operation == "remove" and (
+                    self.mem.get("unverified_restrictions")
+                    or {"ALLERGEN", "UNVERIFIED_ALLERGEN"}.intersection(data["blockers"])
+                ))
+            ):
                 return result("I updated the cart.", "cart", cart=data)
             return await self.review()
         if data.get("budget_challenge"):
@@ -482,6 +582,8 @@ class Turn:
     async def discover(self, state):
         self.mem.pop("options", None)
         self.mem.pop("options_revision", None)
+        if not self.s.startswith("remove") and (clarification := self.restriction_clarification()):
+            return clarification
         ai = (
             await model_intent(
                 self.text, self.usage, user_id=None if self.evaluation else self.user.id
@@ -507,6 +609,13 @@ class Turn:
             },
         )
         self.mem["rules"] = rules
+        if requested_allergens(self.text).intersection(
+            set(rules.get("allergens", [])) | set(self.user.profile["allergens"])
+        ):
+            return result(
+                "That request conflicts with an allergen to avoid. What would you like without it?",
+                "clarify",
+            )
         previous = self.mem.get("last_search", {})
         if ai.mode == "quantity" and previous:
             search = {**previous, "quantity": ai.quantity}
@@ -520,7 +629,9 @@ class Turn:
                 "language": ai.language,
             }
         self.mem["last_search"] = search
-        if ai.mode == "clarify":
+        if ai.mode == "clarify" and (
+            ai.clarify_message or not self.quantity_followup
+        ):
             return result(
                 ai.clarify_message or "What cuisine or dish are you in the mood for?",
                 "clarify",
@@ -530,17 +641,66 @@ class Turn:
             return result(cart["message"], "blocked")
         self.mem["host"] = cart["host"]
         lines = [it for it in cart["items"] if it["mine"]]
-        if ai.mode in ("quantity", "swap") or self.s.startswith("remove"):
-            selected = [
-                x
-                for x in lines
-                if any(t in self.s.split() for t in x["name"].lower().split())
+
+        def line_matches(target):
+            def norm(value):
+                return " ".join(re.findall(r"\w+", value.casefold()))
+            name = norm(target)
+            return [
+                item for item in cart["items"]
+                if name and name in (norm(item["name"]), norm(item["dish_id"]))
             ]
-            if not selected:
+
+        target = cart_edit_target(self.text, ai.mode)
+        double = bool(re.search(r"\bdouble it\b", self.s))
+        if self.quantity_followup and target is None:
+            answer = re.sub(r"^(?:the|my)\s+", "", self.s)
+            answer = re.sub(r"\s+please$", "", answer)
+            if line_matches(answer):
+                if self.quantity_followup["revision"] != cart["revision"]:
+                    return result("The cart changed. Review it again.", "clarify")
+                ai.mode = "quantity"
+                ai.quantity = self.quantity_followup["quantity"]
+                double = self.quantity_followup.get("double", False)
+                target = answer
+                self.mem["last_search"] = {**previous, "quantity": ai.quantity}
+            elif not re.match(
+                r"^(?:order|add|get me|i want|show|find|search|suggest|something)\b",
+                self.s,
+            ):
+                return result("Which cart item? Use its exact name.", "clarify")
+        if ai.mode == "clarify":
+            return result(
+                ai.clarify_message or "What cuisine or dish are you in the mood for?",
+                "clarify",
+            )
+        if ai.mode in ("quantity", "swap") or self.s.startswith("remove"):
+            if target is None:
+                return result("Which item should I change, and how?", "clarify")
+            if target:
+                selected = line_matches(target)
+                if len(selected) == 1 and not selected[0]["mine"]:
+                    return result("Select your own cart item.", "blocked")
+            else:
                 selected = lines
             if len(selected) != 1:
+                if (
+                    not target
+                    and ai.mode == "quantity"
+                    and quantity_request(self.text) is not None
+                    and len(lines) > 1
+                ):
+                    self.mem["quantity_followup"] = {
+                        "quantity": ai.quantity, "revision": cart["revision"],
+                        "double": double,
+                    }
                 return result("Which item should I change?", "clarify")
             line = selected[0]
+            if ai.mode == "quantity" and double:
+                ai.quantity = 2 * line["quantity"]
+                if ai.quantity > 100:
+                    return result("Maximum quantity is 100.", "blocked")
+                self.mem["last_search"]["quantity"] = ai.quantity
             if ai.mode != "swap":
                 return await self.edit(
                     {
@@ -590,6 +750,10 @@ class Turn:
                     )
                 target_id = target["id"]
                 restaurants = [{"id": target_id}]
+                if ai.mode == "order" and not explicit_restaurant_choice(self.text, ai.query):
+                    # A named restaurant is not a named dish or delegated selection.
+                    ai.mode = "search"
+                    filters["query"] = ""
             else:
                 found = await self.tool(
                     "search_restaurants",
