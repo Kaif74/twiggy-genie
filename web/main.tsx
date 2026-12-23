@@ -1310,8 +1310,8 @@ function App() {
                 listen
                   ? "Listening…"
                   : busy
-                    ? "Checking your request…"
-                    : "Ask Genie for a meal or edit your cart…"
+                    ? "Checking…"
+                    : "Ask Genie…"
               }
             />
             <button
