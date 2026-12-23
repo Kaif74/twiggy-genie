@@ -1,0 +1,231 @@
+"""Browser regressions for UI failures against a local synthetic simulator."""
+
+import re
+from urllib.parse import urlparse
+
+from playwright.sync_api import expect
+
+
+def unavailable(route):
+    route.fulfill(
+        status=503,
+        content_type="application/json",
+        body='{"message":"Synthetic service outage"}',
+    )
+
+
+def ready(page, url):
+    page.goto(url)
+    page.get_by_text("Bengaluru", exact=True).first.wait_for()
+
+
+def open_modal(page, name):
+    navigation = page.get_by_role("button", name="Navigation", exact=True)
+    if navigation.is_visible():
+        navigation.click()
+        page.get_by_role("dialog").get_by_role("button", name=name, exact=True).click()
+    else:
+        page.locator(".sidebar").get_by_role("button", name=name, exact=True).click()
+    dialog = page.get_by_role("dialog", name=name, exact=True)
+    expect(dialog).to_be_visible()
+    return dialog
+
+
+def first_menu(page, url):
+    ready(page, url)
+    dialog = open_modal(page, "Explore menus")
+    dialog.get_by_role("textbox", name="Search dishes or restaurants").fill("dosa")
+    card = dialog.locator(".restaurant").first
+    expect(card).to_be_visible(timeout=15000)
+    return dialog, card
+
+
+def check_menu_labels(page, url):
+    _, card = first_menu(page, url)
+    card.locator("summary").click()
+    button = card.locator(".dish button").first
+    expect(button).to_be_visible()
+    name = card.locator(".dish b").first.inner_text()
+    expect(button).to_have_accessible_name(
+        re.compile(rf"^Add {re.escape(name)}, ₹\d+$")
+    )
+    # Recommendations use the same price-only control, so give it the same label.
+    page.get_by_role("button", name="Close", exact=True).click()
+    page.get_by_role("button", name=re.compile("Spice it up")).click()
+    button = page.locator(".messages .dish button").first
+    expect(button).to_be_visible(timeout=15000)
+    name = page.locator(".messages .dish b").first.inner_text()
+    expect(button).to_have_accessible_name(
+        re.compile(rf"^Add {re.escape(name)}, ₹\d+$")
+    )
+
+
+def check_menu_recovery(page, url):
+    _, card = first_menu(page, url)
+    pattern = "**/api/restaurants/*/menu"
+    page.route(pattern, unavailable)
+    summary = card.locator("summary")
+    summary.click()
+    expect(card.get_by_text("Menu unavailable", exact=True)).to_be_visible()
+    page.unroute(pattern, unavailable)
+    # Closing and reopening should retry and replace the old failure.
+    summary.click()
+    summary.click()
+    expect(card.locator(".dish").first).to_be_visible()
+    expect(card.get_by_text("Menu unavailable", exact=True)).to_have_count(0)
+
+    # The explicit retry path should also work without closing the menu.
+    second = (
+        page.get_by_role("dialog", name="Explore menus").locator(".restaurant").nth(1)
+    )
+    page.route(pattern, unavailable)
+    second.locator("summary").click()
+    expect(second.get_by_text("Menu unavailable", exact=True)).to_be_visible()
+    page.unroute(pattern, unavailable)
+    second.get_by_role("button", name="Retry menu").click()
+    expect(second.locator(".dish").first).to_be_visible()
+    expect(second.get_by_text("Menu unavailable", exact=True)).to_have_count(0)
+
+
+def check_search_recovery(page, url):
+    dialog, _ = first_menu(page, url)
+    field = dialog.get_by_role("textbox", name="Search dishes or restaurants")
+    query = "zzzzsyntheticnomatch"
+    pattern = f"**/api/restaurants?query={query}"
+    page.route(pattern, unavailable)
+    with page.expect_response(
+        lambda res: res.url.endswith("query=" + query)
+    ) as failure:
+        field.fill(query)
+    assert failure.value.status == 503
+    expect(dialog.locator(".restaurant")).to_have_count(0)
+    expect(dialog.get_by_text("Search unavailable.", exact=True)).to_be_visible()
+    expect(dialog.get_by_text("No matching menus.", exact=False)).to_have_count(0)
+    page.unroute(pattern, unavailable)
+    dialog.get_by_role("button", name="Retry search").click()
+    expect(dialog.get_by_text("No matching menus.", exact=False)).to_be_visible()
+    expect(dialog.get_by_text("Search unavailable.", exact=True)).to_have_count(0)
+    field.fill("dosa")
+    expect(dialog.locator(".restaurant").first).to_be_visible()
+    # An older request's error must not overwrite newer successful results.
+    held = []
+    old_pattern = "**/api/restaurants?query=slowobsolete"
+    page.route(old_pattern, lambda route: held.append(route))
+    field.fill("slowobsolete")
+    for _ in range(100):
+        if held:
+            break
+        page.wait_for_timeout(20)
+    assert held, "The older query did not reach the test fault handler"
+    field.fill("dosa")
+    expect(dialog.locator(".restaurant").first).to_be_visible()
+    with page.expect_response(lambda res: res.url.endswith("query=slowobsolete")):
+        unavailable(held.pop())
+    page.unroute(old_pattern)
+    expect(dialog.locator(".restaurant").first).to_be_visible()
+    expect(dialog.get_by_text("Search unavailable.", exact=True)).to_have_count(0)
+    # A malformed proxy response is unavailable, not an empty successful result.
+    pattern = "**/api/restaurants?query=malformedsynthetic"
+    page.route(pattern, lambda route: route.fulfill(status=200, json={}))
+    field.fill("malformedsynthetic")
+    expect(dialog.get_by_text("Search unavailable.", exact=True)).to_be_visible()
+    expect(dialog.locator(".restaurant")).to_have_count(0)
+    page.unroute(pattern)
+
+
+def check_group_feedback(page, url):
+    ready(page, url)
+    dialog = open_modal(page, "Group order")
+    pattern = "**/api/groups"
+
+    def reject_create(route):
+        if route.request.method == "POST":
+            unavailable(route)
+        else:
+            route.continue_()
+
+    page.route(pattern, reject_create)
+    dialog.get_by_role("button", name="Start a group").click()
+    message = dialog.get_by_role("alert", name="")
+    expect(message).to_have_text("Synthetic service outage")
+    assert message.evaluate(
+        """el => {
+            const r = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+            return hit === el || el.contains(hit);
+        }"""
+    ), "Dialog feedback is obscured by the native modal"
+    page.unroute(pattern, reject_create)
+    dialog.get_by_role("button", name="Start a group").click()
+    expect(dialog.get_by_role("button", name="Create new invite")).to_be_visible()
+    expect(dialog.get_by_text("Synthetic service outage", exact=True)).to_have_count(0)
+
+
+def check_startup_retry(page, url):
+    # Establish a disposable existing session, then simulate only its /me outage.
+    ready(page, url)
+    owner = page.evaluate("async () => (await (await fetch('/api/me')).json()).id")
+    demo_posts = []
+    page.on(
+        "request",
+        lambda req: (
+            demo_posts.append(req.url)
+            if req.url.endswith("/api/auth/demo") and req.method == "POST"
+            else None
+        ),
+    )
+    pattern = "**/api/me"
+    page.route(pattern, unavailable)
+    page.reload()
+    expect(page.get_by_text("Could not connect to Twiggy.", exact=True)).to_be_visible(
+        timeout=5000
+    )
+    expect(page.get_by_text("Online", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Navigation", exact=True)).to_have_count(0)
+    expect(page.get_by_role("button", name="Explore menus", exact=True)).to_have_count(
+        0
+    )
+    retry = page.get_by_role("button", name="Retry connection", exact=True)
+    expect(retry).to_be_enabled()
+    # A second failure must not leave the screen stuck in loading or create a guest.
+    retry.click()
+    expect(retry).to_be_enabled()
+    assert not demo_posts
+    page.unroute(pattern, unavailable)
+    retry.click()
+    page.get_by_text("Bengaluru", exact=True).first.wait_for(timeout=15000)
+    assert not demo_posts, "A service outage must never replace an existing session"
+    assert (
+        page.evaluate("async () => (await (await fetch('/api/me')).json()).id") == owner
+    )
+    expect(page.get_by_text("Online", exact=True)).to_be_visible()
+    open_modal(page, "Explore menus")
+
+
+CASES = (
+    check_menu_labels,
+    check_menu_recovery,
+    check_search_recovery,
+    check_group_feedback,
+    check_startup_retry,
+)
+
+
+def check_ui_recovery(browser, url):
+    assert urlparse(url).hostname in {"127.0.0.1", "localhost", "::1"}, (
+        "UI fault-injection checks require a local simulator."
+    )
+    for width, height in ((1440, 900), (390, 844), (320, 568)):
+        for case in CASES:
+            page = browser.new_page(viewport={"width": width, "height": height})
+            errors = []
+            page.on("pageerror", lambda error, errors=errors: errors.append(str(error)))
+            try:
+                case(page, url)
+                assert not errors, errors
+                assert page.evaluate(
+                    "document.documentElement.scrollWidth <= innerWidth"
+                )
+                print(f"PASS UI recovery {case.__name__} at {width}px", flush=True)
+            finally:
+                page.close()

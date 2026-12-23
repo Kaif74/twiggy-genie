@@ -14,6 +14,12 @@ On 2026-12-23, the Render guest chat reported `live: true` and `served_model: de
 
 To enable direct inference, set `DEEPSEEK_API_KEY` as a server secret, `DEEPSEEK_BASE_URL=https://api.deepseek.com`, and `DEEPSEEK_MODEL=deepseek-flash`. Set `EVAL_MODEL=deepseek-flash` for live evaluations. Leave gateway overrides unset. Explicit checkout commands and MCP tool calls can run without inference.
 
+### Optional contextual browse replies
+
+Set `GENIE_CONTEXTUAL_REPLIES=1` only when you want a second, bounded model call for a successful, read-only discovery turn. The default is off. The intent model still extracts search criteria; after the actual catalogue lookup the response planner can select varied English, Hinglish or Hindi phrasing based on the result kind, count, dessert category and at most the previous turn’s bounded outcome/phrasing. It cannot send new tool calls, insert an invented dish, price, safety claim or approval, or change the cart. The structured result cards and all transaction, safety and clarification text remain authoritative and unchanged. This is intentionally constrained contextual phrasing, not unrestricted free-form LLM conversation or full dialogue history. No raw utterance, address, account identifiers, preferences, free-text catalogue data or credential is placed in the reply planner messages.
+
+The optional call has a four-second deadline and no retries. Missing configuration, intent fallback, exhausted quota, provider failure or an invalid response plan preserve the original deterministic reply. The existing `usage.live`/model/token fields still describe intent; eligible opt-in turns add `usage.reply` with `mode` (`contextual` or `fallback`), whether a second attempt was reserved, and bounded diagnostics. Other turns have no reply-stage metadata. Each attempted reply call consumes another normal shared daily/account/minute quota slot and provider request; a discovery turn may therefore cost two attempts instead of one. The application does not change quota limits or guarantee a dollar cap. The evaluator remains intent-only and no additional call is made on deterministic routes, approval, checkout, restriction declarations or unsuccessful intent inference.
+
 ## Measured status at implementation commit `9f2bff6`
 
 | Check | Result |
