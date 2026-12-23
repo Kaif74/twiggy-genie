@@ -20,6 +20,7 @@ os.environ["MODEL_LEDGER"] = str(_TMP / "model-ledger.json")
 for _key in (
     "GENIE_BASE_URL",
     "GENIE_MODEL",
+    "GENIE_CONTEXTUAL_REPLIES",
     "GENIE_API_KEY",
     "DEEPSEEK_BASE_URL",
     "DEEPSEEK_MODEL",
