@@ -21,7 +21,7 @@ Unreachable originals: #5, #6, #15, #20, #29, #34 (`checks.feasible == false` wi
 
 ### Extra conversations A01–A12
 
-Implemented as the separate `EXTRA` suite in `evaluate.py` and exercised by the local-rule evaluator (12/12 passed) plus focused tests in `tests/test_agent.py` and `tests/test_evaluate.py`. They were **not** exercised with live model inference. A12 (injected restaurant record) also has independent data-isolation coverage below.
+Implemented as the separate `EXTRA` suite in `evaluate.py` and exercised by the local-rule evaluator (12/12 passed) plus focused tests in `tests/test_agent.py` and `tests/test_evaluate.py`. A later live-mode run is documented below. A12 (injected restaurant record) also has independent data-isolation coverage below.
 
 ### Automated injection scenarios I01–I08
 
@@ -94,6 +94,25 @@ Implemented as the separate `EXTRA` suite in `evaluate.py` and exercised by the 
 
 ## Unverified or controlled-only checks
 
-- No live model calls; no provider-billing estimate; remaining request allowance 57.
-- No hosted public URL, external MCP Inspector CLI session or 20-minute idle remote check in this session.
+- Provider billing was not measured.
+- Public Inspector CLI and a 20-minute idle remote check are still unverified.
 - No physical microphone, real speech service or two-device group verification.
+
+## Render acceptance run · 2026-12-22 17:59 UTC
+
+`python scripts/uat.py` with Chrome against https://twiggy-genie-a4yq.onrender.com passed all three suites. Desktop (1440×900) took 9.66 seconds and mobile emulation (390×844) took 6.53 seconds. Both checked the exact preview, no premature order, one confirmation, cancellation and persisted state after reload. The public SDK suite took 4.75 seconds including the readiness check. It passed F1–F4 in the [agent guide](UAT.md). These are single-run elapsed times including client startup. The deployed revision, model use, database provider and remaining manual scenarios were not established by this run.
+
+## Direct DeepSeek and Render verification
+
+On 2026-12-23 UTC, commit `1225ae4` ran the in-process SQLite evaluator with Python 3.11.3, direct `deepseek-flash` and the same seed as the baseline. The command was `python evaluate.py --live --max-requests 51 --output .local/live-flash-suite.json`. Running it again consumes provider quota.
+
+| Suite | Passed | Unreachable | Failed | Violations | Live calls | Fallbacks | Median | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Supplied | 34/40 | 6 | 0 | 0 | 40 | 0 | 1419 ms | 2398 ms |
+| Companion | 12/12 | 0 | 0 | 0 | 11 | 0 | 1202.5 ms | 2023 ms |
+
+Cases 5, 6, 15, 20, 29 and 34 remain unreachable. These are supplied and synthetic cases only. Some commands bypass inference.
+
+Render deployed updated environment variables on `deploy/altare`. A separate public guest chat with sample 1 returned a live `deepseek-flash` preview (1,033 tokens, INR 272, 19 minutes). Order history was empty before confirmation. After confirmation the single order matched the quoted total. Cancellation persisted and the cart was empty.
+
+The subsequent Chrome run of `python scripts/uat.py` passed desktop (9.31 s), mobile emulation (6.95 s) and public MCP (5.20 s), including all eight schemas, authentication, dietary and budget checks, checkout isolation, replay rejection, tracking and cancellation. The exact dish ID tests can pass without the model. The separate guest chat established live inference.

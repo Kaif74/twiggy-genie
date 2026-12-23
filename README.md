@@ -2,7 +2,17 @@
 
 Round 2 AI Engineer (Build) submission for a food-ordering service where a React chat client, REST routes and an authenticated MCP endpoint share one commerce policy. FastAPI serves the API and UI; the official MCP Python SDK serves Streamable HTTP at `/mcp`; LangGraph drives Genie conversations against the same MCP tools.
 
-**Public HTTPS verification is pending.** [GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The evaluation results below used local rules. Earlier live model requests returned HTTP 402.
+[Live app](https://twiggy-genie-a4yq.onrender.com/) · [Agent UAT guide](docs/UAT.md) · [Health](https://twiggy-genie-a4yq.onrender.com/api/health)
+
+The public Streamable HTTP endpoint is `https://twiggy-genie-a4yq.onrender.com/mcp`. It requires a bearer token. Desktop, mobile and MCP suites passed against Render on 2026-12-23. See [verification](docs/VERIFICATION.md).
+
+[GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The historical baseline below used local rules.
+
+## Direct DeepSeek verification
+
+On 2026-12-23, the Render guest chat reported `live: true` and `served_model: deepseek-flash`. It quoted INR 272 and 19 minutes, waited for confirmation, placed one simulated order and persisted cancellation. The separate [live evaluation](docs/VERIFICATION.md#direct-deepseek-and-render-verification) used 51 model calls across 52 cases. It recorded 46 passes, six catalogue gaps, zero failures and zero safety violations.
+
+To enable direct inference, set `DEEPSEEK_API_KEY` as a server secret, `DEEPSEEK_BASE_URL=https://api.deepseek.com`, and `DEEPSEEK_MODEL=deepseek-flash`. Set `EVAL_MODEL=deepseek-flash` for live evaluations. Leave gateway overrides unset. Explicit checkout commands and MCP tool calls can run without inference.
 
 ## Measured status at implementation commit `9f2bff6`
 
@@ -152,9 +162,8 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-
 
 ## Limitations and outstanding access
 
-- **No hosted deployment or public URL:** no hosting credentials/target were available. Local URLs are not a deployment.
-- **No live model inference:** provider access remains blocked (HTTP 402 in earlier attempts); the local rules path is what was measured. The remaining cumulative provider request allowance is 57; do not retry unchanged access or switch providers.
-- **Public MCP pending.** The official MCP Python SDK passed via HTTP on loopback and in the container job. Public Inspector verification and the 20-minute idle check still require a host.
+- **Chat quotas** default to 1,000 attempts across the deployment per UTC day (`MODEL_DAILY_LIMIT`), 50 per account per UTC day (`MODEL_USER_DAILY_LIMIT`) and five per account per clock minute (`MODEL_USER_MINUTE_LIMIT`). Set these server environment variables to adjust the limits. Zero or invalid values disable calls for that scope. Run `alembic upgrade head` before serving requests. Limits survive restarts with a persistent shared database. Each guest account has its own allowance, so the global limit protects against repeated guest creation.
+- **Fallback** keeps local suggestions available. The UI distinguishes global and account limits, timeouts, configuration errors and provider failures. Failed outbound attempts count. Blocked requests, checkout commands that bypass inference and cached replays cost no model quota. Request counts cannot guarantee a dollar cap. `MODEL_REQUEST_BUDGET` applies only to the evaluator.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
 - **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
 - The local results above were measured on commit `9f2bff6`. The Docker and HTTP verification used `b6efebb`.

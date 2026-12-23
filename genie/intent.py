@@ -9,9 +9,11 @@ from typing import Literal
 
 import httpx
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 
 from .catalog import Diet
 from .db import ROOT
+from .quota import QuotaExceeded, reserve_chat_request
 
 DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
 DEFAULT_REQUEST_BUDGET = 57
@@ -118,10 +120,10 @@ def model_config():
     return None
 
 
-async def model_intent(text, usage):
+async def model_intent(text, usage, *, user_id=None):
     config = model_config()
     if not config:
-        usage.update(live=False, error="Missing API key")
+        usage.update(live=False, error="Missing API key", reason="configuration")
         return Intent()
     model, base, key = config["model"], config["base"], config["key"]
     schema = Intent.model_json_schema()
@@ -156,8 +158,16 @@ async def model_intent(text, usage):
     }
     usage["model"] = model
     try:
-        ledger = reserve_model_request()
-        usage["requests_remaining"] = ledger["remaining"]
+        if user_id is None:
+            usage["requests_remaining"] = reserve_model_request()["remaining"]
+        else:
+            reserve_chat_request(user_id)
+    except QuotaExceeded as e:
+        usage.update(live=False, reason=str(e))
+        return Intent()
+    except SQLAlchemyError:
+        usage.update(live=False, reason="quota_check")
+        return Intent()
     except (OSError, RuntimeError) as e:
         usage.update(live=False, error=str(e))
         return Intent()
@@ -193,6 +203,7 @@ async def model_intent(text, usage):
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
         usage.update(
             live=False,
+            reason="timeout" if isinstance(e, httpx.TimeoutException) else "provider",
             error=type(e).__name__,
             status=getattr(getattr(e, "response", None), "status_code", None),
         )
