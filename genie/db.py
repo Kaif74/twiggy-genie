@@ -60,6 +60,13 @@ class Base(DeclarativeBase):
     pass
 
 
+class ModelQuota(Base):
+    __tablename__ = "model_quota"
+    scope = C(S, primary_key=True)
+    window = C(Integer, nullable=False)
+    used = C(Integer, nullable=False)
+
+
 def pk():
     return C(S, primary_key=True, default=uid)
 
@@ -127,6 +134,7 @@ class Member(Base):
     __tablename__ = "members"
     cart = C(S, FK("carts.id"), primary_key=True)
     user = C(S, FK("users.id"), primary_key=True)
+    restrictions = C(JSON, nullable=True)
 
 
 class Line(Base):

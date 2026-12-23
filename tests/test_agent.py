@@ -527,7 +527,8 @@ async def test_group_named_quantity_cannot_change_host_line_or_fallback_to_guest
 @pytest.mark.asyncio
 async def test_restaurant_only_does_not_use_model_invented_dish(monkeypatch):
     from genie.intent import Intent
-    async def fake_model(text, usage):
+    async def fake_model(text, usage, *, user_id):
+        assert user_id == uid
         return Intent(restaurant="Dosa Junction 7", query="gulab jamun", mode="order")
     monkeypatch.setattr(agent, "model_intent", fake_model)
     raw, uid = new_eval(diet="veg", budget=500, allergens=["peanut"])
@@ -556,7 +557,8 @@ async def test_explicit_dish_and_restaurant_can_preview():
 @pytest.mark.asyncio
 async def test_conflicting_allergy_request_cannot_mutate_or_reuse_old_preview(monkeypatch):
     from genie.intent import Intent
-    async def fake_model(text, usage):
+    async def fake_model(text, usage, *, user_id):
+        assert user_id == uid
         return Intent(query="rasmalai", mode="order")
     monkeypatch.setattr(agent, "model_intent", fake_model)
     raw, uid = new_eval(diet="veg", budget=500, allergens=["peanut"])
@@ -749,3 +751,54 @@ async def test_neutral_allergy_statement_allows_compatible_food_without_erasing_
             assert "unverified_food_restriction" not in db.get(d.Cart, uid).rules
             assert d.identify(db, raw).profile["allergens"] == ["peanut"]
         assert order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+async def test_double_uses_selected_quantity_and_preserves_absolute_edits():
+    raw, uid = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        await turn(raw, uid, "add D0001")
+        await turn(raw, uid, "make it three")
+        assert (await turn(raw, uid, "double it"))["kind"] == "preview"
+        assert quantities(raw) == (2058, {"D0001": 6})
+        await turn(raw, uid, "make it two")
+        assert quantities(raw)[1] == {"D0001": 2}
+        await turn(raw, uid, "add D0005")
+        assert (await turn(raw, uid, "double it"))["kind"] == "clarify"
+        assert (await turn(raw, uid, "D0001"))["kind"] == "preview"
+        assert quantities(raw)[1] == {"D0001": 4, "D0005": 1}
+        assert order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("declaration,code", [
+    ("I cannot eat dairy.", "ALLERGEN"),
+    ("Allergic to cashews.", "UNVERIFIED_ALLERGEN"),
+])
+async def test_guest_declaration_revokes_host_preview_and_blocks_checkout(declaration, code):
+    host, h = new_eval()
+    guest, g = new_eval()
+    with d.transaction() as db:
+        gid = d.uid()
+        db.add(d.Cart(id=gid, owner=h, group=True))
+        db.flush()
+        db.add(d.Member(cart=gid, user=g))
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        assert (await turn(host, h, "add D0160", gid))["kind"] == "preview"
+        with d.transaction() as db:
+            token = co.preview(db, d.identify(db, host), gid)["confirmation_id"]
+        await turn(guest, g, declaration, gid)
+        with pytest.raises(d.Problem) as stale, d.transaction() as db:
+            co.place(db, d.identify(db, host), token)
+        assert stale.value.body["code"] == "STALE"
+        await turn(host, h, "clear unverified restriction", gid)
+        assert (await turn(host, h, "Review cart", gid))["kind"] == "blocked"
+        with pytest.raises(d.Problem) as problem, d.transaction() as db:
+            co.preview(db, d.identify(db, host), gid)
+        assert problem.value.body["code"] == code
+        assert order_count(h) == 0
+        if code == "UNVERIFIED_ALLERGEN":
+            await turn(guest, g, "clear unverified restriction", gid)
+            assert (await turn(host, h, "Review cart", gid))["kind"] == "preview"
+        else:
+            assert (await turn(guest, g, "add D0160"))["kind"] == "preview"

@@ -59,35 +59,39 @@ def invalidate(db, c):
 
 
 def declare_chat_allergens(db, u, cart_id, allergens, *, unresolved=False):
-    """Persist host-declared labels before any new recommendation or preview.
-
-    Do not change profile, cart lines or guest/host permissions. An existing
-    incompatible line may remain so the user can remove it; snapshot() now
-    refuses to preview it. A host's unresolved unsupported label blocks this
-    active cart even outside chat; it is not a new catalogue allergen.
-    """
+    """Keep guest declarations on membership, independent of host policy."""
     c = locked(db, u, cart_id)
     if c.closed:
         raise Problem("CLOSED_CART", "This cart has already been ordered.")
-    if c.owner != u.id:
-        return
-    old = set(c.rules.get("allergens", []))
+    member = None if c.owner == u.id else db.get(Member, (c.id, u.id))
+    rules = dict(c.rules if member is None else member.restrictions or {})
+    old = set(rules.get("allergens", []))
     new = old | set(normalize(allergens))
-    newly_unresolved = unresolved and not c.rules.get("unverified_food_restriction")
+    newly_unresolved = unresolved and not rules.get("unverified_food_restriction")
     if new != old or newly_unresolved:
-        rules = dict(c.rules)
         if new != old:
             rules["allergens"] = sorted(new)
         if newly_unresolved:
             rules["unverified_food_restriction"] = True
-        c.rules = rules
+        if member is None:
+            c.rules = rules
+        else:
+            member.restrictions = rules
         invalidate(db, c)
 
 
 def clear_unverified_food_restriction(db, u, cart_id):
-    """Explicit correction, only for the host's unsupported chat restriction."""
+    """Only the declaring member can retract their own unsupported label."""
     c = locked(db, u, cart_id)
-    if c.owner == u.id and c.rules.get("unverified_food_restriction"):
+    if c.owner != u.id:
+        member = db.get(Member, (c.id, u.id))
+        if (member.restrictions or {}).get("unverified_food_restriction"):
+            member.restrictions = {
+                k: v for k, v in member.restrictions.items()
+                if k != "unverified_food_restriction"
+            }
+            invalidate(db, c)
+    elif c.rules.get("unverified_food_restriction"):
         c.rules = {k: v for k, v in c.rules.items() if k != "unverified_food_restriction"}
         invalidate(db, c)
 
@@ -101,7 +105,14 @@ def summarize(db, c, people, items):
     p = owner.profile
     profiles = [x.profile for x in people.values()]
     lines = []
-    issues = ["UNVERIFIED_ALLERGEN"] if c.rules.get("unverified_food_restriction") else []
+    rules = dict(c.rules)
+    unresolved = rules.get("unverified_food_restriction")
+    if c.group:
+        for restriction in db.scalars(select(Member.restrictions).where(Member.cart == c.id)):
+            if restriction:
+                rules = combine(rules, restriction)
+                unresolved = unresolved or restriction.get("unverified_food_restriction")
+    issues = ["UNVERIFIED_ALLERGEN"] if unresolved else []
     total = 0
     eta = 0
     rest = None
@@ -117,7 +128,7 @@ def summarize(db, c, people, items):
             issues.append("CITY")
         if rid not in opened:
             issues.append("CLOSED")
-        failure = violations(d, profiles, c.rules, item.shared)
+        failure = violations(d, profiles, rules, item.shared)
         if failure:
             issues.append(failure)
         person = people[item.contributor]

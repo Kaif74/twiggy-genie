@@ -138,7 +138,18 @@ NO = {
 
 
 class Turn:
-    def __init__(self, client, user, text, memory, cart_id, request_id, notify, live):
+    def __init__(
+        self,
+        client,
+        user,
+        text,
+        memory,
+        cart_id,
+        request_id,
+        notify,
+        live,
+        evaluation=False,
+    ):
         self.client, self.user, self.text, self.mem = client, user, text, memory
         self.s = text.lower().strip(" \n.!?,")
         self.cart_id, self.request_id = cart_id, request_id
@@ -146,6 +157,7 @@ class Turn:
         self.trace = []
         self.usage = {}
         self.live = live
+        self.evaluation = evaluation
         self.scope = {"cart_id": cart_id} if cart_id else {}
 
     async def tool(self, name, **args):
@@ -183,7 +195,7 @@ class Turn:
         if not known and not unknown:
             return None
         prior_unknown = set(self.mem.get("unverified_restrictions", []))
-        # Write known host labels before discovery even if no compatible meal
+        # Write member declarations before discovery even if no compatible meal
         # is found. Existing approvals must not outlive a new restriction.
         try:
             with d.transaction() as db:
@@ -392,9 +404,8 @@ class Turn:
         if operation != "remove":
             if clarification := self.restriction_clarification():
                 return clarification
-            # Host declarations are persisted in Cart.rules. For guests,
-            # apply their chat-local exclusions to the requested line without
-            # attempting to rewrite the host's group policy.
+            # Check the requested line early. Commerce also enforces every
+            # member's declarations across the entire cart at checkout.
             allergens = set(self.mem.get("rules", {}).get("allergens", []))
             dish_id = args.get("dish_id")
             if allergens and operation == "set":
@@ -559,7 +570,13 @@ class Turn:
         self.mem.pop("options_revision", None)
         if not self.s.startswith("remove") and (clarification := self.restriction_clarification()):
             return clarification
-        ai = await model_intent(self.text, self.usage) if self.live else Intent()
+        ai = (
+            await model_intent(
+                self.text, self.usage, user_id=None if self.evaluation else self.user.id
+            )
+            if self.live
+            else Intent()
+        )
         try:
             ai = parse(self.text, ai)
             avoid = normalize(ai.allergens)
@@ -621,6 +638,7 @@ class Turn:
             ]
 
         target = cart_edit_target(self.text, ai.mode)
+        double = bool(re.search(r"\bdouble it\b", self.s))
         if self.quantity_followup and target is None:
             answer = re.sub(r"^(?:the|my)\s+", "", self.s)
             answer = re.sub(r"\s+please$", "", answer)
@@ -629,6 +647,7 @@ class Turn:
                     return result("The cart changed. Review it again.", "clarify")
                 ai.mode = "quantity"
                 ai.quantity = self.quantity_followup["quantity"]
+                double = self.quantity_followup.get("double", False)
                 target = answer
                 self.mem["last_search"] = {**previous, "quantity": ai.quantity}
             elif not re.match(
@@ -659,9 +678,15 @@ class Turn:
                 ):
                     self.mem["quantity_followup"] = {
                         "quantity": ai.quantity, "revision": cart["revision"],
+                        "double": double,
                     }
                 return result("Which item should I change?", "clarify")
             line = selected[0]
+            if ai.mode == "quantity" and double:
+                ai.quantity = 2 * line["quantity"]
+                if ai.quantity > 100:
+                    return result("Maximum quantity is 100.", "blocked")
+                self.mem["last_search"]["quantity"] = ai.quantity
             if ai.mode != "swap":
                 return await self.edit(
                     {
@@ -856,6 +881,7 @@ async def conversation(
     base="http://127.0.0.1:8000",
     notify=None,
     live=False,
+    evaluation=False,
 ):
     key = d.digest(user.id + "|" + str(cart_id))
     with d.transaction() as db:
@@ -874,18 +900,30 @@ async def conversation(
         memory = dict(chat.state)
     reply = None
     try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app) if app else None,
-            headers={"Authorization": "Bearer " + raw},
-            timeout=25,
-        ) as http, streamable_http_client(base + "/mcp", http_client=http) as (
-            rx,
-            tx,
-            _,
-        ), ClientSession(rx, tx) as client:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app) if app else None,
+                headers={"Authorization": "Bearer " + raw},
+                timeout=25,
+            ) as http,
+            streamable_http_client(base + "/mcp", http_client=http) as (
+                rx,
+                tx,
+                _,
+            ),
+            ClientSession(rx, tx) as client,
+        ):
             await client.initialize()
             turn = Turn(
-                client, user, text, memory, cart_id, request_id, notify, live
+                client,
+                user,
+                text,
+                memory,
+                cart_id,
+                request_id,
+                notify,
+                live,
+                evaluation,
             )
             reply = await turn.run()
         return reply

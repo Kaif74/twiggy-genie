@@ -95,6 +95,15 @@ type Order = {
   created: number;
 };
 type Trace = { name: string; ms: number; code: string };
+const fallbackText: Record<string, string> = {
+  daily: "Daily AI limit reached for this demo. Resets at midnight UTC",
+  user_daily: "You've reached your daily AI limit. Resets at midnight UTC",
+  user_minute: "Too many AI requests. Try again in a minute",
+  quota_check: "Couldn't check the AI limit. Try again shortly",
+  timeout: "DeepSeek timed out. Try again shortly",
+  configuration: "AI isn't configured",
+  provider: "DeepSeek request failed. Try again shortly",
+};
 type Chat = {
   text: string;
   kind?: string;
@@ -105,7 +114,7 @@ type Chat = {
   order?: Order;
   total?: number;
   weather?: string;
-  usage?: { live?: boolean };
+  usage?: { live?: boolean; reason?: string };
 };
 type Group = { cart_id: string; host: string };
 const cities = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"];
@@ -1066,7 +1075,9 @@ function App() {
                         </div>
                       )}
                     {m.usage?.live === false && (
-                      <small>Provider unavailable · Local suggestions</small>
+                      <small>
+                        {fallbackText[m.usage.reason ?? ""] ?? "DeepSeek request failed"} · Local suggestions
+                      </small>
                     )}
                   </div>
                 </article>
