@@ -8,6 +8,7 @@ Voice checks use controlled browser API mocks, not a physical microphone.
 import os
 from pathlib import Path
 
+from accessibility_check import check_accessibility
 from playwright.sync_api import expect, sync_playwright
 
 url = os.environ.get("TEST_URL", "http://127.0.0.1:8031")
@@ -127,4 +128,5 @@ with sync_playwright() as p:
     assert not denied_errors, denied_errors
     denied.close()
     print("PASS voice denied mic/text fallback", flush=True)
+    check_accessibility(browser, url)
     browser.close()
