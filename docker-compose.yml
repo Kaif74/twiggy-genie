@@ -1,0 +1,34 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: twiggy
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-twiggy-only}
+      POSTGRES_DB: twiggy
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twiggy -d twiggy"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://twiggy:${POSTGRES_PASSWORD:-local-twiggy-only}@db:5432/twiggy
+      PUBLIC_HOSTS: ${PUBLIC_HOSTS:-localhost,127.0.0.1}
+      SECURE_COOKIE: ${SECURE_COOKIE:-0}
+      WEATHER: ${WEATHER:-off}
+      SIM_SPEED: ${SIM_SPEED:-1}
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    restart: unless-stopped
+
+volumes:
+  pgdata:

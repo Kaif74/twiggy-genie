@@ -1,0 +1,1788 @@
+import React, { useState, useEffect, useRef, useId, useLayoutEffect } from "react";
+import { createRoot } from "react-dom/client";
+import {
+  ArrowUp,
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Clock3,
+  Copy,
+  History,
+  MapPin,
+  Mic,
+  Minus,
+  Plus,
+  Settings2,
+  ShoppingBag,
+  SlidersHorizontal,
+  Users,
+  Volume2,
+  X,
+  LogOut,
+  Menu,
+  Search,
+  Trash2,
+  Utensils,
+  AudioLines,
+  MessageCircle,
+  Leaf,
+  LoaderCircle,
+  Link2,
+} from "lucide-react";
+import { Bag, Genie, Plate } from "./Art";
+import "./style.css";
+
+type Profile = {
+  city: string;
+  diet: string;
+  allergens: string[];
+  address: string;
+  budget: number;
+  lat?: number | null;
+  lng?: number | null;
+};
+type User = {
+  name: string;
+  id: string;
+  demo: boolean;
+  profile: Profile;
+  preferences: { enabled?: boolean; spice?: string; cuisine?: string };
+};
+type Dish = {
+  id: string;
+  name: string;
+  price: number;
+  allergens: string[];
+  veg_type: string;
+  jain_friendly: boolean;
+  eta_minutes: number;
+  spice_level: number;
+  restaurant: string;
+  why?: string[];
+};
+type Line = {
+  name: string;
+  line_id: string;
+  quantity: number;
+  subtotal: number;
+  mine: boolean;
+  contributor: string;
+  shared: boolean;
+  veg_type: string;
+};
+type Basket = {
+  items: Line[];
+  budget: number;
+  total: number;
+  eta_minutes: number;
+  revision: number;
+  restaurant: string;
+  group: boolean;
+  host: boolean;
+  cart_id: string;
+  blockers: string[];
+  members: string[];
+  closed: boolean;
+};
+type Order = {
+  order_id: string;
+  status: string;
+  can_cancel: boolean;
+  restaurant: string;
+  total: number;
+  items: Line[];
+  created: number;
+};
+type Trace = { name: string; ms: number; code: string };
+const fallbackText: Record<string, string> = {
+  daily: "Daily AI limit reached for this demo. Resets at midnight UTC",
+  user_daily: "You've reached your daily AI limit. Resets at midnight UTC",
+  user_minute: "Too many AI requests. Try again in a minute",
+  quota_check: "Couldn't check the AI limit. Try again shortly",
+  timeout: "DeepSeek timed out. Try again shortly",
+  configuration: "AI isn't configured",
+  provider: "DeepSeek request failed. Try again shortly",
+};
+type Chat = {
+  text: string;
+  kind?: string;
+  mine?: boolean;
+  options?: Dish[];
+  cart?: Basket;
+  trace?: Trace[];
+  order?: Order;
+  total?: number;
+  weather?: string;
+  usage?: { live?: boolean; reason?: string };
+};
+type Group = { cart_id: string; host: string };
+const cities = ["Bengaluru", "Chennai", "Delhi", "Hyderabad", "Mumbai", "Pune"];
+const diets: Record<string, string> = {
+  veg: "Vegetarian",
+  jain: "Jain",
+  eggetarian: "Eggetarian",
+  nonveg: "Non-vegetarian",
+};
+const allergens = [
+  "dairy",
+  "egg",
+  "gluten",
+  "peanut",
+  "shellfish",
+  "soy",
+  "tree_nut",
+];
+const starts = [
+  ["Quick bites", "Ready in 30 min", "Show me a meal within 30 minutes"],
+  ["Spice it up", "Something fiery", "Something spicy under ₹300"],
+  ["Light & fresh", "Feel-good meals", "Show me a light vegetarian salad"],
+  ["Under ₹250", "Pocket-friendly picks", "Show me dishes under ₹250"],
+];
+const statuses = [
+  "PLACED",
+  "ACCEPTED",
+  "PREPARING",
+  "OUT_FOR_DELIVERY",
+  "DELIVERED",
+];
+const pretty = (v: string) => v.toLowerCase().replaceAll("_", " ");
+// A rendered document never switches its account ID in place. Replacing the
+// document clears all previous account state, including pending forms, chat,
+// group membership, orders and streaming callbacks.
+let currentAccountId: string | undefined;
+let accountTransitioning = false;
+const ACCOUNT_SIGNAL = "twiggy-account-change";
+const ACCOUNT_INVALIDATED = "twiggy-account-invalidated";
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message);
+  }
+}
+function invalidateAccount() {
+  if (accountTransitioning) return;
+  accountTransitioning = true;
+  window.dispatchEvent(new Event(ACCOUNT_INVALIDATED));
+}
+function publishAccountChange() {
+  // Only signal that a cookie changed. Never transmit profile data or credentials.
+  try {
+    localStorage.setItem(ACCOUNT_SIGNAL, crypto.randomUUID());
+  } catch {
+    // Some browsers disable storage; focus revalidation is a fallback.
+  }
+  try {
+    const channel = new BroadcastChannel(ACCOUNT_SIGNAL);
+    channel.postMessage("changed");
+    channel.close();
+  } catch {
+    // BroadcastChannel is not available on all browsers.
+  }
+  invalidateAccount();
+}
+function accountHeaders(unbound = false): Record<string, string> {
+  if (accountTransitioning) throw Error("Your account is changing.");
+  if (unbound) return {};
+  if (!currentAccountId) throw Error("Your account is still loading.");
+  return { "X-Twiggy-User": currentAccountId };
+}
+async function api(
+  path: string,
+  body?: unknown,
+  method = body ? "POST" : "GET",
+  unbound = false,
+) {
+  const headers = accountHeaders(unbound);
+  const r = await fetch("/api/" + path, {
+    method,
+    headers: { "Content-Type": "application/json", ...headers },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const x = await r.json();
+  if (accountTransitioning) throw Error("Your account is changing.");
+  if (!r.ok || x.ok === false) {
+    if (
+      headers["X-Twiggy-User"] &&
+      (x.code === "UNAUTHORIZED" || x.code === "ACCOUNT_CHANGED")
+    )
+      invalidateAccount();
+    throw new ApiError(
+      x.message || "Unable to complete that request.",
+      r.status,
+      x.code,
+    );
+  }
+  return x;
+}
+function IconBtn({
+  title,
+  children,
+  onClick,
+  cls = "",
+}: {
+  title: string;
+  children: React.ReactNode;
+  onClick: React.MouseEventHandler<HTMLButtonElement>;
+  cls?: string;
+}) {
+  return (
+    <button
+      className={"icon " + cls}
+      aria-label={title}
+      title={title}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+function Modal({
+  title,
+  close,
+  children,
+}: {
+  title: string;
+  close: () => void;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const headingId = useId();
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    dialog.showModal();
+    return () => {
+      if (dialog.open) dialog.close();
+    };
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={headingId}
+      onCancel={(e) => {
+        e.preventDefault();
+        close();
+      }}
+      onClick={(e) => {
+        if (e.target === ref.current) close();
+      }}
+    >
+      <div className="sheet">
+        <div className="flex items-center justify-between mb-5">
+          <h2 id={headingId}>{title}</h2>
+          <IconBtn title="Close" onClick={close}>
+            <X />
+          </IconBtn>
+        </div>
+        {children}
+      </div>
+    </dialog>
+  );
+}
+function ProfileEditor({
+  user,
+  save,
+  auth = false,
+}: {
+  user: User;
+  save: (u: User) => void;
+  auth?: boolean;
+}) {
+  const [profile, set] = useState<Profile>(user.profile);
+  const [name, setName] = useState(user.demo ? "" : user.name);
+  const [signup, sign] = useState(true);
+  const [prefs, update] = useState(user.preferences);
+  const [error, fail] = useState("");
+  const [busy, spin] = useState(false);
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(e.currentTarget));
+    spin(true);
+    try {
+      save(
+        auth
+          ? await api(
+              "auth/" + (signup ? "signup" : "login"),
+              signup ? { ...data, name, profile } : data,
+            )
+          : await api(
+              "me",
+              { name: name || user.name, profile, preferences: prefs },
+              "PATCH",
+            ),
+      );
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      spin(false);
+    }
+  }
+  return (
+    <form onSubmit={submit} className="form">
+      {auth && (
+        <>
+          <div className="switch">
+            <button
+              type="button"
+              className={signup ? "on" : ""}
+              onClick={() => sign(true)}
+            >
+              Create account
+            </button>
+            <button
+              type="button"
+              className={!signup ? "on" : ""}
+              onClick={() => sign(false)}
+            >
+              Log in
+            </button>
+          </div>
+          <label>
+            Email
+            <input name="email" type="email" autoComplete="email" required />
+          </label>
+          <label>
+            Password
+            <input
+              name="password"
+              type="password"
+              autoComplete={signup ? "new-password" : "current-password"}
+              required
+              minLength={8}
+              placeholder="At least 8 characters"
+            />
+          </label>
+        </>
+      )}
+      {(!auth || signup) && (
+        <>
+          <label>
+            Name
+            <input
+              required={auth}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Your name"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label>
+              City
+              <select
+                value={profile.city}
+                onChange={(e) =>
+                  set({
+                    ...profile,
+                    city: e.target.value,
+                    lat: null,
+                    lng: null,
+                  })
+                }
+              >
+                {cities.map((c) => (
+                  <option key={c}>{c}</option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Budget (₹)
+              <input
+                min={0}
+                max={1000000}
+                required
+                type="number"
+                value={profile.budget}
+                onChange={(e) =>
+                  set({ ...profile, budget: Number(e.target.value) })
+                }
+              />
+            </label>
+          </div>
+          <label>
+            Delivery address
+            <input
+              value={profile.address}
+              onChange={(e) =>
+                set({
+                  ...profile,
+                  address: e.target.value,
+                  lat: null,
+                  lng: null,
+                })
+              }
+              placeholder="Use a sample address for this demo"
+            />
+          </label>
+          <details>
+            <summary>Delivery coordinates · optional</summary>
+            <div className="grid grid-cols-2 gap-3">
+              {(["lat", "lng"] as const).map((k) => (
+                <label key={k}>
+                  {k === "lat" ? "Latitude" : "Longitude"}
+                  <input
+                    type="number"
+                    step="any"
+                    value={profile[k] ?? ""}
+                    onChange={(e) =>
+                      set({
+                        ...profile,
+                        [k]:
+                          e.target.value === "" ? null : Number(e.target.value),
+                      })
+                    }
+                  />
+                </label>
+              ))}
+            </div>
+            <small>Otherwise we estimate travel from the city centre.</small>
+          </details>
+          <label>
+            Diet
+            <select
+              value={profile.diet}
+              onChange={(e) => set({ ...profile, diet: e.target.value })}
+            >
+              {Object.entries(diets).map(([v, l]) => (
+                <option key={v} value={v}>
+                  {l}
+                </option>
+              ))}
+            </select>
+          </label>
+          <fieldset>
+            <legend>Allergens to avoid</legend>
+            <div className="chips">
+              {allergens.map((a) => (
+                <button
+                  type="button"
+                  key={a}
+                  aria-pressed={profile.allergens.includes(a)}
+                  className={profile.allergens.includes(a) ? "picked" : ""}
+                  onClick={() =>
+                    set({
+                      ...profile,
+                      allergens: profile.allergens.includes(a)
+                        ? profile.allergens.filter((x) => x !== a)
+                        : [...profile.allergens, a],
+                    })
+                  }
+                >
+                  {profile.allergens.includes(a) && <Check size={13} />}
+                  {pretty(a)}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+          {!auth && (
+            <>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={prefs.enabled !== false}
+                  onChange={(e) =>
+                    update({ ...prefs, enabled: e.target.checked })
+                  }
+                />
+                Remember my favourites
+              </label>
+              {prefs.enabled !== false && (
+                <div className="grid grid-cols-2 gap-3">
+                  <label>
+                    Spice
+                    <select
+                      value={prefs.spice || "any"}
+                      onChange={(e) =>
+                        update({ ...prefs, spice: e.target.value })
+                      }
+                    >
+                      <option value="any">Any</option>
+                      <option value="mild">Mild</option>
+                      <option value="spicy">Spicy</option>
+                    </select>
+                  </label>
+                  <label>
+                    Cuisine
+                    <input
+                      value={prefs.cuisine || ""}
+                      onChange={(e) =>
+                        update({ ...prefs, cuisine: e.target.value })
+                      }
+                      placeholder="Any"
+                    />
+                  </label>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() =>
+                  update({ enabled: false, spice: "any", cuisine: "" })
+                }
+              >
+                Clear preferences & disable memory
+              </button>
+            </>
+          )}
+        </>
+      )}
+      {error && <p role="alert">{error}</p>}
+      <button disabled={busy} className="primary">
+        {busy
+          ? "Saving…"
+          : auth
+            ? signup
+              ? "Create account"
+              : "Log in"
+            : "Save preferences"}
+      </button>
+    </form>
+  );
+}
+function App() {
+  const joiningGroup = useRef(false);
+  const [user, U] = useState<User>(),
+    [cart, C] = useState<Basket>(),
+    [orders, O] = useState<Order[]>([]),
+    [historyState, historyStatus] = useState<
+      "loading" | "ready" | "unavailable"
+    >("loading"),
+    [recovery, setRecovery] = useState<
+      "checking" | "unavailable" | "checked" | null
+    >(null),
+    [msg, M] = useState<Chat[]>([]),
+    [modal, show] = useState(""),
+    [input, I] = useState(""),
+    [busy, B] = useState(false),
+    [err, E] = useState(""),
+    [group, G] = useState(""),
+    [groups, groupsSet] = useState<Group[]>([]),
+    [link, L] = useState(""),
+    [listen, mic] = useState(false),
+    [sound, voice] = useState(false),
+    [search, Q] = useState(""),
+    [finds, F] = useState<any[]>([]),
+    [shared, share] = useState(false),
+    [sessionChanging, setSessionChanging] = useState(false);
+  const scroll = useRef<HTMLDivElement>(null),
+    rec = useRef<any>(null),
+    textbox = useRef<HTMLInputElement>(null),
+    modalOpener = useRef<HTMLButtonElement>(null);
+
+  // A mobile drawer can be replaced by another dialog. Return to the
+  // original page control, not a button inside that now-unmounted drawer.
+  useLayoutEffect(() => {
+    if (modal || !modalOpener.current) return;
+    const opener = modalOpener.current;
+    modalOpener.current = null;
+    const canFocus = (el: HTMLElement | null): el is HTMLElement =>
+      !!el &&
+      el.isConnected &&
+      el.getClientRects().length > 0 &&
+      !el.matches(":disabled") &&
+      getComputedStyle(el).visibility !== "hidden";
+    const target = [
+      opener,
+      textbox.current,
+      document.querySelector<HTMLButtonElement>("header .location"),
+    ].find(canFocus);
+    target?.focus({ preventScroll: true });
+  }, [modal]);
+
+  const active = orders.find(
+    (o) => !["DELIVERED", "CANCELLED"].includes(o.status),
+  );
+  const error = (e: unknown) => E(e instanceof Error ? e.message : String(e));
+  const orderRead = useRef(0),
+    cartRead = useRef(0);
+  const recoveryAccount = useRef<string | null>(null);
+  const checking = useRef(false),
+    sending = useRef(false);
+  const view = useRef({ user: user?.id, group });
+  view.current = { user: user?.id, group };
+  const recoveryPending = recovery === "checking" || recovery === "unavailable";
+
+  async function readHistory() {
+    const read = ++orderRead.current;
+    historyStatus("loading");
+    try {
+      const list = await api("orders");
+      if (!Array.isArray(list)) throw Error("Order history unavailable.");
+      if (read !== orderRead.current) return;
+      O(list);
+      historyStatus("ready");
+    } catch (e) {
+      if (read !== orderRead.current) return;
+      O([]);
+      historyStatus("unavailable");
+      error(e);
+    }
+  }
+  function load() {
+    void readHistory();
+    api("groups").then(groupsSet).catch(error);
+  }
+  function refresh() {
+    const read = ++cartRead.current;
+    const owner = view.current.user;
+    const selected = view.current.group;
+    api("cart" + (selected ? "?cart_id=" + selected : ""))
+      .then((basket) => {
+        if (
+          read === cartRead.current &&
+          owner === view.current.user &&
+          selected === view.current.group
+        )
+          C(basket);
+      })
+      .catch(error);
+  }
+  // A lost receipt is not evidence of a failed checkout. Never replay the
+  // mutation: invalidate older reads and reconcile the actual account state.
+  async function reconcileInterruptedTurn(owner: string) {
+    if (checking.current || owner !== view.current.user) return;
+    checking.current = true;
+    recoveryAccount.current = owner;
+    const selected = view.current.group;
+    const orderVersion = ++orderRead.current;
+    const cartVersion = ++cartRead.current;
+    setRecovery("checking");
+    historyStatus("loading");
+    try {
+      const sameAccount = async () =>
+        (await api("me")).id === owner && view.current.user === owner;
+      if (!(await sameAccount())) throw Error("Account changed");
+      async function readCart(path: string): Promise<Basket> {
+        const basket = await api(path);
+        if (!Array.isArray(basket?.items)) throw Error("Cart unavailable.");
+        return basket;
+      }
+      const results = await Promise.allSettled([
+        api("orders").then((list) => {
+          if (!Array.isArray(list)) throw Error("Order history unavailable.");
+          return list;
+        }),
+        readCart("cart" + (selected ? "?cart_id=" + selected : "")).then(
+          async (basket) => {
+            if (selected && basket.closed)
+              return { basket: await readCart("cart"), closed: true };
+            return { basket, closed: false };
+          },
+        ),
+      ]);
+      if (
+        !(await sameAccount()) ||
+        selected !== view.current.group ||
+        orderVersion !== orderRead.current ||
+        cartVersion !== cartRead.current
+      )
+        throw Error("Account or cart changed");
+      const [history, basket] = results;
+      if (history.status === "fulfilled") {
+        O(history.value);
+        historyStatus("ready");
+      } else {
+        O([]);
+        historyStatus("unavailable");
+      }
+      if (basket.status === "fulfilled") {
+        C(basket.value.basket);
+        if (basket.value.closed) {
+          G("");
+          L("");
+          share(false);
+        }
+      }
+      setRecovery(
+        history.status === "fulfilled" && basket.status === "fulfilled"
+          ? "checked"
+          : "unavailable",
+      );
+    } catch {
+      if (owner === view.current.user) {
+        if (orderVersion === orderRead.current) {
+          O([]);
+          historyStatus("unavailable");
+        }
+        setRecovery("unavailable");
+      }
+    } finally {
+      checking.current = false;
+    }
+  }
+  useEffect(() => {
+    if (recoveryAccount.current && recoveryAccount.current !== user?.id) {
+      recoveryAccount.current = null;
+      setRecovery(null);
+    }
+  }, [user?.id]);
+  function newGroup(id: string) {
+    G(id);
+    M([]);
+    C(undefined);
+    share(false);
+    L("");
+    show("");
+    load();
+  }
+  useEffect(() => {
+    function reloadAccount() {
+      setSessionChanging(true);
+      try {
+        window.speechSynthesis?.cancel();
+        rec.current?.abort?.();
+      } finally {
+        location.reload();
+      }
+    }
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === ACCOUNT_SIGNAL && e.newValue) invalidateAccount();
+    };
+    let channel: BroadcastChannel | undefined;
+    window.addEventListener(ACCOUNT_INVALIDATED, reloadAccount);
+    window.addEventListener("storage", onStorage);
+    try {
+      channel = new BroadcastChannel(ACCOUNT_SIGNAL);
+      channel.onmessage = invalidateAccount;
+    } catch {
+      // Storage event and focus/visibility checks still provide recovery.
+    }
+    let checking = false;
+    async function validateAccount() {
+      if (
+        !currentAccountId ||
+        accountTransitioning ||
+        checking ||
+        document.visibilityState !== "visible"
+      )
+        return;
+      checking = true;
+      try {
+        const actual: User = await api("me", undefined, "GET", true);
+        if (actual.id !== currentAccountId) invalidateAccount();
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) invalidateAccount();
+        else if (!accountTransitioning) error(e);
+      } finally {
+        checking = false;
+      }
+    }
+    window.addEventListener("focus", validateAccount);
+    window.addEventListener("pageshow", validateAccount);
+    document.addEventListener("visibilitychange", validateAccount);
+    api("me", undefined, "GET", true)
+      .catch((e) => {
+        // Only an absent/expired session needs a demo account. A transport or
+        // server error must not replace an existing signed-in cookie.
+        if (e instanceof ApiError && e.status === 401)
+          return api("auth/demo", {}, "POST", true);
+        throw e;
+      })
+      .then((u: User) => {
+        if (accountTransitioning) return;
+        currentAccountId = u.id;
+        U(u);
+        load();
+      })
+      .catch(error);
+    return () => {
+      channel?.close();
+      window.removeEventListener(ACCOUNT_INVALIDATED, reloadAccount);
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("focus", validateAccount);
+      window.removeEventListener("pageshow", validateAccount);
+      document.removeEventListener("visibilitychange", validateAccount);
+    };
+  }, []);
+  useEffect(() => {
+    if (!user || busy) return;
+    async function joinFromHash() {
+      if (accountTransitioning) return;
+      const code = new URLSearchParams(location.hash.slice(1)).get("join");
+      if (!code || joiningGroup.current) return;
+      history.replaceState(null, "", "/");
+      joiningGroup.current = true;
+      B(true);
+      try {
+        const joined = await api("groups/join", { invite: code });
+        newGroup(joined.cart_id);
+      } catch (e) {
+        error(e);
+      } finally {
+        joiningGroup.current = false;
+        B(false);
+      }
+    }
+    window.addEventListener("hashchange", joinFromHash);
+    void joinFromHash();
+    return () => window.removeEventListener("hashchange", joinFromHash);
+  }, [user?.id, busy]);
+  useEffect(() => {
+    if (!user) return;
+    refresh();
+    if (!group) return;
+    const s = new EventSource("/api/events?cart_id=" + group);
+    s.onmessage = (e) => {
+      if (accountTransitioning) return;
+      const x = JSON.parse(e.data);
+      if (view.current.group !== group || view.current.user !== user.id) return;
+      if (x.closed) {
+        s.close();
+        // The sender or receipt readback owns checkout-related closure.
+        if (!sending.current && !checking.current) newGroup("");
+      } else if (!checking.current) {
+        C(x);
+      }
+    };
+    return () => s.close();
+  }, [user?.id, group]);
+  useEffect(() => {
+    if (!active || historyState !== "ready") return;
+    const owner = view.current.user;
+    const s = new EventSource("/api/events?order_id=" + active.order_id);
+    s.onmessage = (e) => {
+      if (accountTransitioning) return;
+      const x: Order = JSON.parse(e.data);
+      if (owner !== view.current.user) return;
+      O((list) =>
+        list.map((o) => {
+          if (
+            o.order_id !== x.order_id ||
+            ["CANCELLED", "DELIVERED"].includes(o.status)
+          )
+            return o;
+          return x.status === "CANCELLED" ||
+            statuses.indexOf(x.status) >= statuses.indexOf(o.status)
+            ? x
+            : o;
+        }),
+      );
+      if (x.status === "DELIVERED" || x.status === "CANCELLED") s.close();
+    };
+    return () => s.close();
+  }, [active?.order_id, historyState]);
+  useEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight;
+  }, [msg]);
+  useEffect(() => {
+    if (!err) return;
+    const id = setTimeout(() => E(""), 5500);
+    return () => clearTimeout(id);
+  }, [err]);
+  useEffect(() => {
+    if (modal !== "browse") return;
+    let still = true;
+    const id = setTimeout(
+      () =>
+        api("restaurants?query=" + encodeURIComponent(search))
+          .then((d) => {
+            if (still) F(d.restaurants);
+          })
+          .catch(error),
+      180,
+    );
+    return () => {
+      still = false;
+      clearTimeout(id);
+    };
+  }, [modal, search, user]);
+  async function send(text = input) {
+    if (!text.trim() || busy || !user || accountTransitioning) return;
+    I("");
+    if (
+      sending.current ||
+      recoveryPending ||
+      (recovery === "checked" && text !== "Review cart")
+    ) return;
+    sending.current = true;
+    setRecovery(null);
+    B(true);
+    show("");
+    E("");
+    window.speechSynthesis?.cancel();
+    M((old) => [
+      ...old,
+      {
+        mine: true,
+        text: text.replace(
+          /^(add|shared) D[0-9]+$/i,
+          shared ? "Add shared dish" : "Add selected dish",
+        ),
+      },
+      { text: "", trace: [] },
+    ]);
+    const last = (fn: (x: Chat) => Chat) =>
+      M((a) => [...a.slice(0, -1), fn(a[a.length - 1])]);
+    let receivedDone = false;
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...accountHeaders() },
+        body: JSON.stringify({
+          text,
+          cart_id: group || null,
+          request_id: crypto.randomUUID(),
+        }),
+      });
+      if (res.status === 401 || res.status === 409) {
+        const failure = await res
+          .clone()
+          .json()
+          .catch(() => ({}));
+        if (res.status === 401 || failure.code === "ACCOUNT_CHANGED")
+          invalidateAccount();
+      }
+      if (!res.ok || !res.body)
+        throw Error("Message failed. Review your cart before retrying.");
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let carry = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (accountTransitioning) {
+          await reader.cancel();
+          throw Error("Your account is changing.");
+        }
+        if (done) break;
+        const parts = (carry + value).split("\n");
+        carry = parts.pop() || "";
+        for (const row of parts) {
+          if (!row) continue;
+          const x = JSON.parse(row);
+          if (x.error) throw Error(x.error);
+          if (x.tool)
+            last((m) => ({ ...m, trace: [...(m.trace || []), x.tool] }));
+          if (x.delta) last((m) => ({ ...m, text: m.text + x.delta }));
+          if (x.done) {
+            receivedDone = true;
+            last(() => x.done);
+            if (sound && "speechSynthesis" in window) {
+              const v = new SpeechSynthesisUtterance(x.done.text);
+              v.lang = "en-IN";
+              window.speechSynthesis.speak(v);
+            }
+            if (x.done.order) {
+              load();
+              if (group) {
+                G("");
+                L("");
+                share(false);
+              }
+            }
+            if (x.done.kind === "memory") api("me").then(U);
+          }
+        }
+      }
+      if (!receivedDone) throw Error("Reply ended before receipt");
+    } catch {
+      if (!receivedDone) {
+        last(() => ({
+          text: "The reply was interrupted. The action may have completed; check your order history and cart before retrying.",
+          kind: "blocked",
+        }));
+        await reconcileInterruptedTurn(user.id);
+      }
+    } finally {
+      sending.current = false;
+      B(false);
+      if (receivedDone) refresh();
+      textbox.current?.focus();
+    }
+  }
+  function dictate() {
+    if (listen) {
+      rec.current?.stop();
+      return;
+    }
+    const Factory =
+      (window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition;
+    if (!Factory) {
+      E("This browser has no voice input. You can type instead.");
+      return;
+    }
+    window.speechSynthesis?.cancel();
+    const api = new Factory();
+    rec.current = api;
+    api.lang = "en-IN";
+    api.onresult = (e: any) => {
+      I(e.results[0][0].transcript);
+      textbox.current?.focus();
+    };
+    api.onerror = () => {
+      mic(false);
+      E("Couldn’t hear you. Check the microphone or type instead.");
+    };
+    api.onend = () => mic(false);
+    mic(true);
+    api.start();
+  }
+  async function edit(line: Line, qty: number) {
+    if (!cart || busy || recoveryPending) return;
+    B(true);
+    E("");
+    try {
+      const updated =
+        qty > 0
+          ? await api(
+              "cart/items/" + encodeURIComponent(line.line_id),
+              {
+                cart_id: group || null,
+                quantity: qty,
+                expected_revision: cart.revision,
+              },
+              "PATCH",
+            )
+          : await api("cart/items", {
+              line_id: line.line_id,
+              cart_id: group || null,
+              expected_revision: cart.revision,
+              operation: "remove",
+            });
+      C(updated);
+      M((old) => [
+        ...old,
+        {
+          text:
+            qty > 0
+              ? "Cart updated. Review the new total before ordering."
+              : "Item removed. Review your updated cart before ordering.",
+        },
+      ]);
+    } catch (e) {
+      error(e);
+      refresh();
+    } finally {
+      B(false);
+    }
+  }
+  function pick(id: string) {
+    send((group && shared ? "shared " : "add ") + id);
+  }
+  async function invite() {
+    if (busy || recoveryPending) return;
+    try {
+      const res = await api("groups", { cart_id: group || null });
+      if (!group) newGroup(res.cart_id);
+      L(location.origin + "/#join=" + res.invite);
+      show("group");
+    } catch (e) {
+      error(e);
+    }
+  }
+  function track(o: Order) {
+    return (
+      <div key={o.order_id} className="order">
+        <small>
+          #{o.order_id.slice(0, 7)} · ₹{o.total}
+        </small>
+        <strong>{o.restaurant}</strong>
+        <div>{o.items.map((i) => i.quantity + " × " + i.name).join(", ")}</div>
+        <p className="capitalize">{pretty(o.status)}</p>
+        {o.status !== "CANCELLED" && (
+          <div className="flex gap-1 my-2">
+            {statuses.map((s, i) => (
+              <i
+                key={s}
+                className={i <= statuses.indexOf(o.status) ? "done" : ""}
+              />
+            ))}
+          </div>
+        )}
+        {o.can_cancel && (
+          <button
+            onClick={() =>
+              api("orders/" + o.order_id + "/cancel", {})
+                .then(load)
+                .catch(error)
+            }
+          >
+            Cancel order
+          </button>
+        )}
+      </div>
+    );
+  }
+  const profile = user?.profile;
+  const open =
+    (id: string): React.MouseEventHandler<HTMLButtonElement> =>
+    (event) => {
+      if (id && !modal) modalOpener.current = event.currentTarget;
+      show(id);
+    };
+  const side = (
+    <>
+      <div className="brand">
+        <Genie size={43} />
+        <b>
+          Twiggy<span>.</span>
+        </b>
+      </div>
+      <button
+        className="new"
+        disabled={busy || recoveryPending}
+        onClick={async () => {
+          if (recovery === "checked") {
+            B(true);
+            try {
+              await api("chat/reset", { cart_id: group || null });
+              setRecovery(null);
+            } catch (e) {
+              error(e);
+              return;
+            } finally {
+              B(false);
+            }
+          } else {
+            api("chat/reset", { cart_id: group || null }).catch(error);
+          }
+          setTimeout(() => textbox.current?.focus(), 60);
+          show("");
+          M([]);
+          I("");
+        }}
+      >
+        <Plus />
+        New chat
+      </button>
+      <section>
+        <small>Workspace</small>
+        <button onClick={open("")} className="nav current">
+          <MessageCircle />
+          Genie chat
+        </button>
+        <button onClick={open("browse")} className="nav">
+          <Utensils />
+          Explore menus
+        </button>
+        <button onClick={open("orders")} className="nav">
+          <History />
+          My orders
+        </button>
+        <button onClick={open("group")} className="nav">
+          <Users />
+          Group order
+        </button>
+      </section>
+      <div className="userbottom">
+        <button className="nav" onClick={open("profile")}>
+          <Settings2 />
+          Preferences
+        </button>
+        <button
+          className="user"
+          onClick={open(user?.demo ? "auth" : "profile")}
+        >
+          <i>{user?.name.charAt(0).toUpperCase()}</i>
+          <span>
+            {user?.name}
+            <small>{user?.demo ? "Sign in or join" : "Manage account"}</small>
+          </span>
+          <ChevronRight />
+        </button>
+        {user && !user.demo && (
+          <button
+            className="nav"
+            onClick={() =>
+              api("auth/logout?as_guest=true", {})
+                .then(publishAccountChange)
+                .catch(error)
+            }
+          >
+            <LogOut />
+            Log out
+          </button>
+        )}
+      </div>
+    </>
+  );
+  const basket = (
+    <>
+      <div className="carttitle">
+        <ShoppingBag />
+        <h2>{group ? "Group cart" : "Your cart"}</h2>
+        <span>
+          {recoveryPending
+            ? "…"
+            : cart?.items.reduce((n, i) => n + i.quantity, 0) || 0}
+        </span>
+      </div>
+      {group && (
+        <button className="groupinfo" onClick={open("group")}>
+          <Users />
+          {cart?.members.length} members · {cart?.host ? "Host" : "Guest"}
+          <ChevronRight />
+        </button>
+      )}
+      {recoveryPending ? (
+        <p role="status" className="px-4">
+          Checking your cart and orders. Review them before continuing.
+        </p>
+      ) : !cart?.items.length ? (
+        <div className="empty">
+          <Bag />
+          <h3>Your cart is empty</h3>
+          <p>
+            Tell Genie what you’re craving
+            <br />
+            to get started.
+          </p>
+          <button onClick={open("browse")}>
+            Explore menus <ArrowUpRight size={16} />
+          </button>
+        </div>
+      ) : (
+        <div className="lines">
+          <h3>{cart.restaurant}</h3>
+          <p className="flex items-center gap-1">
+            <Clock3 size={15} /> {cart.eta_minutes} min estimated
+          </p>
+          {cart.items.map((l) => (
+            <div key={l.line_id} className="line">
+              <b>{l.name}</b>
+              <div>₹{l.subtotal}</div>
+              {cart.group && (
+                <small>{l.shared ? "Shared" : l.contributor}</small>
+              )}
+              <div className="stepper">
+                {l.mine && (
+                  <IconBtn
+                    title="Decrease"
+                    onClick={() => edit(l, l.quantity - 1)}
+                  >
+                    {l.quantity === 1 ? <Trash2 /> : <Minus />}
+                  </IconBtn>
+                )}
+                {l.quantity}
+                {l.mine && (
+                  <IconBtn
+                    title="Increase"
+                    onClick={() => edit(l, l.quantity + 1)}
+                  >
+                    <Plus />
+                  </IconBtn>
+                )}
+              </div>
+            </div>
+          ))}
+          <div className="sum">
+            Total <b>₹{cart.total}</b>
+          </div>
+          {cart.blockers.length > 0 && (
+            <p role="alert">
+              Review restrictions · {cart.blockers.map(pretty).join(", ")}
+            </p>
+          )}
+          {cart.host ? (
+            <button
+              className="primary w-full"
+              disabled={busy || recoveryPending || !!cart.blockers.length}
+              onClick={() => send("Review cart")}
+            >
+              Review order <ChevronRight />
+            </button>
+          ) : (
+            <p>Only the host can place the order.</p>
+          )}
+        </div>
+      )}
+      {historyState === "ready" && active && (
+        <div className="px-4">{track(active)}</div>
+      )}
+      <div className="budget" hidden={recoveryPending}>
+        <div className="flex justify-between">
+          <b>Order budget</b>
+          <button aria-label="Edit order budget" onClick={open("profile")}>
+            <SlidersHorizontal size={16} />
+          </button>
+        </div>
+        <div className="bar">
+          <div
+            style={{
+              width:
+                Math.min(
+                  100,
+                  (100 * (cart?.total || 0)) / (cart?.budget || 1),
+                ) + "%",
+            }}
+          />
+        </div>
+        <span>₹{cart?.total || 0} spent</span>
+        <span className="float-right">
+          ₹{cart?.budget ?? profile?.budget} limit
+        </span>
+      </div>
+    </>
+  );
+  if (sessionChanging) return <p role="status">Refreshing your account…</p>;
+  return (
+    <div className="shell">
+      <aside className="sidebar">{side}</aside>
+      <main>
+        <header>
+          <IconBtn title="Navigation" cls="mobile" onClick={open("menu")}>
+            <Menu />
+          </IconBtn>
+          <div className="status">
+            <b>Genie</b>
+            <span>
+              <i /> Online
+            </span>
+          </div>
+          <button className="location" onClick={open("profile")}>
+            <MapPin />
+            {profile?.city || "Locating…"}
+            <ChevronDown />
+          </button>
+          <IconBtn cls="carttoggle" title="Open cart" onClick={open("cart")}>
+            <ShoppingBag />
+            {!!cart?.items.length && <em>{cart.items.length}</em>}
+          </IconBtn>
+        </header>
+        <div className="thread" ref={scroll}>
+          {!msg.length ? (
+            <div className="welcome">
+              <Genie size={108} />
+              <h1>
+                What are you
+                <br className="narrow" /> <em>craving?</em>
+              </h1>
+              <p>Find your next meal. I’ll handle the details.</p>
+              <div className="prompts">
+                {starts.map(([name, desc, text], i) => (
+                  <button
+                    key={name}
+                    onClick={() => send(text)}
+                    disabled={!user || busy || !!recovery}
+                  >
+                    <span className={"picture p" + i}>
+                      <Plate kind={i} />
+                    </span>
+                    <span>
+                      <b>{name}</b>
+                      <small>{desc}</small>
+                    </span>
+                    <ArrowUpRight />
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <div className="messages">
+              {msg.map((m, i) => (
+                <article key={i} className={m.mine ? "mine" : "theirs"}>
+                  {!m.mine && <Genie size={40} />}
+                  <div className="bubble">
+                    {!!m.trace?.length && (
+                      <details className="trace">
+                        <summary>
+                          <span>
+                            {m.trace.length} tool call
+                            {m.trace.length > 1 ? "s" : ""}
+                          </span>
+                        </summary>
+                        {m.trace.map((t, j) => (
+                          <small key={j}>
+                            {pretty(t.name)} · {t.ms} ms · {pretty(t.code)}
+                          </small>
+                        ))}
+                      </details>
+                    )}
+                    {m.text || <LoaderCircle className="animate-spin" />}
+                    {m.options?.map((d) => (
+                      <div key={d.id} className="dish">
+                        <div>
+                          <b>{d.name}</b>
+                          <small>
+                            {d.restaurant} · {d.eta_minutes} min · Spice{" "}
+                            {d.spice_level}/5
+                          </small>
+                          <small>
+                            {pretty(d.veg_type)} ·{" "}
+                            {d.allergens.length
+                              ? "Contains " + d.allergens.map(pretty).join(", ")
+                              : "No listed allergens"}
+                            {d.why?.length ? " · " + d.why.join(", ") : ""}
+                          </small>
+                        </div>
+                        <button
+                          disabled={busy || !!recovery}
+                          onClick={() => pick(d.id)}
+                        >
+                          ₹{d.price} <Plus />
+                        </button>
+                      </div>
+                    ))}
+                    {m.weather && <small>Weather by Open-Meteo</small>}
+                    {m.cart?.items.map((l) => (
+                      <div className="row" key={l.line_id}>
+                        {l.quantity} × {l.name}
+                        <b>₹{l.subtotal}</b>
+                      </div>
+                    ))}
+                    {m.order &&
+                      track(
+                        orders.find((o) => o.order_id === m.order?.order_id) ||
+                          m.order,
+                      )}
+                    {i === msg.length - 1 &&
+                      !busy &&
+                      !recoveryPending &&
+                      ["preview", "second", "budget"].includes(
+                        m.kind || "",
+                      ) && (
+                        <div className="actions">
+                          <button
+                            className="primary"
+                            onClick={() => send("Yes")}
+                          >
+                            {m.kind === "budget"
+                              ? "Raise once"
+                              : m.kind === "second"
+                                ? "Confirm again · ₹" + m.total
+                                : "Confirm ₹" + m.cart?.total}
+                          </button>
+                          <button onClick={() => send("No")}>No thanks</button>
+                        </div>
+                      )}
+                    {m.usage?.live === false && (
+                      <small>
+                        {fallbackText[m.usage.reason ?? ""] ?? "DeepSeek request failed"} · Local suggestions
+                      </small>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </div>
+        <footer>
+          {recovery && (
+            <div role="status">
+              <p>
+                {recovery === "checking"
+                  ? "Checking order history and cart. An action may already have completed."
+                  : recovery === "unavailable"
+                    ? "Could not verify the last action. Orders may still exist. Retry the status check before continuing."
+                    : "Order history and cart refreshed. Check them, then review the current cart or start a new chat before continuing."}
+              </p>
+              {recovery === "unavailable" && user && (
+                <button onClick={() => reconcileInterruptedTurn(user.id)}>
+                  Retry status check
+                </button>
+              )}
+              <button onClick={open("orders")}>View order history</button>
+            </div>
+          )}
+          <div className="prefs">
+            {group && (
+              <button onClick={open("group")}>
+                <Users />
+                Group
+              </button>
+            )}
+            <button onClick={open("profile")}>
+              <Leaf />
+              {diets[profile?.diet || "veg"]}
+            </button>
+            {!!profile?.allergens.length && (
+              <button onClick={open("profile")}>
+                No {profile.allergens.map(pretty).join(", ")}
+              </button>
+            )}
+            <button onClick={open("profile")}>₹{profile?.budget} budget</button>
+          </div>
+          <form
+            className="composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              send();
+            }}
+          >
+            <input
+              ref={textbox}
+              aria-label="Message Genie"
+              maxLength={800}
+              value={input}
+              onChange={(e) => I(e.target.value)}
+              disabled={busy || !!recovery}
+              placeholder={
+                listen
+                  ? "Listening…"
+                  : busy
+                    ? "Checking…"
+                    : "Ask Genie…"
+              }
+            />
+            <button
+              type="button"
+              className={sound ? "icon on" : "icon"}
+              title="Read replies aloud"
+              aria-pressed={sound}
+              onClick={() => {
+                voice(!sound);
+                window.speechSynthesis?.cancel();
+              }}
+            >
+              <Volume2 />
+            </button>
+            <button
+              type="button"
+              className={listen ? "icon on" : "icon"}
+              title="Dictate a message"
+              onClick={(event) => {
+                if (!localStorage.voiceNotice) open("voice")(event);
+                else dictate();
+              }}
+            >
+              {listen ? <AudioLines /> : <Mic />}
+            </button>
+            <button
+              aria-label="Send"
+              className="send"
+              disabled={!input.trim() || busy || !!recovery || !user}
+            >
+              <ArrowUp />
+            </button>
+          </form>
+          <p className="note">
+            Simulated orders · You’ll always review before ordering.
+          </p>
+        </footer>
+      </main>
+      <aside className="cart">{basket}</aside>
+      {err && (
+        <div className="toast" role="alert">
+          {err}
+        </div>
+      )}
+      {modal && user && (
+        <Modal
+          key={modal}
+          close={() => show("")}
+          title={
+            (
+              {
+                menu: "Menu",
+                profile: "Your preferences",
+                cart: "Cart",
+                group: "Group order",
+                browse: "Explore menus",
+                orders: "My orders",
+                voice: "Voice input",
+                auth: "Welcome to Twiggy",
+              } as Record<string, string>
+            )[modal]
+          }
+        >
+          {modal === "menu" && <div className="mobilemenu">{side}</div>}
+          {modal === "cart" && basket}
+          {(modal === "profile" || modal === "auth") && (
+            <ProfileEditor
+              auth={modal === "auth"}
+              user={user}
+              save={(u) => {
+                if (modal === "auth") {
+                  publishAccountChange();
+                  return;
+                }
+                U(u);
+                show("");
+                M([]);
+                refresh();
+              }}
+            />
+          )}
+          {modal === "voice" && (
+            <>
+              <p>
+                Your browser may send audio to a speech service. Check the
+                transcript and press send when ready. No order is confirmed
+                automatically.
+              </p>
+              <button
+                className="primary mt-4"
+                onClick={() => {
+                  localStorage.voiceNotice = "yes";
+                  show("");
+                  dictate();
+                }}
+              >
+                Start dictating
+              </button>
+            </>
+          )}
+          {modal === "orders" && (
+            <>
+              {historyState === "loading" ? (
+                <p role="status">Checking order history…</p>
+              ) : historyState === "unavailable" ? (
+                <p role="status">
+                  Order history unavailable. Orders may still exist.
+                </p>
+              ) : orders.length ? (
+                orders.map(track)
+              ) : (
+                <p>No orders yet. Your first order will appear here.</p>
+              )}
+              {recovery === "unavailable" ? (
+                <button onClick={() => reconcileInterruptedTurn(user.id)}>
+                  Retry status check
+                </button>
+              ) : (
+                historyState === "unavailable" && (
+                  <button onClick={readHistory}>Retry order history</button>
+                )
+              )}
+            </>
+          )}
+          {modal === "group" && (
+            <div className="form">
+              <p>
+                Friends add their own dishes. Everyone’s allergens apply, and
+                only the host can check out.
+              </p>
+              {group && (
+                <>
+                  <p>{cart?.members.join(", ")}</p>
+                  <label className="flex gap-2">
+                    <input
+                      type="checkbox"
+                      checked={shared}
+                      onChange={(e) => share(e.target.checked)}
+                    />
+                    Use Add buttons for shared dishes
+                  </label>
+                  <button
+                    disabled={busy || !!recovery}
+                    onClick={() => newGroup("")}
+                  >
+                    Return to personal cart
+                  </button>
+                </>
+              )}
+              {(!group || cart?.host) && (
+                <button
+                  className="primary"
+                  disabled={busy || !!recovery}
+                  onClick={invite}
+                >
+                  <Link2 />
+                  {group ? "Create new invite" : "Start a group"}
+                </button>
+              )}
+              {link && (
+                <>
+                  <input
+                    readOnly
+                    value={link}
+                    onFocus={(e) => e.target.select()}
+                  />
+                  <button
+                    onClick={() =>
+                      navigator.clipboard
+                        .writeText(link)
+                        .then(() => E("Link copied"))
+                        .catch(error)
+                    }
+                  >
+                    <Copy size={16} /> Copy 1-hour invite
+                  </button>
+                </>
+              )}
+              {groups.map((g) => (
+                <button
+                  key={g.cart_id}
+                  disabled={busy || !!recovery}
+                  onClick={() => newGroup(g.cart_id)}
+                >
+                  {g.host}’s group · {g.cart_id.slice(0, 5)}
+                </button>
+              ))}
+            </div>
+          )}
+          {modal === "browse" && (
+            <>
+              <label className="finder">
+                <Search />
+                <input
+                  aria-label="Search dishes or restaurants"
+                  placeholder="Search dishes or restaurants"
+                  value={search}
+                  onChange={(e) => Q(e.target.value)}
+                />
+              </label>
+              <p className="fine">
+                {user.profile.city} · {diets[user.profile.diet]} · Profile
+                filters applied
+              </p>
+              {!finds.length && <p>No matching menus. Try another search.</p>}
+              {finds.map((r) => (
+                <MenuCard
+                  key={r.id + search}
+                  r={r}
+                  pick={pick}
+                  disabled={busy || !!recovery}
+                />
+              ))}
+            </>
+          )}
+        </Modal>
+      )}
+    </div>
+  );
+}
+function MenuCard({
+  r,
+  pick,
+  disabled,
+}: {
+  r: any;
+  pick: (id: string) => void;
+  disabled: boolean;
+}) {
+  const [items, set] = useState<Dish[]>([]),
+    [error, fail] = useState(false);
+  return (
+    <details
+      className="restaurant"
+      onToggle={(e) => {
+        if (e.currentTarget.open && !items.length)
+          api("restaurants/" + r.id + "/menu")
+            .then((d) =>
+              set(
+                d.dishes.filter((x: Dish) =>
+                  r.matching_dish_ids.includes(x.id),
+                ),
+              ),
+            )
+            .catch(() => fail(true));
+      }}
+    >
+      <summary>
+        {r.name} <span>★ {r.rating}</span>
+        <small>
+          {r.cuisine} · from ₹{r.price} · {r.eta_minutes} min
+        </small>
+      </summary>
+      {error && <p>Menu unavailable</p>}
+      {items.map((d) => (
+        <div key={d.id} className="dish">
+          <div>
+            <b>{d.name}</b>
+            <small>
+              {pretty(d.veg_type)} · Spice {d.spice_level} ·{" "}
+              {d.allergens.join(", ") || "No listed allergens"}
+            </small>
+          </div>
+          <button disabled={disabled} onClick={() => pick(d.id)}>
+            ₹{d.price}
+            <Plus />
+          </button>
+        </div>
+      ))}
+    </details>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

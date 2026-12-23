@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      WEATHER: "off"
+      SIM_SPEED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Fetch and verify pinned dataset
+        run: python scripts/dataset.py
+
+      - name: Lint
+        run: python -m ruff check genie evaluate.py tests scripts
+
+      - name: Backend, API, MCP and evaluator tests
+        run: python -m pytest -q
+
+      - name: Production frontend build
+        run: npm run build
+
+      - name: Local evaluation baseline
+        env:
+          DATABASE_URL: sqlite:///ci-eval.db
+        run: |
+          python -m alembic upgrade head
+          python evaluate.py --output ci-evaluation.json
+          python - <<'PY'
+          import json
+          report = json.load(open("ci-evaluation.json", encoding="utf8"))
+          assert report["live_inference"] is False
+          assert report["live_model_calls"] == 0
+          assert report["original"]["started"] == 40
+          assert report["original"]["failed"] == 0
+          assert report["original"]["violation_cases"] == 0
+          assert report["extra"]["passed"] == 12
+          assert report["extra"]["violation_cases"] == 0
+          print("original", report["original"])
+          print("extra", report["extra"])
+          PY
+
+      - name: Browser and controlled voice checks
+        env:
+          DATABASE_URL: sqlite:///ci-browser.db
+          TEST_URL: http://127.0.0.1:8031
+        run: |
+          python -m playwright install --with-deps chromium
+          python -m alembic upgrade head
+          python -m uvicorn genie.app:app --host 127.0.0.1 --port 8031 --no-access-log &
+          server=$!
+          trap 'kill $server' EXIT
+          for i in $(seq 1 40); do
+            if curl -fsS "$TEST_URL/api/health" >/dev/null; then break; fi
+            sleep 0.5
+          done
+          curl -fsS "$TEST_URL/api/health"
+          python scripts/browser_check.py
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Build Docker image and start PostgreSQL and Twiggy
+        run: docker compose up --build --wait --wait-timeout 150
+      - name: Verify the HTTP endpoint with the MCP SDK
+        run: python scripts/verify_mcp.py http://127.0.0.1:8000
+      - name: Show startup diagnostics if the check failed
+        if: failure()
+        run: docker compose logs --tail 60 app
+      - name: Stop the test stack
+        if: always()
+        run: docker compose down
+
+  postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: twiggy
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: twiggy
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U twiggy -d twiggy"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://twiggy:test-only-password@127.0.0.1:5432/twiggy
+      WEATHER: "off"
+      SIM_SPEED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Fetch and verify pinned dataset
+        run: python scripts/dataset.py
+
+      - name: Migrate and prove concurrent checkout creates one order
+        run: |
+          python -m alembic upgrade head
+          python scripts/pg_check.py
