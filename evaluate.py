@@ -662,6 +662,7 @@ async def scenario(case, client, args, ledger):
                     app=None if args.url else app,
                     base=args.url or "http://127.0.0.1:8000",
                     live=live,
+                    evaluation=True,
                 ),
                 timeout=args.timeout,
             )

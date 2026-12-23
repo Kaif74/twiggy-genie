@@ -162,7 +162,8 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-
 
 ## Limitations and outstanding access
 
-- **Live usage is limited.** `MODEL_REQUEST_BUDGET` initializes a file-based counter. Chat uses local rules after exhaustion. Separate machines and ephemeral deployments do not share this counter, so use provider controls for spending limits.
+- **Chat quotas** default to 1,000 attempts across the deployment per UTC day (`MODEL_DAILY_LIMIT`), 50 per account per UTC day (`MODEL_USER_DAILY_LIMIT`) and five per account per clock minute (`MODEL_USER_MINUTE_LIMIT`). Set these server environment variables to adjust the limits. Zero or invalid values disable calls for that scope. Run `alembic upgrade head` before serving requests. Limits survive restarts with a persistent shared database. Each guest account has its own allowance, so the global limit protects against repeated guest creation.
+- **Fallback** keeps local suggestions available. The UI distinguishes global and account limits, timeouts, configuration errors and provider failures. Failed outbound attempts count. Blocked requests, checkout commands that bypass inference and cached replays cost no model quota. Request counts cannot guarantee a dollar cap. `MODEL_REQUEST_BUDGET` applies only to the evaluator.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
 - **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
 - The local results above were measured on commit `9f2bff6`. The Docker and HTTP verification used `b6efebb`.

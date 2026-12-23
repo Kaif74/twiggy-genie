@@ -60,6 +60,13 @@ class Base(DeclarativeBase):
     pass
 
 
+class ModelQuota(Base):
+    __tablename__ = "model_quota"
+    scope = C(S, primary_key=True)
+    window = C(Integer, nullable=False)
+    used = C(Integer, nullable=False)
+
+
 def pk():
     return C(S, primary_key=True, default=uid)
 
