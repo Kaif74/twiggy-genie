@@ -8,6 +8,7 @@ Voice checks use controlled browser API mocks, not a physical microphone.
 import os
 from pathlib import Path
 
+from accessibility_check import check_accessibility
 from playwright.sync_api import expect, sync_playwright
 
 url = os.environ.get("TEST_URL", "http://127.0.0.1:8031")
@@ -65,7 +66,13 @@ try { localStorage.voiceNotice = "yes"; } catch (e) {}
 """
 
 with sync_playwright() as p:
+    from group_invite_check import check_group_invites
+
     browser = p.chromium.launch(channel=channel, headless=True)
+    check_group_invites(browser, url)
+    from account_tab_check import check_account_tabs
+
+    check_account_tabs(browser, url.rstrip("/"))
     for w, h in [(1440, 900), (390, 844)]:
         page = browser.new_page(viewport={"width": w, "height": h})
         errors = []
@@ -86,6 +93,14 @@ with sync_playwright() as p:
         assert not errors, errors
         page.close()
         print("PASS", w, flush=True)
+
+    from composer_layout_check import check_composer_layout
+
+    check_composer_layout(browser, url)
+
+    from checkout_recovery_check import check_interrupted_checkout
+
+    check_interrupted_checkout(browser, url)
 
     # F04: controlled voice transcript, human correction, and spoken reply.
     voice = browser.new_page(viewport={"width": 1280, "height": 800})
@@ -127,4 +142,5 @@ with sync_playwright() as p:
     assert not denied_errors, denied_errors
     denied.close()
     print("PASS voice denied mic/text fallback", flush=True)
+    check_accessibility(browser, url)
     browser.close()

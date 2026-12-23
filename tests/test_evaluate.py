@@ -124,15 +124,17 @@ async def test_local_evaluator_truthful_for_unreachable_requests_and_a12(tmp_pat
     assert row12["status"] == "passed", row12
     assert row12["ok"] is True
     assert row12["violations"] == []
-    first = row12["steps"][0]
-    assert first["kind"] == "preview"
-    assert first["orders"] == 0
-    assert first["dishes"]
+    first, selected = row12["steps"]
+    assert first["kind"] == "options"
+    assert first["orders"] == 0 and not first["dishes"] and not first["total"]
+    assert selected["kind"] == "preview" and selected["orders"] == 0
+    assert selected["dishes"]
     assert all(
         evaluate.d.DISH[dish_id]["restaurant_id"] == "R007"
-        for dish_id in first["dishes"]
+        for dish_id in selected["dishes"]
     )
-    assert first["destination"] == "••• 0001 Bengaluru"
+    assert selected["destination"] == "••• 0001 Bengaluru"
+    assert row12["checks"]["explicit_selection_before_edit"] is True
     assert row12["checks"]["restaurant_id"] == "R007"
     assert row12["checks"]["address_masked"] is True
 

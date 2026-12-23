@@ -20,6 +20,7 @@ flowchart LR
 - `web/main.tsx` is the existing React/TypeScript client. Vite builds it into `dist/`; FastAPI serves `dist/index.html` and `/assets`, and the MCP SDK serves `/mcp`.
 - `genie/commerce.py` is the single authorization and mutation boundary for REST, MCP and Genie. Genie calls the same MCP tools a judge uses; it has no separate checkout path.
 - `genie/catalog.py` owns the structured catalogue view, diet/allergen checks, search and Haversine ETA. Restaurant `description` text is never returned by catalogue endpoints and never used for availability or approval decisions.
+- Guest allergy declarations are stored on the group membership. The commerce layer checks them across the cart and invalidates existing approvals when they change. Unsupported declarations block checkout until the declaring participant corrects them. Personal profiles and host budget permissions stay separate.
 - `genie/db.py` holds the SQLAlchemy records and opaque-token identity. Alembic owns the schema (`migrations/versions/2693362e7bcf_initial_commerce_schema.py`).
 - `genie/intent.py` parses text with local rules by default. An explicitly configured OpenAI-compatible gateway can add model hints, but model output never authorizes a write; the server validates and re-checks every action through the shared policy.
 
