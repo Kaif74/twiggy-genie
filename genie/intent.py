@@ -322,7 +322,10 @@ ALLERGEN_PATTERNS = [
     ("nuts", r"\bnuts?\b"),
 ]
 AVOID_CUE = re.compile(
-    r"\b(?:without|avoid(?:ing)?|exclude(?:ing)?|no|allerg(?:y|ic)(?:\s+to)?|free\s+(?:of|from))\b"
+    r"\b(?:without|avoid(?:ing)?|exclude(?:ing)?|no|allerg(?:y|ic)(?:\s+to)?"
+    r"|free\s+(?:of|from)|intolerant\s+to"
+    r"|(?:can['’]t|cannot|can\s+not|do\s+not|don['’]t|must\s+not|mustn['’]t)"
+    r"\s+(?:eat|have|consume|tolerate)|unable\s+to\s+(?:eat|have|consume|tolerate))\b"
 )
 ALLERGEN_SUFFIX = re.compile(r"^\s*(?:[- ]?free|allerg\w*|(?:bilkul\s+)?nahi)\b")
 POSITIVE_BREAK = re.compile(
@@ -347,10 +350,16 @@ def _allergen_labels(subject):
     labels = set()
     for label, match in found:
         before = subject[: match.start()]
+        # "eat" in "can't eat dairy" is part of the exclusion, not a
+        # positive command boundary. A later real command still breaks it.
+        cues = list(AVOID_CUE.finditer(before))
         cut = max(
             [0]
             + [before.rfind(ch) + 1 for ch in ".;!?"]
-            + [x.end() for x in re.finditer(POSITIVE_BREAK, before)]
+            + [
+                x.end() for x in POSITIVE_BREAK.finditer(before)
+                if not any(cue.start() <= x.start() and x.end() <= cue.end() for cue in cues)
+            ]
         )
         prefix = before[cut:][-80:]
         excluded = bool(AVOID_CUE.search(prefix))
@@ -532,57 +541,94 @@ def _unknown_restrictions(subject):
         "spice",
         "pressure",
     }
-    for match in re.finditer(
-        r"\b(?:no|without|avoid|exclude|allergic to|allergy to|free of|free from)\s+([a-z][a-z _-]{0,30})",
-        subject,
-    ):
-        phrase = match.group(1).strip()
-        words = []
-        for word in re.split(r"[\s_-]+", phrase):
-            if not word:
-                continue
-            if word in {
-                "and",
-                "or",
-                "under",
-                "below",
-                "for",
-                "with",
-                "in",
-                "on",
-                "at",
-                "to",
-                "that",
-                "which",
-                "please",
-                "only",
-                "from",
-                "ke",
-                "andar",
-                "se",
-                "kam",
-                "mein",
-                "bilkul",
-                "nahi",
-            }:
+    # Read coordinated restrictions rather than discarding everything after
+    # the first "and". Stop at a new request, filter or sentence boundary.
+    stops = {
+        "under", "below", "for", "with", "in", "on", "at", "to", "that",
+        "which", "please", "only", "from", "ke", "andar", "se", "kam",
+        "mein", "bilkul", "nahi", "nahin", "i", "we", "you", "then",
+        "but", "however", "order", "add", "get", "want", "show", "find",
+        "try", "bring", "have", "eat", "swap", "replace", "something",
+        "anything", "any", "would", "could", "can", "not", "no", "avoid",
+        "exclude", "allergic", "allergy", "intolerant", "vegetarian", "veg",
+        "jain", "spicy", "mild", "within", "budget", "thanks", "thank",
+        "free", "food", "foods", "dish", "dishes", "items",
+    }
+    for cue in AVOID_CUE.finditer(subject):
+        if cue.group() in {"allergic", "allergy"}:
+            continue
+        tail = re.split(r"[.;!?]", subject[cue.end():], maxsplit=1)[0].strip()
+        # "avoid foods with peanuts" is also an ingredient exclusion.
+        tail = re.sub(
+            r"^(?:(?:any|all|some|the)\s+)?(?:foods?|dishes|items|anything)\s+(?:made\s+with|with|containing)\s+",
+            "", tail,
+        )
+        for part in re.split(r"\s*(?:,|\band\b|\bor\b|\baur\b)\s*", tail):
+            if not part:
+                continue  # e.g. the comma before an Oxford "and"
+            part = re.sub(r"^(?:(?:any|some|all|the)\s+)+", "", part.strip())
+            words = []
+            remainder = False
+            for word in re.split(r"[\s_-]+", part):
+                if not word or not word.isalpha() or word in stops:
+                    remainder = True
+                    break
+                if len(words) == 2:
+                    remainder = True
+                    break
+                words.append(word)
+            if not words:
                 break
-            words.append(word)
-            if len(words) >= 2:
+            candidate = " ".join(words)
+            if not (
+                candidate in ("tree nut", "tree nuts")
+                or words[0] in free_known
+                or candidate in ignored
+            ):
+                unknown.append(candidate)
+            if remainder:
                 break
-        if not words:
-            continue
-        candidate = " ".join(words)
-        if candidate in ("tree nut", "tree nuts"):
-            continue
-        if candidate in free_known or words[0] in free_known or candidate in ignored:
-            continue
-        unknown.append(candidate)
+    # Match the supported suffix form for unsupported named ingredients too:
+    # e.g. "I have a cashew allergy." Do not treat "an allergy" as a name.
+    for match in re.finditer(r"\b([a-z][a-z_-]*)\s+allerg(?:y|ies)\b", subject):
+        word = match.group(1)
+        if word not in free_known and word not in stops and word not in {
+            "a", "an", "the", "any", "some", "all", "my", "your", "our", "their",
+            "no", "one", "this", "that", "food",
+        }:
+            unknown.append(word)
     for match in re.finditer(r"\b([a-z]+)[- ]free\b", subject):
         word = match.group(1)
         if word not in free_known and word not in KNOWN_ALLERGEN_WORDS:
             # Any unlisted "-free" claim (including sugar-free) is uncheckable.
             unknown.append(word + "-free")
     return sorted(set(unknown))
+
+
+def declared_food_restrictions(text):
+    """Deterministic known labels and unsupported explicit exclusions.
+
+    Keep list punctuation and ignore the named restaurant, not ingredients.
+    """
+    subject = text.casefold().replace("’", "'")
+    _, start, end = _extract_restaurant(subject)
+    if start is not None:
+        subject = subject[:start] + " " + subject[end:]
+    # Generic absence of restrictions is neither an ingredient name nor
+    # permission to clear a prior restriction. An explicit exception to it
+    # is still a restriction, e.g. "no known allergies except cashews".
+    absence = (
+        r"\b(?:no|without|(?:do\s+not|don['’]t)\s+have)\s+"
+        r"(?:(?:any|known|food|dietary|specific|other)\s+)*(?:allerg(?:y|ies)|restrictions?)\b"
+    )
+    subject = re.sub(
+        absence + r"\s*,?\s*(?:except(?:\s+for)?|other\s+than|apart\s+from|besides|but(?:\s+for)?)\s+"
+        r"(?!(?:i|we|you|please|order|add|get|show|find|want|would|can)\b)",
+        "allergic to ",
+        subject,
+    )
+    subject = re.sub(absence, " ", subject)
+    return normalize(_allergen_labels(subject)), _unknown_restrictions(subject)
 
 
 def parse(text, ai):
@@ -648,8 +694,8 @@ def parse(text, ai):
         r"^(?:something nice|something|anything|order food|surprise me|hungry|hi|hello)[.!? ]*$"
     ):
         ai.mode = "clarify"
-    explicit_avoid = _allergen_labels(s)
-    avoid = set(ai.allergens) | explicit_avoid
+    explicit_avoid, unknown = declared_food_restrictions(text)
+    avoid = set(ai.allergens) | set(explicit_avoid)
     ai.allergens = sorted(avoid)
     if requested_allergens(s).intersection(normalize(explicit_avoid)):
         ai.mode = "clarify"
@@ -691,7 +737,6 @@ def parse(text, ai):
         r"(for|with|to) (?:a )?(?:chicken|dosa|idli|prawn|paneer|salad)"
     ):
         ai.query = ""
-    unknown = _unknown_restrictions(s)
     if unknown:
         ai.mode = "clarify"
         ai.clarify_message = (

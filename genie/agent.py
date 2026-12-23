@@ -17,10 +17,11 @@ from sqlalchemy import select
 
 from . import db as d
 from .catalog import combine, normalize
-from .commerce import status
+from .commerce import clear_unverified_food_restriction, declare_chat_allergens, status
 from .intent import (
     Intent,
     cart_edit_target,
+    declared_food_restrictions,
     explicit_restaurant_choice,
     model_intent,
     parse,
@@ -177,6 +178,38 @@ class Turn:
             await self.notify({"tool": row})
         return data
 
+    def restriction_clarification(self):
+        names = self.mem.get("unverified_restrictions", [])
+        if names:
+            return result(
+                "I can’t safely check " + ", ".join(names)
+                + ". The catalogue only has peanut, tree nut, dairy, gluten, egg, shellfish and soy filters. "
+                "I won’t add food or review an order while this is unresolved. "
+                "If the restriction was entered in error, say 'clear unverified restriction'; "
+                "otherwise verify ingredients separately.",
+                "clarify",
+            )
+
+    async def record_food_restrictions(self):
+        known, unknown = declared_food_restrictions(self.text)
+        if not known and not unknown:
+            return None
+        prior_unknown = set(self.mem.get("unverified_restrictions", []))
+        # Write member declarations before discovery even if no compatible meal
+        # is found. Existing approvals must not outlive a new restriction.
+        try:
+            with d.transaction() as db:
+                declare_chat_allergens(
+                    db, self.user, self.cart_id, known,
+                    unresolved=bool(unknown),
+                )
+        except d.Problem as problem:
+            return result(str(problem), "blocked")
+        self.mem["rules"] = combine(self.mem.get("rules", {}), {"allergens": known})
+        if unknown:
+            self.mem["unverified_restrictions"] = sorted(prior_unknown | set(unknown))
+        return None
+
     async def route(self, state):
         s = self.s
         # One-turn line clarification, never an approval and never replayed later.
@@ -185,6 +218,22 @@ class Turn:
             return {"phase": "approval"}
         self.mem.pop("pending", None)
         self.mem.pop("continuation", None)
+        if s == "clear unverified restriction":
+            # This explicit correction is distinct from reset, and cannot
+            # clear known/allergens from cart rules or saved preferences.
+            try:
+                with d.transaction() as db:
+                    clear_unverified_food_restriction(db, self.user, self.cart_id)
+            except d.Problem as problem:
+                return result(str(problem), "blocked")
+            self.mem.pop("unverified_restrictions", None)
+            return result(
+                "I cleared the unverified restriction from this chat. Known and saved allergens still apply.",
+                "clarify",
+            )
+        problem = await self.record_food_restrictions()
+        if problem:
+            return problem
         if s in (
             "review",
             "preview",
@@ -289,6 +338,9 @@ class Turn:
             return result(
                 "Okay. I haven’t placed an order. Your cart is still here.", "declined"
             )
+        if clarification := self.restriction_clarification():
+            self.mem.pop("continuation", None)
+            return clarification
         if not pending:
             continuation = self.mem.pop("continuation", None)
             if continuation and self.s in YES:
@@ -326,6 +378,14 @@ class Turn:
 
     async def review(self, state=None):
         self.mem.pop("continuation", None)
+        if clarification := self.restriction_clarification():
+            return clarification
+        if self.mem.get("rules", {}).get("allergens"):
+            cart = await self.tool("view_cart", **self.scope)
+            if not cart["ok"]:
+                return result(cart["message"], "blocked")
+            if cart["host"] and "ALLERGEN" in cart["blockers"]:
+                return result("This cart contains an item that conflicts with an allergy. Remove it before reviewing.", "blocked")
         quote = await self.tool("preview_order", **self.scope)
         if not quote["ok"]:
             return result(quote["message"], "blocked")
@@ -340,10 +400,37 @@ class Turn:
         )
 
     async def edit(self, args):
+        operation = args.get("operation", "add")
+        if operation != "remove":
+            if clarification := self.restriction_clarification():
+                return clarification
+            # Check the requested line early. Commerce also enforces every
+            # member's declarations across the entire cart at checkout.
+            allergens = set(self.mem.get("rules", {}).get("allergens", []))
+            dish_id = args.get("dish_id")
+            if allergens and operation == "set":
+                cart = await self.tool("view_cart", **self.scope)
+                if not cart["ok"]:
+                    return result(cart["message"], "blocked")
+                line = next(
+                    (x for x in cart["items"] if x["mine"] and x["line_id"] == args.get("line_id")),
+                    None,
+                )
+                if line:
+                    dish_id = line["dish_id"]
+            dish = d.DISH.get(dish_id)
+            if dish and allergens.intersection(dish["allergens"]):
+                return result("This item conflicts with an allergy.", "blocked")
         data = await self.tool("add_to_cart", **args)
         if data["ok"]:
             self.mem.pop("continuation", None)
-            if not data["host"] or not data["items"]:
+            if (
+                not data["host"] or not data["items"]
+                or (operation == "remove" and (
+                    self.mem.get("unverified_restrictions")
+                    or {"ALLERGEN", "UNVERIFIED_ALLERGEN"}.intersection(data["blockers"])
+                ))
+            ):
                 return result("I updated the cart.", "cart", cart=data)
             return await self.review()
         if data.get("budget_challenge"):
@@ -481,6 +568,8 @@ class Turn:
     async def discover(self, state):
         self.mem.pop("options", None)
         self.mem.pop("options_revision", None)
+        if not self.s.startswith("remove") and (clarification := self.restriction_clarification()):
+            return clarification
         ai = (
             await model_intent(
                 self.text, self.usage, user_id=None if self.evaluation else self.user.id
