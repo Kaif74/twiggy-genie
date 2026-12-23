@@ -94,6 +94,14 @@ with sync_playwright() as p:
         page.close()
         print("PASS", w, flush=True)
 
+    from composer_layout_check import check_composer_layout
+
+    check_composer_layout(browser, url)
+
+    from checkout_recovery_check import check_interrupted_checkout
+
+    check_interrupted_checkout(browser, url)
+
     # F04: controlled voice transcript, human correction, and spoken reply.
     voice = browser.new_page(viewport={"width": 1280, "height": 800})
     voice_errors = []
