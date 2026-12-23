@@ -16,6 +16,7 @@ from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import select
 
 from . import db as d
+from . import replies
 from .catalog import combine, normalize
 from .commerce import clear_unverified_food_restriction, declare_chat_allergens, status
 from .intent import (
@@ -158,6 +159,7 @@ class Turn:
         self.usage = {}
         self.live = live
         self.evaluation = evaluation
+        self.reply_search = False
         self.scope = {"cart_id": cart_id} if cart_id else {}
 
     async def tool(self, name, **args):
@@ -629,6 +631,7 @@ class Turn:
                 "language": ai.language,
             }
         self.mem["last_search"] = search
+        self.reply_search = ai.mode == "search" and not avoid
         if ai.mode == "clarify" and (
             ai.clarify_message or not self.quantity_followup
         ):
@@ -874,6 +877,7 @@ class Turn:
         return result(msg, "options", options=selected, weather=sky)
 
     async def run(self):
+        previous_reply = self.mem.pop("reply_context", None)
         graph = StateGraph(Flow)
         graph.add_node("route", self.route)
         graph.add_edge(START, "route")
@@ -882,7 +886,30 @@ class Turn:
             graph.add_edge(name, END)
         graph.add_conditional_edges("route", lambda v: v.get("phase", END))
         final = await graph.compile().ainvoke({"result": {}})
-        return {**final["result"], "trace": self.trace, "usage": self.usage}
+        answer = final["result"]
+        if (
+            replies.enabled()
+            and self.live
+            and not self.evaluation
+            and final.get("phase") == "discover"
+            and self.reply_search
+            and not self.quantity_followup
+            and not self.mem.get("unverified_restrictions")
+            and not any(declared_food_restrictions(self.text))
+        ):
+            language = replies.reply_language(
+                self.text, self.mem.get("last_search", {}).get("language"),
+            )
+            context = replies.discovery_context(answer, self.trace, language)
+            if context is not None:
+                remember = self.user.preferences.get("enabled", True)
+                next_context = await replies.contextualize(
+                    answer, self.usage, context,
+                    previous_reply if remember else None, self.user.id,
+                )
+                if remember:
+                    self.mem["reply_context"] = next_context
+        return {**answer, "trace": self.trace, "usage": self.usage}
 
 
 async def conversation(
