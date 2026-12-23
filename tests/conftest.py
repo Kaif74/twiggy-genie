@@ -31,6 +31,7 @@ for _key in (
     "MODEL_REQUEST_BUDGET",
 ):
     os.environ.pop(_key, None)
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ["WEATHER"] = "off"
 os.environ["SIM_SPEED"] = "1"
 
@@ -69,6 +70,7 @@ def clean_state(schema):
     agent_mod.weather_cache.clear()
     with d.transaction() as db:
         for model in (
+            d.ModelQuota,
             d.Order,
             d.Preview,
             d.Line,
