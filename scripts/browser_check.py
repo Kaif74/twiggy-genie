@@ -102,6 +102,10 @@ with sync_playwright() as p:
 
     check_interrupted_checkout(browser, url)
 
+    from ui_recovery_check import check_ui_recovery
+
+    check_ui_recovery(browser, url)
+
     # F04: controlled voice transcript, human correction, and spoken reply.
     voice = browser.new_page(viewport={"width": 1280, "height": 800})
     voice_errors = []

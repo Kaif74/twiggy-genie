@@ -244,10 +244,12 @@ function Modal({
   title,
   close,
   children,
+  notice,
 }: {
   title: string;
   close: () => void;
   children: React.ReactNode;
+  notice?: string;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const headingId = useId();
@@ -278,6 +280,11 @@ function Modal({
             <X />
           </IconBtn>
         </div>
+        {notice && (
+          <p className="dialog-notice" role="alert">
+            {notice}
+          </p>
+        )}
         {children}
       </div>
     </dialog>
@@ -563,9 +570,13 @@ function App() {
     [listen, mic] = useState(false),
     [sound, voice] = useState(false),
     [search, Q] = useState(""),
-    [finds, F] = useState<any[]>([]),
     [shared, share] = useState(false),
+    [startup, setStartup] = useState<"loading" | "unavailable">("loading"),
+    [inviting, setInviting] = useState(false),
+    [groupNotice, setGroupNotice] = useState(""),
     [sessionChanging, setSessionChanging] = useState(false);
+  const bootstrapping = useRef(false),
+    issuingInvite = useRef(false);
   const scroll = useRef<HTMLDivElement>(null),
     rec = useRef<any>(null),
     textbox = useRef<HTMLInputElement>(null),
@@ -597,6 +608,8 @@ function App() {
   const error = (e: unknown) => E(e instanceof Error ? e.message : String(e));
   const orderRead = useRef(0),
     cartRead = useRef(0);
+  const activeModal = useRef(modal);
+  activeModal.current = modal;
   const recoveryAccount = useRef<string | null>(null);
   const checking = useRef(false),
     sending = useRef(false);
@@ -623,6 +636,31 @@ function App() {
   function load() {
     void readHistory();
     api("groups").then(groupsSet).catch(error);
+  }
+  async function bootstrap() {
+    if (bootstrapping.current || currentAccountId || accountTransitioning)
+      return;
+    bootstrapping.current = true;
+    setStartup("loading");
+    try {
+      let u: User;
+      try {
+        u = await api("me", undefined, "GET", true);
+      } catch (e) {
+        // An outage must not replace an existing signed-in session.
+        if (!(e instanceof ApiError && e.status === 401)) throw e;
+        u = await api("auth/demo", {}, "POST", true);
+      }
+      if (accountTransitioning) return;
+      if (!u?.id || !u.profile) throw Error("Invalid session response.");
+      currentAccountId = u.id;
+      U(u);
+      load();
+    } catch {
+      if (!accountTransitioning) setStartup("unavailable");
+    } finally {
+      bootstrapping.current = false;
+    }
   }
   function refresh() {
     const read = ++cartRead.current;
@@ -719,6 +757,7 @@ function App() {
     }
   }, [user?.id]);
   function newGroup(id: string) {
+    setGroupNotice("");
     G(id);
     M([]);
     C(undefined);
@@ -772,21 +811,7 @@ function App() {
     window.addEventListener("focus", validateAccount);
     window.addEventListener("pageshow", validateAccount);
     document.addEventListener("visibilitychange", validateAccount);
-    api("me", undefined, "GET", true)
-      .catch((e) => {
-        // Only an absent/expired session needs a demo account. A transport or
-        // server error must not replace an existing signed-in cookie.
-        if (e instanceof ApiError && e.status === 401)
-          return api("auth/demo", {}, "POST", true);
-        throw e;
-      })
-      .then((u: User) => {
-        if (accountTransitioning) return;
-        currentAccountId = u.id;
-        U(u);
-        load();
-      })
-      .catch(error);
+    void bootstrap();
     return () => {
       channel?.close();
       window.removeEventListener(ACCOUNT_INVALIDATED, reloadAccount);
@@ -871,23 +896,6 @@ function App() {
     const id = setTimeout(() => E(""), 5500);
     return () => clearTimeout(id);
   }, [err]);
-  useEffect(() => {
-    if (modal !== "browse") return;
-    let still = true;
-    const id = setTimeout(
-      () =>
-        api("restaurants?query=" + encodeURIComponent(search))
-          .then((d) => {
-            if (still) F(d.restaurants);
-          })
-          .catch(error),
-      180,
-    );
-    return () => {
-      still = false;
-      clearTimeout(id);
-    };
-  }, [modal, search, user]);
   async function send(text = input) {
     if (!text.trim() || busy || !user || accountTransitioning) return;
     I("");
@@ -1061,14 +1069,25 @@ function App() {
     send((group && shared ? "shared " : "add ") + id);
   }
   async function invite() {
-    if (busy || recoveryPending) return;
+    if (busy || recoveryPending || issuingInvite.current) return;
+    issuingInvite.current = true;
+    setInviting(true);
+    setGroupNotice("");
+    E("");
     try {
       const res = await api("groups", { cart_id: group || null });
       if (!group) newGroup(res.cart_id);
       L(location.origin + "/#join=" + res.invite);
       show("group");
     } catch (e) {
-      error(e);
+      // Native dialogs are in the browser's top layer. Keep this action's
+      // error inside the group dialog, and don't let it leak into another one.
+      if (activeModal.current === "group")
+        setGroupNotice(e instanceof Error ? e.message : String(e));
+      else if (!activeModal.current) error(e);
+    } finally {
+      issuingInvite.current = false;
+      setInviting(false);
     }
   }
   function track(o: Order) {
@@ -1109,6 +1128,8 @@ function App() {
     (id: string): React.MouseEventHandler<HTMLButtonElement> =>
     (event) => {
       if (id && !modal) modalOpener.current = event.currentTarget;
+      E("");
+      setGroupNotice("");
       show(id);
     };
   const side = (
@@ -1316,6 +1337,25 @@ function App() {
     </>
   );
   if (sessionChanging) return <p role="status">Refreshing your account…</p>;
+  if (!user) {
+    return (
+      <main className="startup">
+        <Genie size={108} />
+        <h1>Welcome to Twiggy</h1>
+        {startup === "loading" ? (
+          <p role="status">Connecting to Twiggy…</p>
+        ) : (
+          <>
+            <p role="alert">Could not connect to Twiggy.</p>
+            <p>Try again to load your session.</p>
+            <button className="primary" onClick={bootstrap}>
+              Retry connection
+            </button>
+          </>
+        )}
+      </main>
+    );
+  }
   return (
     <div className="shell">
       <aside className="sidebar">{side}</aside>
@@ -1407,6 +1447,7 @@ function App() {
                           </small>
                         </div>
                         <button
+                          aria-label={`Add ${d.name}, ₹${d.price}`}
                           disabled={busy || !!recovery}
                           onClick={() => pick(d.id)}
                         >
@@ -1552,7 +1593,7 @@ function App() {
         </footer>
       </main>
       <aside className="cart">{basket}</aside>
-      {err && (
+      {err && !modal && (
         <div className="toast" role="alert">
           {err}
         </div>
@@ -1560,7 +1601,12 @@ function App() {
       {modal && user && (
         <Modal
           key={modal}
-          close={() => show("")}
+          close={() => {
+            E("");
+            setGroupNotice("");
+            show("");
+          }}
+          notice={modal === "group" ? groupNotice || err : err}
           title={
             (
               {
@@ -1665,7 +1711,7 @@ function App() {
               {(!group || cart?.host) && (
                 <button
                   className="primary"
-                  disabled={busy || !!recovery}
+                  disabled={busy || !!recovery || inviting}
                   onClick={invite}
                 >
                   <Link2 />
@@ -1703,61 +1749,155 @@ function App() {
             </div>
           )}
           {modal === "browse" && (
-            <>
-              <label className="finder">
-                <Search />
-                <input
-                  aria-label="Search dishes or restaurants"
-                  placeholder="Search dishes or restaurants"
-                  value={search}
-                  onChange={(e) => Q(e.target.value)}
-                />
-              </label>
-              <p className="fine">
-                {user.profile.city} · {diets[user.profile.diet]} · Profile
-                filters applied
-              </p>
-              {!finds.length && <p>No matching menus. Try another search.</p>}
-              {finds.map((r) => (
-                <MenuCard
-                  key={r.id + search}
-                  r={r}
-                  pick={pick}
-                  disabled={busy || !!recovery}
-                />
-              ))}
-            </>
+            <BrowseMenus
+              user={user}
+              search={search}
+              setSearch={Q}
+              pick={pick}
+              disabled={busy || !!recovery}
+            />
           )}
         </Modal>
       )}
     </div>
   );
 }
+type RestaurantMatch = {
+  id: string;
+  name: string;
+  rating: number;
+  cuisine: string;
+  price: number;
+  eta_minutes: number;
+  matching_dish_ids: string[];
+};
+
+function BrowseMenus({
+  user,
+  search,
+  setSearch,
+  pick,
+  disabled,
+}: {
+  user: User;
+  search: string;
+  setSearch: (query: string) => void;
+  pick: (id: string) => void;
+  disabled: boolean;
+}) {
+  const [retry, setRetry] = useState(0);
+  const [result, setResult] = useState<{
+    user: User;
+    query: string;
+    retry: number;
+    state: "loading" | "ready" | "unavailable";
+    restaurants: RestaurantMatch[];
+  }>();
+  useEffect(() => {
+    let current = true;
+    const identity = { user, query: search, retry };
+    setResult({ ...identity, state: "loading", restaurants: [] });
+    const timer = setTimeout(async () => {
+      try {
+        const data = await api(
+          "restaurants?query=" + encodeURIComponent(search),
+        );
+        if (!Array.isArray(data?.restaurants)) throw Error("Invalid search response.");
+        if (current)
+          setResult({
+            ...identity,
+            state: "ready",
+            restaurants: data.restaurants,
+          });
+      } catch {
+        if (current)
+          setResult({ ...identity, state: "unavailable", restaurants: [] });
+      }
+    }, 180);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [user, search, retry]);
+  // Do not render results for a previous query, even during the debounce.
+  const view =
+    result?.user === user && result.query === search && result.retry === retry
+      ? result
+      : undefined;
+  return (
+    <>
+      <label className="finder">
+        <Search />
+        <input
+          aria-label="Search dishes or restaurants"
+          placeholder="Search dishes or restaurants"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+      </label>
+      <p className="fine">
+        {user.profile.city} · {diets[user.profile.diet]} · Profile filters
+        applied
+      </p>
+      {!view || view.state === "loading" ? (
+        <p role="status">Searching menus…</p>
+      ) : view.state === "unavailable" ? (
+        <div>
+          <p role="alert">Search unavailable.</p>
+          <button onClick={() => setRetry((n) => n + 1)}>Retry search</button>
+        </div>
+      ) : (
+        <>
+          {!view.restaurants.length && (
+            <p>No matching menus. Try another search.</p>
+          )}
+          {view.restaurants.map((r) => (
+            <MenuCard key={r.id} r={r} pick={pick} disabled={disabled} />
+          ))}
+        </>
+      )}
+    </>
+  );
+}
+
 function MenuCard({
   r,
   pick,
   disabled,
 }: {
-  r: any;
+  r: RestaurantMatch;
   pick: (id: string) => void;
   disabled: boolean;
 }) {
-  const [items, set] = useState<Dish[]>([]),
-    [error, fail] = useState(false);
+  const [items, set] = useState<Dish[]>([]);
+  const [status, setStatus] = useState<
+    "idle" | "loading" | "ready" | "unavailable"
+  >("idle");
+  const inFlight = useRef(false);
+  async function loadMenu() {
+    if (inFlight.current || status === "ready") return;
+    inFlight.current = true;
+    setStatus("loading");
+    try {
+      const data = await api("restaurants/" + r.id + "/menu");
+      set(
+        data.dishes.filter((dish: Dish) =>
+          r.matching_dish_ids.includes(dish.id),
+        ),
+      );
+      setStatus("ready");
+    } catch {
+      set([]);
+      setStatus("unavailable");
+    } finally {
+      inFlight.current = false;
+    }
+  }
   return (
     <details
       className="restaurant"
       onToggle={(e) => {
-        if (e.currentTarget.open && !items.length)
-          api("restaurants/" + r.id + "/menu")
-            .then((d) =>
-              set(
-                d.dishes.filter((x: Dish) =>
-                  r.matching_dish_ids.includes(x.id),
-                ),
-              ),
-            )
-            .catch(() => fail(true));
+        if (e.currentTarget.open) void loadMenu();
       }}
     >
       <summary>
@@ -1766,7 +1906,16 @@ function MenuCard({
           {r.cuisine} · from ₹{r.price} · {r.eta_minutes} min
         </small>
       </summary>
-      {error && <p>Menu unavailable</p>}
+      {status === "loading" && <p role="status">Loading menu…</p>}
+      {status === "unavailable" && (
+        <div>
+          <p role="alert">Menu unavailable</p>
+          <button onClick={loadMenu}>Retry menu</button>
+        </div>
+      )}
+      {status === "ready" && !items.length && (
+        <p>No matching dishes in this menu.</p>
+      )}
       {items.map((d) => (
         <div key={d.id} className="dish">
           <div>
@@ -1776,7 +1925,11 @@ function MenuCard({
               {d.allergens.join(", ") || "No listed allergens"}
             </small>
           </div>
-          <button disabled={disabled} onClick={() => pick(d.id)}>
+          <button
+            aria-label={`Add ${d.name}, ₹${d.price}`}
+            disabled={disabled}
+            onClick={() => pick(d.id)}
+          >
             ₹{d.price}
             <Plus />
           </button>
