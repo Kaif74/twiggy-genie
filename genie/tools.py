@@ -189,8 +189,9 @@ def search_restaurants(
     limit: Annotated[int, Field(ge=1, le=30)] = 20,
     offset: Annotated[int, Field(ge=0)] = 0,
     include_closed: bool = False,
+    query_scope: Literal["any", "dish"] = "any",
 ) -> Search:
-    """Search by city, cuisine, dish, rating, dietary needs, price in INR and ETA in minutes. Each match has an eligible dish."""
+    """Search by city, cuisine, dish, rating, dietary needs, price in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only."""
     return call(Search, catalogue, **locals())
 
 
@@ -205,8 +206,10 @@ def get_menu(
     max_eta: int | None = None,
     min_spice: int | None = None,
     max_spice: int | None = None,
+    cuisine: str | None = None,
+    query_scope: Literal["any", "dish"] = "any",
 ) -> Menu:
-    """List compatible dishes for a restaurant ID, with price, allergens, spice and ETA."""
+    """List compatible dishes for a restaurant ID, with price, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct."""
     return call(Menu, catalogue, **locals())
 
 
