@@ -123,6 +123,28 @@ async def security(req, call_next):
                 (req.client.host if req.client else "local", path),
                 240 if path.endswith("token") else 25,
             )
+        # Browser tabs share cookies, but each rendered document belongs to one
+        # account. Reject a stale document before any route reads or writes state
+        # for the replacement account. This is an identity consistency check,
+        # never an alternate authentication mechanism.
+        expected_user = req.headers.get("x-twiggy-user")
+        if path.startswith("/api/") and expected_user is not None:
+            actor = await asyncio.to_thread(person, req)
+            if actor.id != expected_user:
+                raise d.Problem(
+                    "ACCOUNT_CHANGED", "Your account changed. Refresh this page."
+                )
+        if (
+            path == "/api/me"
+            and req.method == "PATCH"
+            and not req.headers.get("authorization")
+            and (req.headers.get("sec-fetch-mode") or req.headers.get("sec-fetch-site"))
+            and expected_user is None
+        ):
+            # A pre-update browser bundle cannot identify its rendered account.
+            # Fail closed rather than saving stale fields; programmatic REST
+            # clients without Fetch Metadata retain their existing contract.
+            raise d.Problem("ACCOUNT_CHANGED", "Refresh this page before saving.")
         if path.rstrip("/") == "/mcp":
             if not req.headers.get("authorization", "").lower().startswith("bearer "):
                 raise d.Problem("UNAUTHORIZED", "Bearer token required.", 401)
@@ -234,12 +256,27 @@ def login(body: Login, req: Request, response: Response):
 
 
 @app.post("/api/auth/logout")
-def logout(req: Request, response: Response):
+def logout(req: Request, response: Response, as_guest: bool = False):
+    if as_guest:
+        throttle(("demo", req.client.host), 60)
     with d.transaction() as db:
         rec = db.get(d.Token, d.digest(token(req)))
         if rec:
             db.delete(rec)
-    response.delete_cookie("twiggy")
+        if as_guest:
+            # The browser always opens a guest workspace after logout. Create it
+            # atomically with logout, so other tabs can reload the same cookie
+            # rather than race to create separate guests.
+            _, raw = d.make_user(
+                db,
+                Profile(diet="veg", allergens=["peanut"]).model_dump(),
+                "demo",
+                "Guest",
+            )
+    if as_guest:
+        session(response, req, raw)
+    else:
+        response.delete_cookie("twiggy")
     return {"ok": True}
 
 

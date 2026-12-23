@@ -1,0 +1,100 @@
+"""Local two-tab account-switch regression using disposable synthetic users."""
+
+from uuid import uuid4
+
+from playwright.sync_api import expect
+
+
+def check_account_tabs(browser, url):
+    context = browser.new_context(viewport={"width": 1440, "height": 900})
+    context.set_default_timeout(30000)
+    a, b = context.new_page(), context.new_page()
+    passphrase = "synthetic browser password"
+    email_a = f"tab-a-{uuid4().hex}@example.test"
+    email_b = f"tab-b-{uuid4().hex}@example.test"
+    errors = []
+    for page in (a, b):
+        page.on("pageerror", lambda e: errors.append(str(e)))
+
+    def create(page, name, email):
+        page.get_by_role("button", name="Sign in or join").click()
+        dialog = page.locator("dialog[open]")
+        dialog.locator('input[name="email"]').fill(email)
+        dialog.locator('input[name="password"]').fill(passphrase)
+        dialog.get_by_placeholder("Your name").fill(name)
+        dialog.locator("button.primary").click()
+        expect(page.locator(".userbottom .user").filter(has_text=name)).to_be_visible(
+            timeout=30000
+        )
+
+    def profile(page):
+        page.get_by_role("button", name="Preferences", exact=True).click()
+        return page.locator("dialog[open]")
+
+    try:
+        a.goto(url)
+        expect(a.locator(".userbottom .user")).to_contain_text("Guest", timeout=30000)
+        create(a, "Synthetic A", email_a)
+        b.goto(url)
+        expect(b.locator(".userbottom .user")).to_contain_text(
+            "Synthetic A", timeout=30000
+        )
+        pending = profile(b)
+        pending.get_by_placeholder("Your name").fill("Unsaved A")
+        pending.get_by_placeholder("Any").fill("Unsaved A cuisine")
+        a.get_by_role("button", name="Log out", exact=True).click()
+        for page in (a, b):
+            expect(page.locator(".userbottom .user")).to_contain_text(
+                "Guest", timeout=30000
+            )
+        expect(b.locator("dialog[open]")).to_have_count(0, timeout=30000)
+        assert (
+            a.request.get(url + "/api/me").json()["id"]
+            == b.request.get(url + "/api/me").json()["id"]
+        )
+        create(a, "Synthetic B", email_b)
+        expect(b.locator(".userbottom .user")).to_contain_text(
+            "Synthetic B", timeout=30000
+        )
+        prefs = profile(b)
+        expect(prefs.get_by_placeholder("Your name")).to_have_value("Synthetic B")
+        expect(prefs.get_by_placeholder("Any")).not_to_have_value("Unsaved A cuisine")
+        prefs.get_by_placeholder("Your name").fill("Synthetic B edited")
+        prefs.get_by_placeholder("Any").fill("Synthetic B cuisine")
+        prefs.get_by_role("button", name="Save preferences").click()
+        expect(b.locator(".userbottom .user")).to_contain_text(
+            "Synthetic B edited", timeout=30000
+        )
+        b.reload()
+        expect(b.locator(".userbottom .user")).to_contain_text(
+            "Synthetic B edited", timeout=30000
+        )
+        assert (
+            b.request.get(url + "/api/me").json()["preferences"]["cuisine"]
+            == "Synthetic B cuisine"
+        )
+        a.get_by_role("button", name="Log out", exact=True).click()
+        expect(b.locator(".userbottom .user")).to_contain_text("Guest", timeout=30000)
+        a.get_by_role("button", name="Sign in or join").click()
+        dialog = a.locator("dialog[open]")
+        dialog.get_by_role("button", name="Log in", exact=True).click()
+        dialog.locator('input[name="email"]').fill(email_a)
+        dialog.locator('input[name="password"]').fill("deliberately wrong")
+        dialog.locator("button.primary").click()
+        expect(dialog.get_by_role("alert")).to_contain_text(
+            "Check your email and password", timeout=30000
+        )
+        dialog.locator('input[name="password"]').fill(passphrase)
+        dialog.locator("button.primary").click()
+        expect(b.locator(".userbottom .user")).to_contain_text(
+            "Synthetic A", timeout=30000
+        )
+        assert (
+            b.request.get(url + "/api/me").json()["preferences"].get("cuisine", "")
+            == ""
+        )
+        assert b.request.get(url + "/api/orders").json() == []
+        assert not errors, errors
+        print("PASS two-tab logout, signup, login, profile integrity", flush=True)
+    finally:
+        context.close()
