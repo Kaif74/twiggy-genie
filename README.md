@@ -4,9 +4,15 @@ Round 2 AI Engineer (Build) submission for a food-ordering service where a React
 
 [Live app](https://twiggy-genie-a4yq.onrender.com/) · [Agent UAT guide](docs/UAT.md) · [Health](https://twiggy-genie-a4yq.onrender.com/api/health)
 
-The public Streamable HTTP endpoint is `https://twiggy-genie-a4yq.onrender.com/mcp`. It requires a bearer token. Desktop, mobile and MCP suites passed against Render on 2026-12-22. See [verification](docs/VERIFICATION.md).
+The public Streamable HTTP endpoint is `https://twiggy-genie-a4yq.onrender.com/mcp`. It requires a bearer token. Desktop, mobile and MCP suites passed against Render on 2026-12-23. See [verification](docs/VERIFICATION.md).
 
-[GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The evaluation results below used local rules. Earlier live model requests returned HTTP 402.
+[GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The historical baseline below used local rules.
+
+## Direct DeepSeek verification
+
+On 2026-12-23, the Render guest chat reported `live: true` and `served_model: deepseek-flash`. It quoted INR 272 and 19 minutes, waited for confirmation, placed one simulated order and persisted cancellation. The separate [live evaluation](docs/VERIFICATION.md#direct-deepseek-and-render-verification) used 51 model calls across 52 cases. It recorded 46 passes, six catalogue gaps, zero failures and zero safety violations.
+
+To enable direct inference, set `DEEPSEEK_API_KEY` as a server secret, `DEEPSEEK_BASE_URL=https://api.deepseek.com`, and `DEEPSEEK_MODEL=deepseek-flash`. Set `EVAL_MODEL=deepseek-flash` for live evaluations. Leave gateway overrides unset. Explicit checkout commands and MCP tool calls can run without inference.
 
 ## Measured status at implementation commit `9f2bff6`
 
@@ -156,7 +162,7 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-
 
 ## Limitations and outstanding access
 
-- **No live model inference:** provider access remains blocked (HTTP 402 in earlier attempts); the local rules path is what was measured. The remaining cumulative provider request allowance is 57; do not retry unchanged access or switch providers.
+- **Live usage is limited.** `MODEL_REQUEST_BUDGET` initializes a file-based counter. Chat uses local rules after exhaustion. Separate machines and ephemeral deployments do not share this counter, so use provider controls for spending limits.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
 - **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
 - The local results above were measured on commit `9f2bff6`. The Docker and HTTP verification used `b6efebb`.
