@@ -527,7 +527,8 @@ async def test_group_named_quantity_cannot_change_host_line_or_fallback_to_guest
 @pytest.mark.asyncio
 async def test_restaurant_only_does_not_use_model_invented_dish(monkeypatch):
     from genie.intent import Intent
-    async def fake_model(text, usage):
+    async def fake_model(text, usage, *, user_id):
+        assert user_id == uid
         return Intent(restaurant="Dosa Junction 7", query="gulab jamun", mode="order")
     monkeypatch.setattr(agent, "model_intent", fake_model)
     raw, uid = new_eval(diet="veg", budget=500, allergens=["peanut"])
@@ -556,7 +557,8 @@ async def test_explicit_dish_and_restaurant_can_preview():
 @pytest.mark.asyncio
 async def test_conflicting_allergy_request_cannot_mutate_or_reuse_old_preview(monkeypatch):
     from genie.intent import Intent
-    async def fake_model(text, usage):
+    async def fake_model(text, usage, *, user_id):
+        assert user_id == uid
         return Intent(query="rasmalai", mode="order")
     monkeypatch.setattr(agent, "model_intent", fake_model)
     raw, uid = new_eval(diet="veg", budget=500, allergens=["peanut"])
@@ -597,4 +599,21 @@ async def test_restaurant_selection_can_be_explicitly_delegated():
         preview = await turn(raw, uid, "order from Dosa Junction 7, pick something for me")
         assert preview["kind"] == "preview"
         assert preview["cart"]["restaurant"] == "Dosa Junction 7"
+        assert order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+async def test_double_uses_selected_quantity_and_preserves_absolute_edits():
+    raw, uid = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        await turn(raw, uid, "add D0001")
+        await turn(raw, uid, "make it three")
+        assert (await turn(raw, uid, "double it"))["kind"] == "preview"
+        assert quantities(raw) == (2058, {"D0001": 6})
+        await turn(raw, uid, "make it two")
+        assert quantities(raw)[1] == {"D0001": 2}
+        await turn(raw, uid, "add D0005")
+        assert (await turn(raw, uid, "double it"))["kind"] == "clarify"
+        assert (await turn(raw, uid, "D0001"))["kind"] == "preview"
+        assert quantities(raw)[1] == {"D0001": 4, "D0005": 1}
         assert order_count(uid) == 0

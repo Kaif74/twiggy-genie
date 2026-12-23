@@ -549,6 +549,7 @@ class Turn:
             ]
 
         target = cart_edit_target(self.text, ai.mode)
+        double = bool(re.search(r"\bdouble it\b", self.s))
         if self.quantity_followup and target is None:
             answer = re.sub(r"^(?:the|my)\s+", "", self.s)
             answer = re.sub(r"\s+please$", "", answer)
@@ -557,6 +558,7 @@ class Turn:
                     return result("The cart changed. Review it again.", "clarify")
                 ai.mode = "quantity"
                 ai.quantity = self.quantity_followup["quantity"]
+                double = self.quantity_followup.get("double", False)
                 target = answer
                 self.mem["last_search"] = {**previous, "quantity": ai.quantity}
             elif not re.match(
@@ -587,9 +589,15 @@ class Turn:
                 ):
                     self.mem["quantity_followup"] = {
                         "quantity": ai.quantity, "revision": cart["revision"],
+                        "double": double,
                     }
                 return result("Which item should I change?", "clarify")
             line = selected[0]
+            if ai.mode == "quantity" and double:
+                ai.quantity = 2 * line["quantity"]
+                if ai.quantity > 100:
+                    return result("Maximum quantity is 100.", "blocked")
+                self.mem["last_search"]["quantity"] = ai.quantity
             if ai.mode != "swap":
                 return await self.edit(
                     {
