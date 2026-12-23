@@ -598,3 +598,154 @@ async def test_restaurant_selection_can_be_explicitly_delegated():
         assert preview["kind"] == "preview"
         assert preview["cart"]["restaurant"] == "Dosa Junction 7"
         assert order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+async def test_explicit_dairy_exclusion_blocks_preview_and_followup():
+    raw, uid = new_eval(diet="veg", budget=1500)
+    assert "dairy" in d.DISH["D0160"]["allergens"]
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        reply = await turn(raw, uid, "I can’t eat dairy. Order rasmalai from Dosa Junction 7.")
+        assert reply["kind"] in ("clarify", "no_match", "blocked")
+        assert not any(x["name"] in ("add_to_cart", "preview_order", "place_order") for x in reply["trace"])
+        assert quantities(raw) == (0, {})
+        blocked = await turn(raw, uid, "add D0160")
+        assert blocked["kind"] == "blocked"
+        assert quantities(raw) == (0, {})
+        assert (await turn(raw, uid, "add D0001"))["kind"] == "preview"
+        assert quantities(raw) == (343, {"D0001": 1})
+        assert order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+async def test_unknown_secondary_allergen_blocks_until_explicit_correction():
+    raw, uid = new_eval(diet="veg", budget=1500)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        for phrase in (
+            "I'm allergic to peanuts and cashews. Order rava upma from Chaat Hub 1.",
+            "add D0001",
+            "yes",
+            "review cart",
+            "show vegetarian options",
+        ):
+            reply = await turn(raw, uid, phrase)
+            assert reply["kind"] == "clarify"
+            assert "cashew" in reply["text"].lower()
+            assert not any(x["name"] in ("add_to_cart", "preview_order", "place_order") for x in reply["trace"])
+            assert quantities(raw) == (0, {})
+        assert (await turn(raw, uid, "show cart"))["kind"] == "cart"
+        with d.transaction() as db:
+            user = d.identify(db, raw)
+            assert user.profile["allergens"] == []
+            web_token = d.issue(db, user, "web")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_mod.app),
+            base_url=BASE_URL,
+            headers={"Authorization": f"Bearer {web_token}"},
+        ) as client:
+            assert (await client.post("/api/chat/reset", json={})).status_code == 200
+        blocked = await turn(raw, uid, "add D0001")
+        assert blocked["kind"] == "blocked"
+        assert "unverified" in blocked["text"]
+        assert quantities(raw) == (0, {})
+        assert (await turn(raw, uid, "clear unverified restriction"))["kind"] == "clarify"
+        assert (await turn(raw, uid, "add D0001"))["kind"] == "preview"
+        with d.transaction(False) as db:
+            assert db.get(d.Cart, uid).rules["allergens"] == ["peanut"]
+            assert "unverified_food_restriction" not in db.get(d.Cart, uid).rules
+        assert order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+async def test_declared_dairy_restriction_blocks_existing_basket_review_but_allows_removal():
+    raw, uid = new_eval(diet="veg", budget=1500)
+    # Seed a local cart directly, before the new restriction; do not confirm an order.
+    assert tool(t.Basket, raw, co.change, dish_id="D0160").ok
+    with d.transaction() as db:
+        co.preview(db, d.identify(db, raw))
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        reply = await turn(raw, uid, "I cannot eat dairy. Order rasmalai from Dosa Junction 7.")
+        assert reply["kind"] in ("clarify", "no_match", "blocked")
+        assert quantities(raw) == (223, {"D0160": 1})
+        with d.transaction(False) as db:
+            assert db.get(d.Cart, uid).rules["allergens"] == ["dairy"]
+            assert all(p.stage == "stale" for p in db.scalars(d.select(d.Preview).where(d.Preview.cart == uid)))
+        with pytest.raises(d.Problem, match="conflicts with an allergy"), d.transaction() as db:
+            co.preview(db, d.identify(db, raw))
+        reply = await turn(raw, uid, "review cart")
+        assert reply["kind"] == "blocked"
+        assert not any(x["name"] == "preview_order" for x in reply["trace"])
+        reply = await turn(raw, uid, "make it two")
+        assert reply["kind"] == "blocked"
+        assert quantities(raw) == (223, {"D0160": 1})
+        assert (await turn(raw, uid, "remove D0160"))["kind"] == "cart"
+        assert quantities(raw) == (0, {})
+        assert (await turn(raw, uid, "add D0001"))["kind"] == "preview"
+        assert order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+async def test_guest_chat_allergen_blocks_direct_code_without_group_policy_write():
+    _host, host_id = new_eval(diet="veg", budget=1500)
+    guest, guest_id = new_eval(diet="veg", budget=1500)
+    with d.transaction() as db:
+        group = d.Cart(id=d.uid(), owner=host_id, group=True, rules={"max_total": 1200})
+        db.add(group)
+        db.flush()
+        group_id = group.id
+        db.add(d.Member(cart=group_id, user=guest_id))
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        reply = await turn(guest, guest_id, "I cannot eat dairy. Order rasmalai from Dosa Junction 7.", cart_id=group_id)
+        assert reply["kind"] in ("clarify", "no_match", "blocked")
+        assert (await turn(guest, guest_id, "add D0160", cart_id=group_id))["kind"] == "blocked"
+        assert quantities(guest, group_id) == (0, {})
+        assert (await turn(guest, guest_id, "add D0001", cart_id=group_id))["kind"] == "cart"
+        with d.transaction(False) as db:
+            assert db.get(d.Cart, group_id).rules == {"max_total": 1200}
+            assert d.identify(db, guest).profile["allergens"] == []
+        assert order_count(host_id) == order_count(guest_id) == 0
+
+
+
+@pytest.mark.asyncio
+async def test_unknown_allergen_stales_existing_preview_and_blocks_direct_repreview():
+    raw, uid = new_eval(diet="veg", budget=1500)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        assert (await turn(raw, uid, "add D0001"))["kind"] == "preview"
+        reply = await turn(raw, uid, "Allergic to cashews and peanuts.")
+        assert reply["kind"] == "clarify"
+        assert "cashew" in reply["text"]
+        with d.transaction(False) as db:
+            assert all(p.stage == "stale" for p in db.scalars(d.select(d.Preview).where(d.Preview.cart == uid)))
+            assert db.get(d.Cart, uid).rules["unverified_food_restriction"] is True
+            assert db.get(d.Cart, uid).rules["allergens"] == ["peanut"]
+            assert "pending" not in db.get(d.Chat, d.digest(uid + "|None")).state
+        with pytest.raises(d.Problem, match="unverified ingredient restriction"), d.transaction() as db:
+            co.preview(db, d.identify(db, raw))
+        assert not tool(t.Basket, raw, co.change, dish_id="D0005").ok
+        assert quantities(raw) == (343, {"D0001": 1})
+        assert (await turn(raw, uid, "remove D0001"))["kind"] == "cart"
+        assert quantities(raw) == (0, {})
+        assert order_count(uid) == 0
+
+
+
+@pytest.mark.asyncio
+async def test_neutral_allergy_statement_allows_compatible_food_without_erasing_rules():
+    raw, uid = new_eval(diet="veg", budget=1500, allergens=["peanut"])
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        first = await turn(raw, uid, "I have no known allergies. Order Idli Sambar from Chaat Hub 1.")
+        assert first["kind"] == "preview"
+        # The catalogue has several eligible Idli Sambar variants; ranking
+        # may select any one. Verify the actual selected dish, not an arbitrary ID.
+        line, = first["cart"]["items"]
+        assert "idli sambar" in line["name"].lower() and line["quantity"] == 1
+        assert not {"peanut", "dairy"}.intersection(d.DISH[line["dish_id"]]["allergens"])
+        assert quantities(raw) == (line["subtotal"], {line["dish_id"]: 1})
+        await turn(raw, uid, "I cannot eat dairy.")
+        assert (await turn(raw, uid, "I have no allergies. Order Idli Sambar from Chaat Hub 1."))["kind"] == "preview"
+        with d.transaction(False) as db:
+            assert db.get(d.Cart, uid).rules["allergens"] == ["dairy"]
+            assert "unverified_food_restriction" not in db.get(d.Cart, uid).rules
+            assert d.identify(db, raw).profile["allergens"] == ["peanut"]
+        assert order_count(uid) == 0

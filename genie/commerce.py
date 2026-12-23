@@ -3,7 +3,7 @@ import secrets
 
 from sqlalchemy import select, update
 
-from .catalog import combine, eligible, open_ids, travel, violations
+from .catalog import combine, eligible, normalize, open_ids, travel, violations
 from .db import (
     DISH,
     REST,
@@ -58,6 +58,40 @@ def invalidate(db, c):
     )
 
 
+def declare_chat_allergens(db, u, cart_id, allergens, *, unresolved=False):
+    """Persist host-declared labels before any new recommendation or preview.
+
+    Do not change profile, cart lines or guest/host permissions. An existing
+    incompatible line may remain so the user can remove it; snapshot() now
+    refuses to preview it. A host's unresolved unsupported label blocks this
+    active cart even outside chat; it is not a new catalogue allergen.
+    """
+    c = locked(db, u, cart_id)
+    if c.closed:
+        raise Problem("CLOSED_CART", "This cart has already been ordered.")
+    if c.owner != u.id:
+        return
+    old = set(c.rules.get("allergens", []))
+    new = old | set(normalize(allergens))
+    newly_unresolved = unresolved and not c.rules.get("unverified_food_restriction")
+    if new != old or newly_unresolved:
+        rules = dict(c.rules)
+        if new != old:
+            rules["allergens"] = sorted(new)
+        if newly_unresolved:
+            rules["unverified_food_restriction"] = True
+        c.rules = rules
+        invalidate(db, c)
+
+
+def clear_unverified_food_restriction(db, u, cart_id):
+    """Explicit correction, only for the host's unsupported chat restriction."""
+    c = locked(db, u, cart_id)
+    if c.owner == u.id and c.rules.get("unverified_food_restriction"):
+        c.rules = {k: v for k, v in c.rules.items() if k != "unverified_food_restriction"}
+        invalidate(db, c)
+
+
 def rows(db, c):
     return list(db.scalars(select(Line).where(Line.cart == c.id).order_by(Line.id)))
 
@@ -67,7 +101,7 @@ def summarize(db, c, people, items):
     p = owner.profile
     profiles = [x.profile for x in people.values()]
     lines = []
-    issues = []
+    issues = ["UNVERIFIED_ALLERGEN"] if c.rules.get("unverified_food_restriction") else []
     total = 0
     eta = 0
     rest = None
@@ -146,6 +180,8 @@ def cart(db, u, cart_id=None):
 
 MESSAGES = {
     "ALLERGEN": "This item conflicts with an allergy.",
+    "UNVERIFIED_ALLERGEN": "This cart has an unverified ingredient restriction. Check ingredients before ordering. "
+    "Only if it was entered in error, say 'clear unverified restriction' in chat.",
     "DIET": "This item conflicts with a dietary restriction.",
     "BUDGET": "This change exceeds the spending limit.",
     "CLOSED": "Restaurant is closed.",
