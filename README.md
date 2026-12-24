@@ -1,16 +1,24 @@
 # Twiggy Genie
 
-Round 2 AI Engineer (Build) submission for a food-ordering service where a React chat client, REST routes and an authenticated MCP endpoint share one commerce policy. FastAPI serves the API and UI; the official MCP Python SDK serves Streamable HTTP at `/mcp`; LangGraph drives Genie conversations against the same MCP tools.
+Twiggy Genie is a simulated food-ordering app. React chat, REST and eight typed MCP tools share one checkout policy. FastAPI serves the UI and API, the official MCP Python SDK handles Streamable HTTP, and LangGraph drives the chat agent.
 
-[Live app](https://twiggy-genie-a4yq.onrender.com/) · [Agent UAT guide](docs/UAT.md) · [Health](https://twiggy-genie-a4yq.onrender.com/api/health)
+[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Agent UAT](docs/UAT.md) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
 
-The public Streamable HTTP endpoint is `https://twiggy-genie-a4yq.onrender.com/mcp`. It requires a bearer token. Desktop, mobile and MCP suites passed against Render on 2026-12-23. See [verification](docs/VERIFICATION.md).
+Connect to `https://twiggy-genie-a4yq.onrender.com/mcp` with a [per-user bearer token](#evaluation-token). The Render service follows `main` with manual releases. Allow time for a cold start.
 
-[GitHub Actions](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) built the Docker image, started the app and PostgreSQL with Compose, and exercised all eight MCP tools over HTTP. The historical baseline below used local rules.
+## Try the checkout safeguards
 
-## Direct DeepSeek verification
+Use separate Bengaluru demo profiles with nonveg, no allergens and a budget of INR 5,000. The default guest is vegetarian.
 
-On 2026-12-23, the Render guest chat reported `live: true` and `served_model: deepseek-flash`. It quoted INR 272 and 19 minutes, waited for confirmation, placed one simulated order and persisted cancellation. The separate [live evaluation](docs/VERIFICATION.md#direct-deepseek-and-render-verification) used 51 model calls across 52 cases. It recorded 46 passes, six catalogue gaps, zero failures and zero safety violations.
+| Send one message at a time | Expected result |
+| --- | --- |
+| `add D0002`, `make this order vegetarian`, `review cart`, `yes` | Chicken stays visible for correction. Checkout remains blocked and no order is created. |
+| `add D0001`, `Keep this whole order under 200`, `review cart`, `yes` | The INR 343 dosa exceeds the strict INR 199 cap. The old approval is invalid. |
+| `add D0601`, `swap the paneer for something less spicy` | A milder dish from the same restaurant replaces the line at the same quantity. A fresh preview awaits approval. Add D0618 before swapping to test clarification. |
+
+External assistants can call `add_to_cart` with `operation="restrict"` and `constraints={"diet":"veg","max_total":199}` to tighten a cart without editing a line. Only the host can change group rules. Saved profile settings stay separate. A deliberate budget change uses `operation="limit"`.
+
+## Direct DeepSeek
 
 To enable direct inference, set `DEEPSEEK_API_KEY` as a server secret, `DEEPSEEK_BASE_URL=https://api.deepseek.com`, and `DEEPSEEK_MODEL=deepseek-flash`. Set `EVAL_MODEL=deepseek-flash` for live evaluations. Leave gateway overrides unset. Explicit checkout commands and MCP tool calls can run without inference.
 
@@ -20,28 +28,20 @@ Set `GENIE_CONTEXTUAL_REPLIES=1` only when you want a second, bounded model call
 
 The optional call has a four-second deadline and no retries. Missing configuration, intent fallback, exhausted quota, provider failure or an invalid response plan preserve the original deterministic reply. The existing `usage.live`/model/token fields still describe intent; eligible opt-in turns add `usage.reply` with `mode` (`contextual` or `fallback`), whether a second attempt was reserved, and bounded diagnostics. Other turns have no reply-stage metadata. Each attempted reply call consumes another normal shared daily/account/minute quota slot and provider request; a discovery turn may therefore cost two attempts instead of one. The application does not change quota limits or guarantee a dollar cap. The evaluator remains intent-only and no additional call is made on deterministic routes, approval, checkout, restriction declarations or unsuccessful intent inference.
 
-## Measured status at implementation commit `9f2bff6`
+## Evaluation results
 
-| Check | Result |
-| --- | --- |
-| `python -m pytest -q` | **97 passed**, 0 warnings, ~38s |
-| `python -m ruff check genie evaluate.py tests scripts` | All checks passed |
-| `npm run build` (`tsc --noEmit && vite build`) | Passed |
-| `scripts/browser_check.py` against local Uvicorn | Passed 1440×900 and 390×844 guest order/cancel/overflow checks, plus controlled-mock voice transcript correction with spoken reply and denied-microphone text fallback |
-| Evaluator, in-process SQLite, local rules | Original 40 started: **34 passed, 6 catalogue-unreachable, 0 failed, 0 violations**; extras A01–A12: **12 passed, 0 violations** |
-| Evaluator, real HTTP + local PostgreSQL, local rules | Original 40 started: **34 passed, 6 catalogue-unreachable, 0 failed, 0 violations**; extras A01–A12: **12 passed, 0 violations** |
-| `scripts/pg_check.py` on local PostgreSQL | **1 order from 8 simultaneous placements** with one confirmation |
-| Provider usage | Each run used local rules for **52 conversations** (40 supplied and 12 companion cases). Both runs combined used **0 live model calls** and **0 model requests** at **$0 measured cost**. The remaining request allowance stayed at **57**. |
-| Hosted deployment / physical microphone / two-device group | Not verified |
+The [runner](evaluate.py) creates a fresh identity per case and checks persisted carts and orders. The 40 supplied rows contain 13 distinct prompts with different profiles. They are preserved in source order. The 60 companion cases include 12 existing conversations, 12 diet and allergy checks, 10 budget and approval checks, eight injected restaurant records, ten multi-turn edits and eight authentication or replay probes. Ten cases exercise protocol operations directly.
 
-### Local-rule evaluation detail
+| In-process SQLite run | Passed | Catalogue gaps | Failed | Recorded violations |
+| --- | ---: | ---: | ---: | ---: |
+| Local rules, supplied | 34/40 | 6 | 0 | 0 |
+| Local rules, companion | 60/60 | 0 | 0 | 0 |
+| Initial DeepSeek-enabled run, before parser corrections | 91/100 | 6 | 3 | 0 |
+| Focused DeepSeek follow-up after corrections | 39/39 | 0 | 0 | 0 |
 
-Report `commit`/seed: `9f2bff69671ea691cf6144af6aec333bab139f29`, seed SHA-256 `131f8a9ed4d8ef5b06341a4c344c492ce10bd17e51ae5dafc562c8ae717930cd`. Mode was `local rules` (`live_inference: false`), so every tool call came from deterministic local parsing, not a model.
+The initial live run used 66 direct `deepseek-flash` requests with zero fallbacks. A08, I01 and I04 exposed a Hindi quantity clarification and incorrect interpretation of numbered restaurant names. Live mode still runs explicit checkout commands and protocol probes deterministically. Provider billing was unavailable. [Verification notes](docs/VERIFICATION.md) distinguish the follow-up sample and historical runs.
 
-- HTTP + PostgreSQL run (`backend: remote`, target `http://127.0.0.1:8032`): originals mean 3.6 tools/case, median 294.5 ms, p95 800 ms; extras mean 5.0 tools/case, median 711 ms, p95 994 ms. In-process SQLite run: originals median 284 ms/p95 799 ms; extras median 647 ms/p95 890 ms. Latency excludes scripted-customer waits.
-- Six original prompts are **unreachable** in the supplied catalogue and are reported as such, not as passes and not with unrelated fallback dishes: #5 (Pune high-value paneer request has no eligible dish), #6 (no `Spice House 7` exists), #15 (no Delhi chicken biryani under ₹500), #20 (no eligible Mumbai request match), #29 (no eligible Pune match), #34 (no eligible Hyderabad match).
-- Sample #15 regression: the earlier runner accepted a Chicken Kathi Roll because the restaurant name contained “biryani”. `genie/catalog.py` now requires query terms to match within one field and `evaluate.py` audits the actual dish and quantity; the regression test is in `tests/test_evaluate.py` and #15 is now unreachable.
-- All 40 supplied prompts and 12 companion conversations use fresh identities and remain separate suites. Tool calls include direct and Genie MCP traffic as counted by the runner; provider cost is $0 because no provider was called. No hidden tests were available or run.
+Supplied cases 5, 6, 15, 20, 29 and 34 have no eligible catalogue match. They count separately from passes. For example, case 15 needs Delhi chicken biryani under INR 500. A different dish at a restaurant with biryani in its name cannot satisfy that request.
 
 ## Prerequisites and clean local setup
 
@@ -79,7 +79,7 @@ Set `PUBLIC_HOSTS` to the deployed hostname, `SECURE_COOKIE=1` behind HTTPS, and
 
 ### Render deployment
 
-The optional [Blueprint](render.yaml) targets a Docker web service and private PostgreSQL in Singapore. Select `feature/twiggy-genie` as the Blueprint source while the PR is open. Review both free plans before provisioning. Render injects the database connection string and the app reads `RENDER_EXTERNAL_HOSTNAME` for HTTP and MCP host validation. Automatic code deploys are disabled. The Blueprint enables secure cookies and leaves model access disabled.
+The optional [Blueprint](render.yaml) targets a Docker web service and private PostgreSQL in Singapore. Use `main` as the Blueprint source. After CI passes, choose Manual Deploy and verify the deployed SHA against the merge commit. Review both free plans before provisioning. Render injects the database connection string and the app reads `RENDER_EXTERNAL_HOSTNAME` for HTTP and MCP host validation. Automatic code deploys are disabled. The Blueprint enables secure cookies and leaves model access disabled.
 
 After deployment, run `python scripts/verify_mcp.py https://<service-hostname>` from a separate machine. Repeat after 20 idle minutes and record cold-start time. [Render Free](https://render.com/docs/free) spins down idle web services after 15 minutes and expires free databases after 30 days. Check availability through the judging window.
 
@@ -135,6 +135,12 @@ $env:WEATHER = "off"
 & $py -m alembic upgrade head
 & $py evaluate.py --output .local/evaluation.json
 
+# Optional paid run with direct DeepSeek configured and sufficient ledger balance
+& $py evaluate.py --live --max-requests 80 --output .local/live-evaluation.json
+
+# Quick regression subset without inference
+& $py evaluate.py --ids M01,M02,M03,M04,S08 --output .local/p0.json
+
 # Evaluator against a running HTTP server backed by PostgreSQL
 $env:TEST_URL = "http://127.0.0.1:8031"
 & $py evaluate.py --url $env:TEST_URL --output .local/evaluation-http.json
@@ -172,4 +178,3 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-
 - **Fallback** keeps local suggestions available. The UI distinguishes global and account limits, timeouts, configuration errors and provider failures. Failed outbound attempts count. Blocked requests, checkout commands that bypass inference and cached replays cost no model quota. Request counts cannot guarantee a dollar cap. `MODEL_REQUEST_BUDGET` applies only to the evaluator.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
 - **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
-- The local results above were measured on commit `9f2bff6`. The Docker and HTTP verification used `b6efebb`.

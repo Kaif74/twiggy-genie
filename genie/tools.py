@@ -217,7 +217,7 @@ def get_menu(
 def add_to_cart(
     dish_id: str | None = None,
     quantity: Annotated[int, Field(strict=True, ge=1, le=100)] = 1,
-    operation: Literal["add", "remove", "set", "swap", "limit"] = "add",
+    operation: Literal["add", "remove", "set", "swap", "limit", "restrict"] = "add",
     line_id: str | None = None,
     cart_id: str | None = None,
     expected_revision: int | None = None,
@@ -226,7 +226,7 @@ def add_to_cart(
     budget_approval: str | None = None,
     new_limit: Annotated[int | None, Field(ge=0, le=1000000)] = None,
 ) -> Basket:
-    """Add a dish or set/remove/swap an own line. Persist explicit limits in constraints. Use limit and new_limit ONLY after the user changes the chat cap. Repeat a challenged edit with budget_approval only after explicit one-order permission. Never infer checkout."""
+    """Add a dish or set/remove/swap an own line. Use restrict with constraints to tighten order-wide rules without changing items. Use limit and new_limit ONLY after the user changes the chat cap. Repeat a challenged edit with budget_approval only after explicit one-order permission. Never infer checkout."""
     args = locals().copy()
     if constraints:
         cleaned = constraints.model_dump(exclude_none=True)

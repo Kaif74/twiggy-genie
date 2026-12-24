@@ -1,7 +1,8 @@
-# Select feature/twiggy-genie as the Blueprint source until the PR is merged.
+# Deploy reviewed merges from main.
 services:
   - type: web
     name: twiggy-genie
+    branch: main
     runtime: docker
     plan: free
     region: singapore

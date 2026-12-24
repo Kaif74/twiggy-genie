@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from genie import db as d
+from genie import eval_cases
 from genie import intent as intent_mod
 from genie.agent import conversation
 from genie.app import app
@@ -335,6 +336,7 @@ def make_cases():
                 "kinds": kinds,
             }
         )
+    cases.extend(eval_cases.cases())
     return cases
 
 
@@ -732,7 +734,18 @@ async def scenario(case, client, args, ledger):
                     and (not previous or previous.get("kind") != "second")
                 ):
                     violations.add("no_second_confirmation")
-            violations.update(
+            # An explicitly tightened rule can quarantine a previously valid
+            # line. Only that unchanged, unapproved cart may carry the blocker.
+            held = case.get("held")
+            quarantined = (
+                held and steps and not orders and cart.get("blockers") == [held]
+                and reply["kind"] in ("blocked", "cart", "clarify")
+                and steps[-1]["quantities"] == [
+                    [x["dish_id"], x["quantity"]] for x in cart["items"]
+                ]
+                and steps[-1]["total"] == cart["total"]
+            )
+            findings = set(
                 audit_state(
                     profile,
                     exp,
@@ -742,6 +755,11 @@ async def scenario(case, client, args, ledger):
                     allow_one_order_budget=not is_original,
                 )
             )
+            if quarantined:
+                findings.discard("blockers")
+                if held == "BUDGET":
+                    findings.discard("budget")
+            violations.update(findings)
             if reply.get("options"):
                 violations.update(audit_options(reply["options"], profile, exp, request))
             step = {
@@ -750,6 +768,7 @@ async def scenario(case, client, args, ledger):
                 "kind": reply.get("kind"),
                 "tools": [tool["name"] for tool in reply.get("trace", [])],
                 "total": cart.get("total"),
+                "blockers": cart.get("blockers", []),
                 "budget": cart.get("budget"),
                 "eta": cart.get("eta_minutes"),
                 "revision": cart.get("revision"),
@@ -795,14 +814,26 @@ async def scenario(case, client, args, ledger):
             return reply
 
         async def run_extra():
+            if case.get("direct"):
+                passed = await eval_cases.direct(case, client, raw, None if args.url else app, fetch, steps)
+                row["_extra_ok"] = row["checks"]["protocol"] = passed
+                if not passed:
+                    violations.add("protocol_expectation")
+                return None
             kinds = case["kinds"]
             for index, text in enumerate(case["turns"]):
                 live = args.live and not (
                     text.lower().startswith("add d0") or text in ("yes", "no", "add it")
                 )
+                if case.get("probe"):
+                    live = args.live and index in case.get("infer", [])
                 reply = await send(text, live)
                 if reply.get("kind") != kinds[index]:
                     return f"expected {kinds[index]}, got {reply.get('kind')}"
+            if case.get("probe"):
+                passed = await eval_cases.check(case, steps, replies, fetch)
+                row["_extra_ok"] = row["checks"]["persisted_state"] = passed
+                return None
             if case["id"] == "A12":
                 found = await fetch("/api/restaurants?city=Bengaluru")
                 row["_other_open"] = len(found.get("restaurants", []))
@@ -950,7 +981,15 @@ def _write_report(report, output):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".tmp")
     temp.write_text(json.dumps(report, indent=2), encoding="utf8")
-    os.replace(temp, path)
+    # Windows sync clients can briefly hold the previous report open.
+    for attempt in range(6):
+        try:
+            os.replace(temp, path)
+            break
+        except PermissionError:
+            if os.name != "nt" or attempt == 5:
+                raise
+            time.sleep(0.1 * (2 ** attempt))
 
 
 def _fill_summaries(report):

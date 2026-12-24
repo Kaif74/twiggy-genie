@@ -621,3 +621,22 @@ async def test_mcp_sdk_all_schemas_tools_and_isolation():
                 intruder, "track_order", {"order_id": order_id}
             )
             assert foreign["ok"] is False and foreign["code"] == "NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_order_restriction_survives_chat_reset_and_failed_edit(client):
+    raw, _ = web_user()
+    headers = bearer(raw)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        for index, text in enumerate(["add D0001", "keep this order under 200"]):
+            reply = await client.post("/api/chat", headers=headers, json={
+                "text": text, "request_id": f"reset-rule-{index}"
+            })
+            assert reply.status_code == 200
+        reset = await client.post("/api/chat/reset", headers=headers, json={})
+        assert reset.status_code == 200
+        failed = await client.post("/api/cart/items", headers=headers, json={"dish_id": "D0005"})
+        assert failed.json()["code"] == "BUDGET"
+        quote = await client.post("/api/orders/preview", headers=headers, json={})
+        assert quote.json()["code"] == "BUDGET"
+        assert (await client.get("/api/orders", headers=headers)).json() == []
