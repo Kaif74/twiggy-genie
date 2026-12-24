@@ -159,7 +159,11 @@ def test_make_cases_preserves_all_originals_and_separates_extras():
     extras = [c for c in cases if isinstance(c["id"], str)]
     assert len(originals) == 40
     assert [c["id"] for c in originals] == list(range(1, 41))
-    assert [c["id"] for c in extras] == [f"A{i:02d}" for i in range(1, 13)]
+    assert [c["id"] for c in extras] == [
+        f"{family}{i:02d}"
+        for family, count in [("A", 12), ("D", 12), ("B", 10), ("I", 8), ("M", 10), ("S", 8)]
+        for i in range(1, count + 1)
+    ]
     source = json.loads((ROOT / "data" / "intents.json").read_text(encoding="utf8"))
     assert [c["text"] for c in originals] == [c["text"] for c in source]
     assert [c["expect"] for c in originals] == [c["expect"] for c in source]
@@ -318,3 +322,11 @@ async def test_live_mode_respects_shared_ledger_budget(tmp_path, monkeypatch):
     assert ledger.read_text(encoding="utf8") == json.dumps(
         {"remaining": 0, "used": 57}
     )
+
+
+def test_release_suite_has_100_unique_case_ids():
+    cases = evaluate.make_cases()
+    assert len(cases) == len({str(case["id"]) for case in cases}) == 100
+    assert sum(isinstance(case["id"], int) for case in cases) == 40
+    assert all(case["turns"] for case in cases)
+    assert sum(bool(case.get("direct")) for case in cases) == 10

@@ -406,3 +406,35 @@ def test_generic_absence_with_explicit_exception_is_still_an_allergy_declaration
 def test_known_exception_is_recognized_and_separate_positive_request_is_not():
     assert intent.declared_food_restrictions("No allergies except dairy.") == (["dairy"], [])
     assert intent.declared_food_restrictions("No allergies but I want dairy.") == ([], [])
+
+
+def test_order_constraints_separate_browsing_from_checkout():
+    from genie.intent import order_constraints
+
+    assert order_constraints("show vegetarian dishes under 400") == {}
+    assert order_constraints("order a vegetarian dosa under 400") == {}
+    assert order_constraints("keep the cart under 30 minutes") == {"max_eta": 29}
+    assert order_constraints("make the whole order vegetarian within 500") == {
+        "diet": "veg", "max_total": 500
+    }
+
+
+@pytest.mark.parametrize("venue", ["Dosa Junction 7", "Dosa Darbar 58"])
+def test_venue_number_never_controls_quantity_or_filters(venue):
+    guessed = Intent(quantity=7, spend=58, query="dosa", minutes=7, cuisine="Chinese")
+    parsed = parse("order from " + venue, guessed)
+    assert parsed.restaurant == venue and parsed.quantity == 1
+    assert not parsed.query and not parsed.cuisine
+    assert parsed.spend is None and parsed.minutes is None
+
+
+def test_explicit_hindi_quantity_overrides_model_uncertainty():
+    parsed = parse("Do kar do", Intent(mode="clarify", clarify_message="What should I do?"))
+    assert parsed.mode == "quantity" and parsed.quantity == 2
+    assert not parsed.clarify_message
+
+
+def test_jain_diet_does_not_imply_a_cuisine():
+    parsed = parse("get me a light Jain lunch", Intent(cuisine="North Indian"))
+    assert parsed.diet == "jain" and not parsed.cuisine
+    assert parse("get me a Jain Chinese lunch", Intent()).cuisine == "Chinese"

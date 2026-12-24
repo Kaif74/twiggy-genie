@@ -60,7 +60,8 @@ jobs:
           assert report["original"]["started"] == 40
           assert report["original"]["failed"] == 0
           assert report["original"]["violation_cases"] == 0
-          assert report["extra"]["passed"] == 12
+          assert report["extra"]["passed"] == 60
+          assert len({str(r["id"]) for r in report["cases"]}) == 100
           assert report["extra"]["violation_cases"] == 0
           print("original", report["original"])
           print("extra", report["extra"])

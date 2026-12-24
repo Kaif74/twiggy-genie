@@ -25,6 +25,7 @@ from .intent import (
     declared_food_restrictions,
     explicit_restaurant_choice,
     model_intent,
+    order_constraints,
     parse,
     quantity_request,
     requested_action,
@@ -216,6 +217,8 @@ class Turn:
     async def route(self, state):
         s = self.s
         # One-turn line clarification, never an approval and never replayed later.
+        swap = self.mem.pop("swap_followup", None)
+        self.swap_answer = None
         self.quantity_followup = self.mem.pop("quantity_followup", None)
         if s in YES or s in NO:
             return {"phase": "approval"}
@@ -333,6 +336,27 @@ class Turn:
                     cart=res,
                 )
             return result(res["message"], "blocked")
+        if limits := order_constraints(self.text):
+            if limits.get("max_total", 0) > 1000000:
+                return result("Please specify a smaller order limit.", "clarify")
+            updated = await self.tool("add_to_cart", operation="restrict", constraints=limits, **self.scope)
+            if not updated["ok"]:
+                return result(updated["message"], "blocked")
+            self.mem["rules"] = combine(self.mem.get("rules", {}), limits)
+            if updated["blockers"]:
+                reasons = ", ".join(updated["blockers"])
+                return result(f"Checkout blocked ({reasons}). Remove or replace conflicting items.", "blocked", cart=updated)
+            return result("Order restrictions saved. Review your cart before ordering.", "cart", cart=updated)
+        if swap:
+            answer = re.sub(r"^(?:the|my)\s+|\s+please$", "", s)
+            matches = [key for key, names in swap["lines"].items() if answer in names]
+            if matches:
+                if len(matches) != 1:
+                    return result("Please specify a unique cart item.", "clarify")
+                self.swap_answer = (swap, matches[0])
+                return {"phase": "discover"}
+            if re.fullmatch(r"d\d{4}", s):
+                return result("That wasn't one of the swap choices.", "clarify")
         if self.quantity_followup and re.fullmatch(r"d\d{4}", s):
             # A bare code in a line clarification names that line; it is not add.
             return {"phase": "discover"}
@@ -596,15 +620,17 @@ class Turn:
         self.mem.pop("options_revision", None)
         if requested_action(self.s) != "remove" and (clarification := self.restriction_clarification()):
             return clarification
-        ai = (
-            await model_intent(
-                self.text, self.usage, user_id=None if self.evaluation else self.user.id
-            )
-            if self.live
-            else Intent()
-        )
+        source = self.swap_answer[0]["text"] if self.swap_answer else self.text
         try:
-            ai = parse(self.text, ai)
+            if self.swap_answer:
+                ai = Intent.model_validate(self.swap_answer[0]["intent"])
+            else:
+                ai = Intent()
+                if self.live:
+                    ai = await model_intent(
+                        self.text, self.usage, user_id=None if self.evaluation else self.user.id
+                    )
+                ai = parse(source, ai)
             avoid = normalize(ai.allergens)
         except ValueError:
             return result(
@@ -656,16 +682,17 @@ class Turn:
         self.mem["host"] = cart["host"]
         lines = [it for it in cart["items"] if it["mine"]]
 
+        def norm(value):
+            return " ".join(re.findall(r"\w+", value.casefold()))
+
         def line_matches(target):
-            def norm(value):
-                return " ".join(re.findall(r"\w+", value.casefold()))
             name = norm(target)
             return [
                 item for item in cart["items"]
                 if name and name in (norm(item["name"]), norm(item["dish_id"]))
             ]
 
-        target = cart_edit_target(self.text, ai.mode)
+        target = cart_edit_target(source, ai.mode)
         double = bool(re.search(r"\bdouble it\b", self.s))
         if self.quantity_followup and target is None:
             answer = re.sub(r"^(?:the|my)\s+", "", self.s)
@@ -691,13 +718,33 @@ class Turn:
         if ai.mode in ("quantity", "swap", "remove"):
             if target is None:
                 return result("Which item should I change, and how?", "clarify")
-            if target:
+            if self.swap_answer:
+                pending, line_id = self.swap_answer
+                if (pending["cart"], pending["revision"]) != (cart["cart_id"], cart["revision"]):
+                    return result("The cart changed. Review it again.", "clarify")
+                selected = [item for item in lines if item["line_id"] == line_id]
+            elif target:
                 selected = line_matches(target)
+                if ai.mode == "swap":
+                    selected = [item for item in selected if item["mine"]]
+                    if not selected and (phrase := norm(target)):
+                        selected = [
+                            item for item in lines
+                            if f" {phrase} " in f" {norm(item['name'])} "
+                        ]
                 if len(selected) == 1 and not selected[0]["mine"]:
                     return result("Select your own cart item.", "blocked")
             else:
                 selected = lines
             if len(selected) != 1:
+                if ai.mode == "swap" and len(selected) > 1:
+                    self.mem["swap_followup"] = {
+                        "cart": cart["cart_id"], "revision": cart["revision"],
+                        "intent": ai.model_dump(), "text": source,
+                        "lines": {it["line_id"]: [it["name"].casefold(), it["dish_id"].casefold()] for it in selected},
+                    }
+                    options = ", ".join(f"{it['name']} ({it['dish_id']})" for it in selected)
+                    return result(f"Which item should I swap? {options}", "clarify")
                 if (
                     not target
                     and ai.mode == "quantity"
@@ -741,7 +788,11 @@ class Turn:
         target_id = None
         if ai.mode == "swap":
             old = d.DISH[line["dish_id"]]
-            if "less spicy" in self.s:
+            ai.quantity = line["quantity"]
+            if "less spicy" in source.casefold():
+                if old["spice_level"] <= 0:
+                    return result("No milder swap available. Your item is unchanged.", "no_match")
+                filters["query"] = ""
                 filters["max_spice"] = old["spice_level"] - 1
             restaurants = [{"id": old["restaurant_id"]}]
         else:
@@ -814,8 +865,13 @@ class Turn:
             if not menu["ok"] or not menu["restaurant"]["is_open"]:
                 continue
             for dish in menu["dishes"]:
-                if ai.mode == "swap" and dish["id"] == line["dish_id"]:
-                    continue
+                if ai.mode == "swap":
+                    if dish["id"] == line["dish_id"]:
+                        continue
+                    # A swap must fit alongside the other lines in the basket.
+                    proposed = cart["total"] - line["subtotal"] + dish["price"] * line["quantity"]
+                    if proposed > cart["budget"]:
+                        continue
                 if "usual" in self.s and dish["id"] not in fav:
                     continue
                 if (
@@ -834,6 +890,8 @@ class Turn:
                     {**entry, "score": score + (20 if within else 0), "why": why}
                 )
         choices.sort(key=lambda x: (-x["score"], x["eta_minutes"], x["id"]))
+        if not choices and ai.mode == "swap":
+            return result("No matching replacement here. Your item is unchanged.", "no_match")
         if not choices:
             self.mem.pop("options", None)
             self.mem.pop("options_revision", None)

@@ -723,6 +723,28 @@ def requested_action(subject):
     return "search"
 
 
+def order_constraints(text):
+    """Only explicit basket directives can change an existing checkout."""
+    s = text.casefold().strip(" .!?")
+    if not re.match(
+        r"^(?:please\s+)?(?:(?:make|keep|set|limit|change|for)\s+)?"
+        r"(?:(?:this|the|my|our)\s+)?(?:(?:whole|entire)\s+)?"
+        r"(?:order|cart|basket|budget|total)\b", s
+    ) or re.match(r"^(?:please )?order (?!must |should |has to |total )", s):
+        return {}
+    if re.search(r"\b(?:not|never|instead|or|don't)\b", s.replace("or less", "")):
+        return {}
+    # Strip the command verb so "make ... within 500" cannot be parsed
+    # as an instruction to change the quantity to 500.
+    subject = re.sub(r"^(?:please )?(?:make|change|set) ", "", s)
+    parsed = parse(re.sub(r"\bbudget (?:is|to) ", "budget ", subject), Intent())
+    eta = parsed.minutes
+    if eta and re.search(r"(?:under|below|less than)\s*\d+\s*min", s):
+        eta -= 1
+    values = {"diet": parsed.diet, "max_total": parsed.spend, "max_eta": eta}
+    return {key: value for key, value in values.items() if value is not None}
+
+
 def parse(text, ai):
     raw = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text).replace("₹", "")
     restaurant, start, end = _extract_restaurant(raw)
@@ -731,6 +753,15 @@ def parse(text, ai):
     ai.restaurant = restaurant
     subject = raw if start is None else raw[:start] + " " + raw[end:]
     s = subject.casefold()
+
+    # A venue suffix is an identifier, never a quantity or a spending cap.
+    # These complete commands carry no additional inferred filters.
+    if restaurant and re.fullmatch(
+        r"(?:please )?(?:order|show|show menu|order food)(?: please)?", s.strip(" .!?")
+    ):
+        ai = Intent(restaurant=restaurant)
+    elif re.fullmatch(r"(?:please )?do\s+kar\s+do(?: please)?", s.strip(" .!?")):
+        ai = Intent()
 
     def find(expr):
         return re.search(expr, s)
@@ -816,6 +847,9 @@ def parse(text, ai):
         ai.query = ""
     elif explicit_cuisine:
         ai.cuisine = explicit_cuisine
+    elif ai.diet == "jain" and not (ai.cuisine.strip() and ai.cuisine.casefold() in s.replace("jain", "")):
+        # Jain is a diet. Inferring a cuisine here can hide eligible lunches.
+        ai.cuisine = ""
     elif ai.restaurant or dessert_mentions:
         # Named restaurants are authoritative; only explicit category words
         # may further restrict their menu. Never infer an excluded category.

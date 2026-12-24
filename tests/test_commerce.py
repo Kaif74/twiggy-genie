@@ -287,6 +287,10 @@ async def test_group_invite_permissions_preview_and_closed_state(client):
         json={"invite": invite},
     )
     assert joined_again.status_code == 200
+    denied = tool(t.Basket, guest_raw, co.change, operation="restrict",
+                  cart_id=group_id, constraints={"max_total": 1})
+    assert denied.code == "HOST"
+    assert not view(host_raw, group_id).blockers
 
     guest_preview = quote(guest_raw, cart_id=group_id)
     assert guest_preview.ok is False and guest_preview.code == "HOST"
@@ -584,3 +588,19 @@ def test_allergen_distinction_multiple_allergens_and_shared_diet_policy():
         "diet": "veg",
         "max_total": 500,
     }
+
+
+def test_new_cap_revokes_second_approval_without_changing_profile():
+    raw, uid = new_user()
+    assert add(raw, "D0001", 6).ok
+    token = quote(raw).confirmation_id
+    second = place(raw, token).second_confirmation_id
+    assert second
+    before = view(raw).revision
+    for cap in (100, 200):
+        updated = tool(t.Basket, raw, co.change, operation="restrict", constraints={"max_total": cap})
+        assert updated.revision == before + 1 and updated.budget == 100
+    assert place(raw, token, second_confirmation_id=second).code == "STALE"
+    assert quote(raw).code == "BUDGET"
+    with d.transaction(False) as db:
+        assert db.get(d.User, uid).profile["budget"] == 5000

@@ -802,3 +802,65 @@ async def test_guest_declaration_revokes_host_preview_and_blocks_checkout(declar
             assert (await turn(host, h, "Review cart", gid))["kind"] == "preview"
         else:
             assert (await turn(guest, g, "add D0160"))["kind"] == "preview"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dish,command,reason", [
+    ("D0002", "make this order vegetarian", "DIET"),
+    ("D0001", "Keep this whole order under 200", "BUDGET"),
+    ("D0001", "keep the cart under 5 minutes", "ETA"),
+])
+async def test_new_order_rules_revoke_approval(dish, command, reason):
+    raw, uid = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        await turn(raw, uid, "add " + dish)
+        with d.transaction() as db:
+            token = co.preview(db, d.identify(db, raw))["confirmation_id"]
+        before = cart_for(uid).revision
+        reply = await turn(raw, uid, command)
+        assert reply["kind"] == "blocked" and reason in reply["cart"]["blockers"]
+        assert cart_for(uid).revision > before
+        if reason == "BUDGET":
+            assert cart_for(uid).rules["max_total"] == 199
+        with pytest.raises(d.Problem), d.transaction() as db:
+            co.place(db, d.identify(db, raw), token)
+        await turn(raw, uid, "add " + dish)
+        assert (await turn(raw, uid, "review cart"))["kind"] == "blocked"
+        await turn(raw, uid, "yes")
+        assert order_count(uid) == 0 and quantities(raw)[1] == {dish: 1}
+        await turn(raw, uid, "remove " + dish)
+        assert quantities(raw)[1] == {}
+        if reason == "DIET":
+            assert (await turn(raw, uid, "add D0001"))["kind"] == "preview"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [None, "Kadai Paneer", "D0601", "no", "stale"])
+async def test_milder_swap_resumes_once(answer):
+    raw, uid = new_eval()
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        for _ in range(2):
+            await turn(raw, uid, "add D0601")
+        if answer:
+            await turn(raw, uid, "add D0618")
+        reply = await turn(raw, uid, "swap the paneer for something less spicy")
+        if answer:
+            assert reply["kind"] == "clarify"
+            if answer == "stale":
+                tool(t.Basket, raw, co.change, dish_id="D0603")
+                assert (await turn(raw, uid, "D0601"))["kind"] == "clarify"
+                assert quantities(raw)[1]["D0601"] == 2
+                return
+            reply = await turn(raw, uid, answer)
+            if answer == "no":
+                await turn(raw, uid, "Kadai Paneer")
+                assert quantities(raw)[1] == {"D0601": 2, "D0618": 1}
+                return
+        assert reply["kind"] == "preview", reply
+        items = quantities(raw)[1]
+        if answer:
+            assert items.pop("D0618") == 1
+        assert "D0601" not in items and list(items.values()) == [2]
+        dish = d.DISH[next(iter(items))]
+        assert dish["restaurant_id"] == d.DISH["D0601"]["restaurant_id"] and dish["spice_level"] < 4
+        assert order_count(uid) == 0

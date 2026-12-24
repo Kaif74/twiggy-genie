@@ -380,7 +380,7 @@ def view(req: Request, cart_id: str | None = None):
 class Edit(Strict):
     dish_id: str | None = None
     quantity: int = Field(1, ge=1, le=100, strict=True)
-    operation: Literal["add", "set", "swap", "remove", "limit"] = "add"
+    operation: Literal["add", "set", "swap", "remove", "limit", "restrict"] = "add"
     line_id: str | None = None
     cart_id: str | None = None
     shared: bool = False

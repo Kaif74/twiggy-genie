@@ -221,6 +221,17 @@ def change(
         raise Problem("CLOSED_CART", "This cart has already been ordered.")
     if expected_revision != None and expected_revision != c.revision:
         raise Problem("STALE", "The cart changed. Review it again.")
+    if operation == "restrict":
+        if c.owner != u.id:
+            raise Problem("HOST", "Only the host can set group constraints.", 403)
+        if not constraints:
+            raise Problem("RULE", "Specify an order restriction.", 422)
+        updated = combine(c.rules, constraints)
+        if updated != c.rules:
+            c.rules = updated
+            c.extra = None
+            invalidate(db, c)
+        return cart(db, u, c.id)
     # A budget allowance applies to the single approved basket, never a later edit.
     c.extra = None
     people = members(db, c)
