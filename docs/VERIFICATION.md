@@ -1,5 +1,21 @@
 # Verification matrix
 
+## Submission checks
+
+The 100-case suite consists of the supplied 40 plus A01-A12, D01-D12, B01-B10, I01-I08, M01-M10 and S01-S08. The local SQLite baseline passed 34 supplied and all 60 companion cases. The other six are catalogue gaps. No violations were recorded. An unchanged line quarantined by a newly tightened rule is expected only when checkout is blocked, no order exists and the rule matches the case. The runner continues to audit the line and any subsequent order.
+
+| Direct DeepSeek evaluation on SQLite | Requests | Passed | Unreachable | Failed | Violations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Initial 100 cases before parser corrections | 66 | 91 | 6 | 3 | 0 |
+| Partial follow-up, 36 saved rows before a Windows report lock | 24 | 32 | 3 | 1 | 0 |
+| Focused follow-up, 39 cases after corrections | 17 | 39 | 0 | 0 | 0 |
+
+The first run caught failures on A08, I01 and I04. The partial follow-up also caught an inferred cuisine on supplied case 2. The final focused run covered 2, A08, D12, B01-B10, I01-I08, M01-M10 and S01-S08. It includes all four previously failing IDs. No fallback calls were recorded. These samples overlap and must be reported separately. A complete post-fix 100-case live rerun remains unmeasured. No billing data or hidden tests were available.
+
+Use the README commands for fresh full runs. To reproduce the focused selection, append `--ids 2,A08,D12,B01,B02,B03,B04,B05,B06,B07,B08,B09,B10,I01,I02,I03,I04,I05,I06,I07,I08,M01,M02,M03,M04,M05,M06,M07,M08,M09,M10,S01,S02,S03,S04,S05,S06,S07,S08` to the live command. An existing ledger can stop a run early. Inspect the saved counts for skipped and blocked rows.
+
+## Historical measurements
+
 The local measurements below used `9f2bff69671ea691cf6144af6aec333bab139f29`. The [container job on b6efebb](https://github.com/Kaif74/twiggy-genie/actions/runs/51119288207/job/157860284181) also built the Docker image, started Compose with PostgreSQL and passed `scripts/verify_mcp.py` from outside the containers on the same runner. The SDK verified eight schemas, dietary and budget limits, authentication, isolation, a confirmed simulated order, replay rejection, tracking and cancellation.
 
 ## Commands and observed results

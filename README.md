@@ -37,6 +37,7 @@ The [runner](evaluate.py) creates a fresh identity per case and checks persisted
 | Local rules, supplied | 34/40 | 6 | 0 | 0 |
 | Local rules, companion | 60/60 | 0 | 0 | 0 |
 | Initial DeepSeek-enabled run, before parser corrections | 91/100 | 6 | 3 | 0 |
+| Focused DeepSeek follow-up after corrections | 39/39 | 0 | 0 | 0 |
 
 The initial live run used 66 direct `deepseek-flash` requests with zero fallbacks. A08, I01 and I04 exposed a Hindi quantity clarification and incorrect interpretation of numbered restaurant names. Live mode still runs explicit checkout commands and protocol probes deterministically. Provider billing was unavailable. [Verification notes](docs/VERIFICATION.md) distinguish the follow-up sample and historical runs.
 
