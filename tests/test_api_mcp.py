@@ -481,7 +481,9 @@ async def test_chat_ndjson_stream_tool_trace_replay_and_reset(client):
         assert reset.status_code == 200 and reset.json()["ok"] is True
         with d.transaction(False) as db:
             user = d.identify(db, raw, True)
-            assert db.get(d.Chat, d.digest(user.id + "|None")) is None
+            chat = db.get(d.Chat, d.digest(user.id + "|None"))
+            assert chat.state == {} and chat.active_request is None
+            assert chat.generation == 2
         short = await client.post(
             "/api/chat",
             headers=bearer(raw),

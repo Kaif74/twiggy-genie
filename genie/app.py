@@ -19,9 +19,11 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import chat_replay as replay
 from . import commerce as co
 from . import db as d
 from .catalog import Diet, Profile, Restrictions, Strict, catalogue
+from .history_epoch import public_preferences, with_memory_epoch
 from .tools import bearer, execute, hosts, mcp, transport
 
 
@@ -117,6 +119,7 @@ async def security(req, call_next):
     ):
         return JSONResponse({"message": "Check origin."}, 403)
     ctx = None
+    lease_ctx = None
     try:
         if path in ("/api/auth/login", "/api/auth/signup", "/api/eval/token"):
             throttle(
@@ -150,6 +153,7 @@ async def security(req, call_next):
                 raise d.Problem("UNAUTHORIZED", "Bearer token required.", 401)
             person(req, False)
             ctx = bearer.set(token(req))
+            lease_ctx = replay.lease_header.set(req.headers.get(replay.HEADER, ""))
         resp = await call_next(req)
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
@@ -162,6 +166,8 @@ async def security(req, call_next):
     finally:
         if ctx is not None:
             bearer.reset(ctx)
+        if lease_ctx is not None:
+            replay.lease_header.reset(lease_ctx)
 
 
 @app.get("/api/health")
@@ -195,7 +201,7 @@ def public(u):
         "id": u.id,
         "name": u.name,
         "profile": u.profile,
-        "preferences": u.preferences,
+        "preferences": public_preferences(u.preferences),
         "demo": u.kind == "demo",
     }
 
@@ -301,6 +307,16 @@ class Account(Strict):
 def update(body: Account, req: Request):
     with d.transaction() as db:
         actor = d.identify(db, token(req), True)
+        # Match commerce and fenced chat writes: cart locks before user
+        # locks, deterministic order for multi-cart profile invalidation.
+        carts = []
+        if body.profile:
+            carts = list(db.scalars(
+                select(d.Cart).where(
+                    (d.Cart.owner == actor.id)
+                    | d.Cart.id.in_(select(d.Member.cart).where(d.Member.user == actor.id))
+                ).order_by(d.Cart.id).with_for_update()
+            ))
         u = db.scalar(
             select(d.User)
             .where(d.User.id == actor.id)
@@ -312,23 +328,11 @@ def update(body: Account, req: Request):
         if body.profile:
             u.profile = body.profile.model_dump()
             u.version += 1
-            carts = list(
-                db.scalars(
-                    select(d.Cart)
-                    .where(
-                        (d.Cart.owner == u.id)
-                        | d.Cart.id.in_(
-                            select(d.Member.cart).where(d.Member.user == u.id)
-                        )
-                    )
-                    .with_for_update()
-                )
-            )
             for c in carts:
                 c.extra = None
                 co.invalidate(db, c)
         if body.preferences:
-            u.preferences = body.preferences.model_dump()
+            u.preferences = with_memory_epoch(u.preferences, body.preferences.model_dump())
         return public(u)
 
 
@@ -341,6 +345,8 @@ def search(
     diet: Diet | None = None,
     allergens: Annotated[list[str] | None, Query()] = None,
     max_price: Annotated[int | None, Query(ge=0)] = None,
+    min_price: Annotated[int | None, Query(ge=0)] = None,
+    min_dish_rating: Annotated[float | None, Query(ge=0, le=5)] = None,
     max_eta: Annotated[int | None, Query(ge=0)] = None,
     min_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
     max_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
@@ -348,6 +354,10 @@ def search(
     veg_only: bool = False,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Query(ge=0)] = None,
+    quantity: Annotated[int, Query(ge=1, le=100)] = 1,
+    shared: bool = False,
 ):
     args = locals().copy()
     args.pop("req")
@@ -362,10 +372,16 @@ def menu(
     diet: Diet | None = None,
     allergens: Annotated[list[str] | None, Query()] = None,
     max_price: Annotated[int | None, Query(ge=0)] = None,
+    min_price: Annotated[int | None, Query(ge=0)] = None,
+    min_dish_rating: Annotated[float | None, Query(ge=0, le=5)] = None,
     max_eta: Annotated[int | None, Query(ge=0)] = None,
     min_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
     max_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
     veg_only: bool = False,
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Query(ge=0)] = None,
+    quantity: Annotated[int, Query(ge=1, le=100)] = 1,
+    shared: bool = False,
 ):
     args = locals().copy()
     args.pop("req")
@@ -554,21 +570,37 @@ async def events(req: Request, cart_id: str | None = None, order_id: str | None 
     )
 
 
-class Message(Target):
+class ChatTarget(Target):
+    # Client-generated opaque per-mounted-view identifier; not authentication.
+    view_id: str | None = Field(None, min_length=16, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+
+
+class Selection(Strict):
+    dish_id: str = Field(pattern=r"^D[0-9]{4}$")
+    result_set_id: str | None = Field(None, min_length=16, max_length=100)
+    shared: bool = False
+
+
+class Message(ChatTarget):
     text: str = Field(min_length=1, max_length=800)
     request_id: str = Field(min_length=8, max_length=100)
+    selection: Selection | None = None
+
+
+def require_visible_browser_scope(req, body):
+    # Older cached browser bundles predate view IDs. They must refresh rather
+    # than silently use the legacy single conversation across visible tabs.
+    # Programmatic API callers without Fetch Metadata retain that contract.
+    if body.view_id is None and (req.headers.get("sec-fetch-mode") or req.headers.get("sec-fetch-site")):
+        raise d.Problem("CHAT_VIEW_REQUIRED", "Refresh this page to safely continue your conversation.")
 
 
 @app.post("/api/chat/reset")
-def reset(req: Request, body: Target):
-    u = person(req)
+def reset(req: Request, body: ChatTarget):
+    require_visible_browser_scope(req, body)
     with d.transaction() as db:
-        key = d.digest(u.id + "|" + str(body.cart_id))
-        chat = db.scalar(select(d.Chat).where(d.Chat.id == key).with_for_update())
-        if chat and chat.busy > d.now():
-            raise d.Problem("BUSY", "Wait for the previous reply.")
-        if chat:
-            db.delete(chat)
+        u = d.identify(db, token(req), True)
+        replay.reset(db, u, body.cart_id, token(req), body.view_id)
     return {"ok": True}
 
 
@@ -576,10 +608,18 @@ def reset(req: Request, body: Target):
 async def chat(req: Request, body: Message):
     from .agent import stream
 
+    require_visible_browser_scope(req, body)
     u = person(req)
     throttle(("chat", u.id), 30)
+    selection = body.selection.model_dump() if body.selection else None
+    admission = replay.reserve(token(req), u, body.text, body.request_id, body.cart_id, body.view_id, selection)
+    if isinstance(admission, d.Problem):
+        raise admission
     return StreamingResponse(
-        stream(app, token(req), u, body.text, body.request_id, body.cart_id),
+        stream(
+            app, token(req), u, body.text, body.request_id, body.cart_id,
+            admission=admission, view_id=body.view_id, selection=selection,
+        ),
         media_type="application/x-ndjson",
         headers={"X-Accel-Buffering": "no"},
     )

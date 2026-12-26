@@ -161,7 +161,7 @@ async def test_read_only_cap_changes_do_not_loosen_explicit_order_limit():
 
 @pytest.mark.parametrize("intervening_turn", [None, "show my cart"])
 @pytest.mark.asyncio
-async def test_selection_uses_current_browse_cap_even_after_reading_cart(
+async def test_selection_uses_current_browse_cap_after_fresh_display(
     intervening_turn,
 ):
     raw, uid = new_eval(diet="veg", allergens=["peanut"], budget=500)
@@ -171,6 +171,13 @@ async def test_selection_uses_current_browse_cap_even_after_reading_cart(
         desserts(options, 159)
         if intervening_turn:
             assert (await turn(raw, uid, intervening_turn))["kind"] == "cart"
+            # A read-only cart view changes what "it" refers to. Require a
+            # fresh recommendation display before implicit selection.
+            stale = await turn(raw, uid, "add it")
+            assert stale["kind"] == "clarify"
+            assert quantities(raw) == (0, {}) and order_count(uid) == 0
+            options = await turn(raw, uid, "Show desserts under ₹160")
+            desserts(options, 159)
         selected = await turn(raw, uid, "add it")
         assert selected["kind"] == "preview"
         assert selected["cart"]["items"][0]["dish_id"] == options["options"][0]["id"]

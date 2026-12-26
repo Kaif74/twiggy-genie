@@ -62,7 +62,7 @@ def check_menu_labels(page, url):
 
 def check_menu_recovery(page, url):
     _, card = first_menu(page, url)
-    pattern = "**/api/restaurants/*/menu"
+    pattern = re.compile(r"/api/restaurants/[^/?]+/menu(?:\?|$)")
     page.route(pattern, unavailable)
     summary = card.locator("summary")
     summary.click()
@@ -91,7 +91,7 @@ def check_search_recovery(page, url):
     dialog, _ = first_menu(page, url)
     field = dialog.get_by_role("textbox", name="Search dishes or restaurants")
     query = "zzzzsyntheticnomatch"
-    pattern = f"**/api/restaurants?query={query}"
+    pattern = re.compile(r"/api/restaurants\?.*\bquery=" + re.escape(query) + r"(?:&|$)")
     page.route(pattern, unavailable)
     with page.expect_response(
         lambda res: res.url.endswith("query=" + query)
@@ -109,7 +109,7 @@ def check_search_recovery(page, url):
     expect(dialog.locator(".restaurant").first).to_be_visible()
     # An older request's error must not overwrite newer successful results.
     held = []
-    old_pattern = "**/api/restaurants?query=slowobsolete"
+    old_pattern = re.compile(r"/api/restaurants\?.*\bquery=slowobsolete(?:&|$)")
     page.route(old_pattern, lambda route: held.append(route))
     field.fill("slowobsolete")
     for _ in range(100):
@@ -125,7 +125,7 @@ def check_search_recovery(page, url):
     expect(dialog.locator(".restaurant").first).to_be_visible()
     expect(dialog.get_by_text("Search unavailable.", exact=True)).to_have_count(0)
     # A malformed proxy response is unavailable, not an empty successful result.
-    pattern = "**/api/restaurants?query=malformedsynthetic"
+    pattern = re.compile(r"/api/restaurants\?.*\bquery=malformedsynthetic(?:&|$)")
     page.route(pattern, lambda route: route.fulfill(status=200, json={}))
     field.fill("malformedsynthetic")
     expect(dialog.get_by_text("Search unavailable.", exact=True)).to_be_visible()
@@ -202,10 +202,88 @@ def check_startup_retry(page, url):
     open_modal(page, "Explore menus")
 
 
+def check_cart_scoped_menus(page, url):
+    """The browser's direct menu path uses actual persisted cart restrictions."""
+    ready(page, url)
+    field = page.get_by_label("Message Genie")
+    field.fill("without dairy")
+    with page.expect_response(
+        lambda response: response.url.endswith("/api/chat") and response.request.method == "POST"
+    ) as sent:
+        page.get_by_role("button", name="Send", exact=True).click()
+    assert sent.value.ok
+    expect(page.locator(".messages")).to_contain_text("without dairy")
+    expect(field).to_be_enabled(timeout=15000)
+    # The actual cart restriction must be durable even across a new chat.
+    navigation = page.get_by_role("button", name="Navigation", exact=True)
+    if navigation.is_visible():
+        navigation.click()
+        nav = page.get_by_role("dialog")
+    else:
+        nav = page.locator(".sidebar")
+    # Failure retains the current conversation and makes navigation usable again.
+    page.route("**/api/chat/reset", unavailable)
+    nav.get_by_role("button", name="New chat", exact=True).click()
+    expect(page.locator("body")).to_contain_text("Couldn't start a new chat")
+    expect(nav.get_by_role("button", name="Explore menus", exact=True)).to_be_enabled()
+    expect(page.locator(".messages")).to_contain_text("without dairy")
+    page.unroute("**/api/chat/reset", unavailable)
+    # Delay the successful reset response after the real local API processes
+    # it. Opening a modal while reset was pending used to lose that modal and
+    # its search. Verify the controls are actually disabled until reset finishes.
+    held = []
+    def hold_reset(route):
+        held.append((route, route.fetch()))
+    page.route("**/api/chat/reset", hold_reset)
+    nav.get_by_role("button", name="New chat", exact=True).click()
+    expect(field).to_be_disabled()
+    expect(nav.get_by_role("button", name="Explore menus", exact=True)).to_be_disabled()
+    expect(nav.get_by_text("Starting a new chat…", exact=True)).to_be_visible()
+    for _ in range(100):
+        if held:
+            break
+        page.wait_for_timeout(50)
+    assert len(held) == 1, "Expected a single scoped reset request"
+    route, result = held.pop()
+    assert result.ok
+    route.fulfill(response=result)
+    page.unroute("**/api/chat/reset", hold_reset)
+    expect(field).to_be_enabled(timeout=15000)
+    expect(page.locator(".messages")).to_have_count(0)
+    if navigation.is_visible():
+        expect(navigation).to_be_enabled()
+    else:
+        expect(nav.get_by_role("button", name="Explore menus", exact=True)).to_be_enabled()
+    dialog = open_modal(page, "Explore menus")
+    with page.expect_response(
+        lambda res: "/api/restaurants?" in res.url and res.url.endswith("query=dosa")
+    ) as search:
+        dialog.get_by_role("textbox", name="Search dishes or restaurants").fill("dosa")
+    assert search.value.ok and "cart_id=" in search.value.url
+    assert search.value.json()["restaurants"]
+    expect(dialog.locator(".restaurant").first).to_be_visible()
+    for card in dialog.locator(".restaurant").all()[:2]:
+        with page.expect_response(lambda res: "/menu?" in res.url) as menu:
+            card.locator("summary").click()
+        assert menu.value.ok and "cart_id=" in menu.value.url
+        assert menu.value.json()["dishes"]
+        assert all("dairy" not in x["allergens"] for x in menu.value.json()["dishes"])
+        expect(card.locator(".dish").first).to_be_visible()
+        for dish in card.locator(".dish small").all_text_contents():
+            assert "dairy" not in dish.casefold()
+    # None of these browse paths are allowed to edit or place an order.
+    state = page.evaluate("""async () => ({
+        cart: await (await fetch('/api/cart')).json(),
+        orders: await (await fetch('/api/orders')).json()
+    })""")
+    assert state["cart"]["items"] == [] and state["orders"] == []
+
+
 CASES = (
     check_menu_labels,
     check_menu_recovery,
     check_search_recovery,
+    check_cart_scoped_menus,
     check_group_feedback,
     check_startup_retry,
 )

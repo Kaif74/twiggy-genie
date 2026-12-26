@@ -18,6 +18,7 @@ from .db import (
     now,
     uid,
 )
+from .history_epoch import CAPABILITY_EPOCH, capability_epoch_current
 
 
 def locked(db, u, cart_id=None, host=False):
@@ -58,42 +59,80 @@ def invalidate(db, c):
     )
 
 
-def declare_chat_allergens(db, u, cart_id, allergens, *, unresolved=False):
-    """Keep guest declarations on membership, independent of host policy."""
+def _declaration_rules(db, c, u):
+    member = None if c.owner == u.id else db.get(Member, (c.id, u.id))
+    return member, dict(c.rules if member is None else member.restrictions or {})
+
+
+def _save_declaration_rules(db, c, member, rules):
+    if member is None:
+        c.rules = rules
+    else:
+        member.restrictions = rules
+    c.extra = None
+    invalidate(db, c)
+
+
+def declare_chat_allergens(
+    db, u, cart_id, allergens, *, unresolved=False, unknown=(), diet=None
+):
+    """Write only the caller's declared policy; invalidate earlier authority."""
     c = locked(db, u, cart_id)
     if c.closed:
         raise Problem("CLOSED_CART", "This cart has already been ordered.")
-    member = None if c.owner == u.id else db.get(Member, (c.id, u.id))
-    rules = dict(c.rules if member is None else member.restrictions or {})
-    old = set(rules.get("allergens", []))
-    new = old | set(normalize(allergens))
-    newly_unresolved = unresolved and not rules.get("unverified_food_restriction")
-    if new != old or newly_unresolved:
-        if new != old:
-            rules["allergens"] = sorted(new)
-        if newly_unresolved:
-            rules["unverified_food_restriction"] = True
-        if member is None:
-            c.rules = rules
-        else:
-            member.restrictions = rules
-        invalidate(db, c)
+    member, rules = _declaration_rules(db, c, u)
+    old = dict(rules)
+    new = sorted(set(rules.get("allergens", [])) | set(normalize(allergens)))
+    if new:
+        rules["allergens"] = new
+    if diet:
+        rules["diet"] = combine(rules, {"diet": diet})["diet"]
+    if unresolved or unknown:
+        # A legacy boolean without a name cannot be removed by a named
+        # correction. Retain that unresolved legacy marker separately.
+        names = set(rules.get("unverified_food_names", []))
+        if rules.get("unverified_food_restriction") and not names:
+            names.add("previous unverified restriction")
+        names.update(unknown)
+        if len(names) > 32:
+            # Bound per-cart text metadata without dropping the safety hold.
+            names = set(sorted(names - {"additional unverified restrictions"})[:31])
+            names.add("additional unverified restrictions")
+        if names:
+            rules["unverified_food_names"] = sorted(names)
+        rules["unverified_food_restriction"] = True
+    if rules != old:
+        _save_declaration_rules(db, c, member, rules)
 
 
-def clear_unverified_food_restriction(db, u, cart_id):
-    """Only the declaring member can retract their own unsupported label."""
+def clear_unverified_food_restriction(db, u, cart_id, label=None):
+    """Retract only an exact, caller-owned unsupported declaration.
+
+    The legacy explicit clear command is allowed for a single hold, but
+    not for a multi-label hold without specifying which was entered in error.
+    """
     c = locked(db, u, cart_id)
-    if c.owner != u.id:
-        member = db.get(Member, (c.id, u.id))
-        if (member.restrictions or {}).get("unverified_food_restriction"):
-            member.restrictions = {
-                k: v for k, v in member.restrictions.items()
-                if k != "unverified_food_restriction"
-            }
-            invalidate(db, c)
-    elif c.rules.get("unverified_food_restriction"):
-        c.rules = {k: v for k, v in c.rules.items() if k != "unverified_food_restriction"}
-        invalidate(db, c)
+    if c.closed:
+        raise Problem("CLOSED_CART", "This cart has already been ordered.")
+    member, rules = _declaration_rules(db, c, u)
+    names = set(rules.get("unverified_food_names", []))
+    if not rules.get("unverified_food_restriction"):
+        return False, []
+    if label is None and len(names) > 1:
+        return False, sorted(names)
+    if label is not None and label not in names:
+        return False, sorted(names)
+    if label is None:
+        names.clear()
+    else:
+        names.remove(label)
+    if names:
+        rules["unverified_food_names"] = sorted(names)
+    else:
+        rules.pop("unverified_food_restriction", None)
+        rules.pop("unverified_food_names", None)
+    _save_declaration_rules(db, c, member, rules)
+    return True, sorted(names)
 
 
 def rows(db, c):
@@ -107,10 +146,17 @@ def summarize(db, c, people, items):
     lines = []
     rules = dict(c.rules)
     unresolved = rules.get("unverified_food_restriction")
+    member_diets = {}
     if c.group:
-        for restriction in db.scalars(select(Member.restrictions).where(Member.cart == c.id)):
+        for member_id, restriction in db.execute(
+            select(Member.user, Member.restrictions).where(Member.cart == c.id)
+        ):
             if restriction:
-                rules = combine(rules, restriction)
+                # Allergens affect all dishes; a guest's personal diet only
+                # governs their own private items and food marked shared.
+                rules = combine(rules, {k: v for k, v in restriction.items() if k != "diet"})
+                if restriction.get("diet"):
+                    member_diets[member_id] = restriction["diet"]
                 unresolved = unresolved or restriction.get("unverified_food_restriction")
     issues = ["UNVERIFIED_ALLERGEN"] if unresolved else []
     total = 0
@@ -133,6 +179,9 @@ def summarize(db, c, people, items):
             issues.append(failure)
         person = people[item.contributor]
         if not eligible(d, person.profile["diet"]):
+            issues.append("DIET")
+        relevant_diets = member_diets.values() if item.shared else [member_diets.get(item.contributor)]
+        if not all(eligible(d, diet) for diet in relevant_diets):
             issues.append("DIET")
         amount = item.quantity * d["price"]
         total += amount
@@ -186,13 +235,22 @@ def visible(summary, c, u):
 
 def cart(db, u, cart_id=None):
     c = locked(db, u, cart_id)
-    return visible(summarize(db, c, members(db, c), rows(db, c)), c, u)
+    people = members(db, c)
+    summary = visible(summarize(db, c, people, rows(db, c)), c, u)
+    # Read the cap, effective limit and (only for its owner) the saved
+    # preference under the same cart/member snapshot. Group guests must not
+    # see the host's saved profile amount. These live display fields are not
+    # part of the persisted checkout snapshot or approval contract.
+    result = {**summary, "order_limit": c.rules.get("max_total")}
+    if c.owner == u.id:
+        result["owner_saved_budget"] = people[c.owner].profile["budget"]
+    return result
 
 
 MESSAGES = {
-    "ALLERGEN": "This item conflicts with an allergy.",
+    "ALLERGEN": "This item conflicts with an allergy or ingredient restriction.",
     "UNVERIFIED_ALLERGEN": "This cart has an unverified ingredient restriction. Check ingredients before ordering. "
-    "Only if it was entered in error, say 'clear unverified restriction' in chat.",
+    "Only if it was entered in error, retract that exact unverified restriction in chat.",
     "DIET": "This item conflicts with a dietary restriction.",
     "BUDGET": "This change exceeds the spending limit.",
     "CLOSED": "Restaurant is closed.",
@@ -221,6 +279,8 @@ def change(
         raise Problem("CLOSED_CART", "This cart has already been ordered.")
     if expected_revision != None and expected_revision != c.revision:
         raise Problem("STALE", "The cart changed. Review it again.")
+    if budget_approval is not None and operation not in ("add", "set", "swap"):
+        raise Problem("STALE", "Budget approval is not valid for this cart edit.")
     if operation == "restrict":
         if c.owner != u.id:
             raise Problem("HOST", "Only the host can set group constraints.", 403)
@@ -293,6 +353,23 @@ def change(
     if target.quantity > 100:
         raise Problem("QUANTITY", "Maximum quantity is 100.")
     candidate = summarize(db, c, people, items)
+    match = [
+        operation, line_id, dish_id, quantity, shared, candidate["total"],
+        c.revision, people[u.id].version, c.rules,
+    ]
+    approved = False
+    if budget_approval is not None:
+        check = c.challenge
+        approved = (
+            isinstance(check, dict) and check.get("key") == digest(budget_approval)
+            and check.get("for") == match and now() < check.get("until", 0)
+            and capability_epoch_current(check, u.id, people[u.id].preferences)
+            and "BUDGET" in candidate["blockers"]
+        )
+        if not approved:
+            # A stale or altered approval is not a fresh edit request. Never
+            # replace a newer challenge or apply an edit now within budget.
+            raise Problem("STALE", "Budget approval expired or changed. Review the cart again.")
     if operation != "remove" and candidate["blockers"]:
         reason = next((x for x in candidate["blockers"] if x != "BUDGET"), "BUDGET")
         if reason != "BUDGET":
@@ -305,24 +382,7 @@ def change(
                 proposed_total=total,
                 limit=candidate["budget"],
             )
-        match = [
-            operation,
-            line_id,
-            dish_id,
-            quantity,
-            shared,
-            total,
-            c.revision,
-            people[u.id].version,
-            c.rules,
-        ]
-        check = c.challenge
-        if (
-            budget_approval
-            and check.get("key") == digest(budget_approval)
-            and check["for"] == match
-            and now() < check["until"]
-        ):
+        if approved:
             c.extra = total
         else:
             # Roll back the candidate while retaining only a challenge for this exact edit.
@@ -391,6 +451,7 @@ def preview(db, u, cart_id=None):
     )
     return {
         **data["cart"],
+        "order_limit": c.rules.get("max_total"),
         "confirmation_id": raw,
         "expires_at": exp,
         "high_value": data["cart"]["total"] > 2000,
@@ -421,11 +482,15 @@ def place(db, u, confirmation_id, second_confirmation_id=None, request_id=None):
         )
         if previous:
             return status(previous)
-    if (
-        rec.stage not in ("first", "second")
-        or rec.expires <= now()
-        or rec.snapshot != snapshot(db, c, u)
-    ):
+    if rec.stage not in ("first", "second") or rec.expires <= now():
+        raise Problem("STALE", "Preview expired, changed or already used. Review the cart again.")
+    current = snapshot(db, c, u)
+    # Snapshot locks all participating users in canonical order. Same-actor
+    # epoch applies only to a chat-issued personalized pending capability,
+    # not direct reviews or an existing committed order receipt.
+    owner = db.get(User, u.id)
+    stored = {k: v for k, v in rec.snapshot.items() if k != CAPABILITY_EPOCH}
+    if (stored != current or not capability_epoch_current(rec.snapshot, u.id, owner.preferences)):
         raise Problem(
             "STALE", "Preview expired, changed or already used. Review the cart again."
         )
