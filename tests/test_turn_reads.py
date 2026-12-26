@@ -185,8 +185,11 @@ def test_legacy_browse_mapping_is_lossless_roundtrip_and_preserves_all_filters()
     # Feed the bridge payload back through the projection: dual-reader identity.
     roundtrip = build_turn_context(snapshot(state={"browse_context": payload}))
     assert roundtrip.browse_context.model_dump(mode="json") == ctx.browse_context.model_dump(
-        mode="json", exclude={"max_dish_rating", "max_restaurant_rating", "ranking_mode"}
+        mode="json"
     )
+    assert roundtrip.browse_context.max_dish_rating is None
+    assert roundtrip.browse_context.max_restaurant_rating is None
+    assert roundtrip.browse_context.ranking_mode is None
     assert roundtrip.browse_context.cuisine == "South Indian"
     assert roundtrip.browse_context.topic_status == "unavailable"
     assert roundtrip.browse_context.min_spice == 4 and roundtrip.browse_context.max_spice == 5
