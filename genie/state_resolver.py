@@ -1717,7 +1717,7 @@ def _answer_budget_pending(act, ctx: ImmutableTurnContext, question: Clarificati
             ctx,
             operation="budget_change",
             budget_scope=scope,
-            budget_change=change or "set",
+            budget_change=change or "unspecified",
             budget_amount=amount,
             preconditions=_budget_preconditions(),
             selected_evidence=_act_evidence(act),
@@ -1740,12 +1740,12 @@ def _answer_budget_pending(act, ctx: ImmutableTurnContext, question: Clarificati
             required_field="budget_scope",
             pending_action="keep",
         )
-    change = _norm_budget_change(act.change) or question.fields.budget_change or "set"
+    change = _norm_budget_change(act.change) or question.fields.budget_change
     return _would_mutate(
         ctx,
         operation="budget_change",
         budget_scope=scope,
-        budget_change=change,
+        budget_change=change or "unspecified",
         budget_amount=act.amount.value,
         preconditions=_budget_preconditions(),
         selected_evidence=_act_evidence(act),
@@ -1984,7 +1984,7 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
             context,
             operation="budget_change",
             budget_scope=scope,
-            budget_change=change or "set",
+            budget_change=change or "unspecified",
             budget_amount=amount,
             preconditions=_budget_preconditions(),
             selected_evidence=_act_evidence(act),
