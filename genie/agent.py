@@ -25,13 +25,27 @@ from .browse import (
     refinement_kind,
     requires_context,
 )
+from .cart_actions import (
+    GroundingError,
+    Operation,
+    QuantityOperation,
+    category_only_order,
+    choice_reference,
+    ground_order,
+    ground_replacement,
+    line_matches_target,
+    negative_action,
+    order_spend,
+    quantity_like,
+    quantity_operation,
+    restaurant_only_order,
+)
 from .catalog import combine, normalize
 from .commerce import clear_unverified_food_restriction, declare_chat_allergens, status
 from .intent import (
     Intent,
     cart_edit_target,
     declared_food_restrictions,
-    explicit_restaurant_choice,
     model_intent,
     order_constraints,
     parse,
@@ -369,15 +383,9 @@ class Turn:
         if self.quantity_followup and re.fullmatch(r"d\d{4}", s):
             # A bare code in a line clarification names that line; it is not add.
             return {"phase": "discover"}
-        if re.fullmatch(r"(?:add |shared )?d\d{4}", s) or s in (
-            "add it",
-            "add one",
-            "first one",
-            "second one",
-            "third one",
-            "add the first one",
-            "add the second one",
-        ):
+        if choice_reference(s) is not None:
+            if self.quantity_followup or swap:
+                return result("Which cart item should I change? Use its exact name or code.", "clarify")
             return {"phase": "choice"}
         return {"phase": "discover"}
 
@@ -517,32 +525,39 @@ class Turn:
         return result(data["message"], "blocked")
 
     async def choice(self, state):
-        s = self.s
-        explicit = re.search(r"d\d{4}", s)
-        if explicit:
-            did = explicit[0].upper()
+        choice = choice_reference(self.s)
+        if choice is None:
+            return result("Which dish would you like?", "clarify")
+        options = self.mem.get("options", [])
+        if choice.dish_id:
+            did = choice.dish_id
+            if did not in d.DISH:
+                return result("I couldn't find that menu item. Please check its code.", "clarify")
+            from_options = did in options
         else:
-            idx = 1 if "second" in s else 2 if "third" in s else 0
-            if len(self.mem.get("options", [])) <= idx:
+            idx = choice.index
+            if idx is None or not options or idx >= len(options) or (choice.requires_two and len(options) != 2):
                 return result("Which dish would you like?", "clarify")
-            did = self.mem["options"][idx]
+            did, from_options = options[idx], True
         rules = self.mem.get("rules", {})
-        frame = BrowseFrame.load(self.mem.get("browse_context"))
-        spend = frame.spend if frame else self.mem.get("options_spend")
+        spend = self.mem.get("options_spend") if from_options else None
         if spend is not None:
-            # Choosing a dish converts the active browse limit into a cart
-            # constraint. Commerce still combines it with stored cart rules.
             rules = combine(rules, {"max_total": spend})
             self.mem["rules"] = rules
         args = {
             **self.scope,
             "dish_id": did,
-            "quantity": self.mem.get("quantity", 1),
+            "quantity": self.mem.get("quantity", 1) if from_options else 1,
             "constraints": rules if self.mem.get("host") else None,
-            "shared": s.startswith("shared "),
+            "shared": choice.shared,
         }
-        if not explicit and self.mem.get("options_revision") is not None:
+        if from_options and self.mem.get("options_revision") is not None:
             args["expected_revision"] = self.mem["options_revision"]
+        # An option set is a single selection presentation, not a durable
+        # implicit source of further cart writes.
+        self.mem.pop("options", None)
+        self.mem.pop("options_revision", None)
+        self.mem.pop("options_spend", None)
         return await self.edit(args)
 
     async def continue_search(self, request):
@@ -713,12 +728,61 @@ class Turn:
                                 ai.spend = frame.spend
                             if ai.spice == "any" and "any spice" not in self.s:
                                 ai.spice = frame.spice
-            if ai.mode == "order" and ai.restaurant and not explicit_restaurant_choice(self.text, ai.query):
-                # A restaurant-only request is really a browse, so its cap
-                # must not become a persistent cart rule.
+            # Only user-grounded, typed parameters may trigger a cart write.
+            # Keep semantic inference for discovery, never for authorization.
+            editing = quantity_operation(source)
+            target_order = None
+            allowed_dishes = None
+            category_browse = False
+            if negative_action(source) and not re.search(r"\b(?:show|find|suggest|list|options)\b", source.casefold()):
+                return result("Okay, I won't change your cart. What would you like instead?", "clarify")
+            if quantity_like(source) and editing is None and requested_action(source) == "quantity":
+                return result("Please specify the item and a whole quantity to change.", "clarify")
+            if ai.mode in ("order", "quantity", "swap", "remove") or editing or self.quantity_followup:
+                # A deterministic interpretation preserves explicit restrictions
+                # while discarding model-invented quantities, limits and targets.
+                ai = parse(source, Intent())
+            if ai.mode == "search" and (not followup or not frame):
+                # Quantities and prices are later consumed by explicit
+                # selection. Never let a model-created quantity/cap turn a
+                # read-only recommendation into a different basket.
+                literal = parse(source, Intent())
+                ai.quantity = literal.quantity
+                if literal.spend is not None:
+                    ai.spend = literal.spend
+                elif frame and (ai.query, ai.cuisine, ai.restaurant) == (
+                    frame.query, frame.cuisine, frame.restaurant
+                ):
+                    ai.spend = frame.spend
+                else:
+                    ai.spend = None
+            if ai.mode == "order":
+                category_browse = category_only_order(source, ai.cuisine)
+            if ai.mode == "order" and (
+                restaurant_only_order(source, ai.restaurant) or category_browse
+            ):
                 ai.mode = "search"
                 ai.query = ""
+                ai.spend = order_spend(source)
+            elif ai.mode == "order":
+                target_order = ground_order(source, d.DISH, d.REST)
+                ai.query = target_order.query
+                ai.restaurant = target_order.restaurant
+                ai.quantity = target_order.quantity
+                ai.spend = target_order.spend
+                allowed_dishes = target_order.dish_ids if not target_order.ranked else None
+                # Rank only variants that match the explicit item; filters
+                # inferred from words in a dish/venue must not erase it.
+            elif ai.mode == "swap":
+                ai.query, allowed_dishes = ground_replacement(source, d.DISH)
+                ai.spend = order_spend(source)
+            elif ai.mode == "quantity":
+                if editing is None and not self.quantity_followup:
+                    return result("Please specify the item and a whole quantity to change.", "clarify")
+                ai.spend = order_spend(source)
             avoid = normalize(ai.allergens)
+        except GroundingError as exc:
+            return result(str(exc), "clarify")
         except ValueError:
             return result(
                 "Please clarify the quantity or allergen before I change your cart.",
@@ -729,8 +793,6 @@ class Turn:
         # selects or orders. Explicit order-wide restrictions and safety
         # constraints remain monotonic, including across new browse topics.
         action_cap = ai.spend
-        if action_cap is None and frame:
-            action_cap = frame.spend
         persistent = combine(
             self.mem.get("rules", {}),
             {
@@ -763,7 +825,7 @@ class Turn:
                 "language": ai.language,
             }
         self.mem["last_search"] = search
-        self.reply_search = ai.mode == "search" and not avoid
+        self.reply_search = ai.mode == "search" and not avoid and not category_browse
         if ai.mode == "clarify" and (
             ai.clarify_message or not self.quantity_followup
         ):
@@ -784,11 +846,12 @@ class Turn:
             name = norm(target)
             return [
                 item for item in cart["items"]
-                if name and name in (norm(item["name"]), norm(item["dish_id"]))
+                if name and line_matches_target(item, target)
             ]
 
         target = cart_edit_target(source, ai.mode)
-        double = bool(re.search(r"\bdouble it\b", self.s))
+        double = editing is not None and editing.operation == Operation.MULTIPLY
+        increment = editing is not None and editing.operation == Operation.INCREMENT
         if self.quantity_followup and target is None:
             answer = re.sub(r"^(?:the|my)\s+", "", self.s)
             answer = re.sub(r"\s+please$", "", answer)
@@ -798,6 +861,7 @@ class Turn:
                 ai.mode = "quantity"
                 ai.quantity = self.quantity_followup["quantity"]
                 double = self.quantity_followup.get("double", False)
+                increment = self.quantity_followup.get("increment", False)
                 target = answer
                 self.mem["last_search"] = {**previous, "quantity": ai.quantity}
             elif not re.match(
@@ -822,7 +886,9 @@ class Turn:
                 selected = line_matches(target)
                 if ai.mode == "swap":
                     selected = [item for item in selected if item["mine"]]
-                    if not selected and (phrase := norm(target)):
+                    if not selected and (phrase := norm(target)) in {
+                        "dosa", "idli", "biryani", "paneer", "paratha", "chicken", "salad"
+                    }:
                         selected = [
                             item for item in lines
                             if f" {phrase} " in f" {norm(item['name'])} "
@@ -848,12 +914,12 @@ class Turn:
                 ):
                     self.mem["quantity_followup"] = {
                         "quantity": ai.quantity, "revision": cart["revision"],
-                        "double": double,
+                        "double": double, "increment": increment,
                     }
                 return result("Which item should I change?", "clarify")
             line = selected[0]
-            if ai.mode == "quantity" and double:
-                ai.quantity = 2 * line["quantity"]
+            if ai.mode == "quantity" and (double or increment):
+                ai.quantity = 2 * line["quantity"] if double else line["quantity"] + ai.quantity
                 if ai.quantity > 100:
                     return result("Maximum quantity is 100.", "blocked")
                 self.mem["last_search"]["quantity"] = ai.quantity
@@ -868,6 +934,26 @@ class Turn:
                         "constraints": rules if cart["host"] else None,
                     }
                 )
+        if target_order and target_order.operation in (Operation.INCREMENT, Operation.SET_TOTAL):
+            selected = [item for item in lines if item["dish_id"] in target_order.dish_ids]
+            if len(selected) > 1 or (target_order.operation == Operation.INCREMENT and not selected):
+                return result("Which existing item should I change? Use its exact name or code.", "clarify")
+            if selected:
+                line = selected[0]
+                final = QuantityOperation(target_order.operation, "", target_order.quantity).final_quantity(line["quantity"])
+                if not 1 <= final <= 100:
+                    return result("Maximum quantity is 100.", "blocked")
+                self.mem["last_search"]["quantity"] = final
+                return await self.edit({
+                    **self.scope,
+                    "operation": "set",
+                    "line_id": line["line_id"],
+                    "quantity": final,
+                    "expected_revision": cart["revision"],
+                    "constraints": rules if cart["host"] else None,
+                })
+            # A supported ADD followed by SET_TOTAL contains one final
+            # quantity; when the item isn't present one ADD is the full edit.
         filters = {
             "query": ai.query,
             "cuisine": ai.cuisine or None,
@@ -956,6 +1042,8 @@ class Turn:
             if not menu["ok"] or not menu["restaurant"]["is_open"]:
                 continue
             for dish in menu["dishes"]:
+                if allowed_dishes is not None and dish["id"] not in allowed_dishes:
+                    continue
                 if ai.mode == "swap":
                     if dish["id"] == line["dish_id"]:
                         continue
@@ -1012,13 +1100,16 @@ class Turn:
                 selected.append(x)
             if len(selected) == 3:
                 break
-        self.mem.update(
-            options=[x["id"] for x in selected],
-            quantity=ai.quantity,
-            options_revision=cart["revision"],
-            options_spend=ai.spend if is_search else None,
-        )
         if is_search:
+            # Only rows actually presented to the user can authorize an
+            # ordinal/deictic selection. An order preview hides other ranked
+            # candidates and must not make those selectable on a later turn.
+            self.mem.update(
+                options=[x["id"] for x in selected],
+                quantity=ai.quantity,
+                options_revision=cart["revision"],
+                options_spend=ai.spend,
+            )
             self.mem["browse_context"] = BrowseFrame.from_intent(ai, selected).model_dump()
         pick = selected[0]
         if ai.mode in ("order", "swap"):

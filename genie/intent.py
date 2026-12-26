@@ -11,6 +11,7 @@ import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
+from .cart_actions import negative_action, quantity_like, quantity_operation
 from .catalog import Diet, normalize
 from .db import REST, ROOT
 from .quota import QuotaExceeded, reserve_chat_request
@@ -434,24 +435,12 @@ _QUANTITY_PATTERN = r"\d+|" + "|".join(_QUANTITY_WORDS)
 
 
 def quantity_request(text):
-    """Return a deterministic (target, quantity) for explicit named/deictic edits."""
-    subject = text.casefold().strip(" \n.!?,")
-    amount = "(" + _QUANTITY_PATTERN + ")"
-    match = re.fullmatch(r"(?:actually\s+)?make\s+(.+?)\s+(?:to\s+)?" + amount + r"(?:\s+please)?", subject)
-    if not match:
-        match = re.fullmatch(
-            r"(?:actually\s+)?(?:change|set)\s+(?:the\s+)?quantity\s+(?:of\s+)?(.+?)\s+(?:to\s+)?" + amount + r"(?:\s+please)?",
-            subject,
-        )
-    if not match:
-        if re.fullmatch(r"(?:actually\s+)?(?:do kar do|double it)(?:\s+please)?", subject):
-            return "", 2
+    """Return a deterministic target/quantity for supported cart edits."""
+    try:
+        edit = quantity_operation(text)
+    except ValueError:
         return None
-    target = re.sub(r"^(?:the|my)\s+", "", match[1]).strip()
-    if target in {"it", "this", "that", "item", "quantity"}:
-        target = ""
-    qty = int(match[2]) if match[2].isdigit() else _QUANTITY_WORDS[match[2]]
-    return target, qty
+    return (edit.target, edit.amount) if edit else None
 
 
 def cart_edit_target(text, mode):
@@ -717,11 +706,11 @@ def requested_action(subject):
     Existing exact choice, approval and review routes are separate.
     """
     subject = subject.casefold().replace("’", "'").strip()
-    if _NEGATED_ACTION.search(subject) or _BROWSE.search(_DELEGATED_SELECTION.sub("", subject)):
+    if negative_action(subject) or _NEGATED_ACTION.search(subject) or _BROWSE.search(_DELEGATED_SELECTION.sub("", subject)):
         return "search"
     if re.search(_COMMAND_PREFIX + r"remove\b", subject):
         return "remove"
-    if quantity_request(subject) is not None or re.search(
+    if quantity_request(subject) is not None or quantity_like(subject) or re.search(
         _COMMAND_PREFIX + r"(?:make it|do kar do|double it|change quantity|change the quantity)\b",
         subject,
     ):
