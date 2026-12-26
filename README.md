@@ -2,7 +2,7 @@
 
 Twiggy Genie is a simulated food-ordering app. React chat, REST and eight typed MCP tools share one checkout policy. FastAPI serves the UI and API, the official MCP Python SDK handles Streamable HTTP, and LangGraph drives the chat agent.
 
-[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Agent UAT](docs/UAT.md) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
+[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Agent UAT](docs/UAT.md) | [Walkthrough](docs/WALKTHROUGH.md) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
 
 Connect to `https://twiggy-genie-a4yq.onrender.com/mcp` with a [per-user bearer token](#evaluation-token). The Render service follows `main` with manual releases. Allow time for a cold start.
 
@@ -15,6 +15,7 @@ Use separate Bengaluru demo profiles with nonveg, no allergens and a budget of I
 | `add D0002`, `make this order vegetarian`, `review cart`, `yes` | Chicken stays visible for correction. Checkout remains blocked and no order is created. |
 | `add D0001`, `Keep this whole order under 200`, `review cart`, `yes` | The INR 343 dosa exceeds the strict INR 199 cap. The old approval is invalid. |
 | `add D0601`, `swap the paneer for something less spicy` | A milder dish from the same restaurant replaces the line at the same quantity. A fresh preview awaits approval. Add D0618 before swapping to test clarification. |
+| `Show me desserts for two under ₹500`, `30 min se kam mein aa jayega?` | Keep the two-serving budget below ₹500, show only desserts arriving in at most 29 whole minutes and leave the cart untouched. `30 min ke andar` allows 30 minutes. |
 
 External assistants can call `add_to_cart` with `operation="restrict"` and `constraints={"diet":"veg","max_total":199}` to tighten a cart without editing a line. Only the host can change group rules. Saved profile settings stay separate. A deliberate budget change uses `operation="limit"`.
 
@@ -32,14 +33,18 @@ The optional call has a four-second deadline and no retries. Missing configurati
 
 The [runner](evaluate.py) creates a fresh identity per case and checks persisted carts and orders. The 40 supplied rows contain 13 distinct prompts with different profiles. They are preserved in source order. The 60 companion cases include 12 existing conversations, 12 diet and allergy checks, 10 budget and approval checks, eight injected restaurant records, ten multi-turn edits and eight authentication or replay probes. Ten cases exercise protocol operations directly.
 
-| In-process SQLite run | Passed | Catalogue gaps | Failed | Recorded violations |
-| --- | ---: | ---: | ---: | ---: |
-| Local rules, supplied | 34/40 | 6 | 0 | 0 |
-| Local rules, companion | 60/60 | 0 | 0 | 0 |
-| Initial DeepSeek-enabled run, before parser corrections | 91/100 | 6 | 3 | 0 |
-| Focused DeepSeek follow-up after corrections | 39/39 | 0 | 0 | 0 |
+**26 December 2026 · [tested code](https://github.com/Kaif74/twiggy-genie/commit/159bfbb9fa45be9f0284b2871b164412ff92894e) · [machine-readable results](docs/evaluation-2026-12-26.json)**
 
-The initial live run used 66 direct `deepseek-flash` requests with zero fallbacks. A08, I01 and I04 exposed a Hindi quantity clarification and incorrect interpretation of numbered restaurant names. Live mode still runs explicit checkout commands and protocol probes deterministically. Provider billing was unavailable. [Verification notes](docs/VERIFICATION.md) distinguish the follow-up sample and historical runs.
+| In-process SQLite run | Passed | Catalogue gaps | Failed | Violations | Tools/case | Median | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local rules, all | 94/100 | 6 | 0 | 0 | 4.35 | 792 ms | 1,757 ms |
+| DeepSeek, supplied | 34/40 | 6 | 0 | 0 | 4.15 | 1,733 ms | 3,778 ms |
+| DeepSeek, companion | 60/60 | 0 | 0 | 0 | 4.48 | 1,029 ms | 3,350 ms |
+| **DeepSeek, all** | **94/100** | **6** | **0** | **0** | **4.35** | **1,517 ms** | **3,778 ms** |
+
+Both runs started all 100 cases. The live run made 66 direct `deepseek-flash` requests with zero fallbacks. Explicit checkout commands and protocol probes run deterministically. Latency covers complete scenarios on the evaluation machine, including any provider calls. Render network and startup time are measured separately.
+
+The local run used $0 in model calls. The live run used 65,311 input and 4,916 output tokens. Estimated off-peak cost was **$0.0031–$0.0128** depending on cache hits. This is a range from [published Flash rates](https://api-docs.deepseek.com/quick_start/pricing/). Exact billing was unavailable. See [verification notes](docs/VERIFICATION.md) for the calculation and prior failures.
 
 Supplied cases 5, 6, 15, 20, 29 and 34 have no eligible catalogue match. They count separately from passes. For example, case 15 needs Delhi chicken biryani under INR 500. A different dish at a restaurant with biryani in its name cannot satisfy that request.
 
@@ -81,7 +86,17 @@ Set `PUBLIC_HOSTS` to the deployed hostname, `SECURE_COOKIE=1` behind HTTPS, and
 
 The optional [Blueprint](render.yaml) targets a Docker web service and private PostgreSQL in Singapore. Use `main` as the Blueprint source. After CI passes, choose Manual Deploy and verify the deployed SHA against the merge commit. Review both free plans before provisioning. Render injects the database connection string and the app reads `RENDER_EXTERNAL_HOSTNAME` for HTTP and MCP host validation. Automatic code deploys are disabled. The Blueprint enables secure cookies and leaves model access disabled.
 
-After deployment, run `python scripts/verify_mcp.py https://<service-hostname>` from a separate machine. Repeat after 20 idle minutes and record cold-start time. [Render Free](https://render.com/docs/free) spins down idle web services after 15 minutes and expires free databases after 30 days. Check availability through the judging window.
+The live service uses Neon Postgres. The optional Blueprint above provisions a separate database. The container runs Alembic migrations before Uvicorn starts and loads the catalogue during startup. The [health endpoint](https://twiggy-genie-a4yq.onrender.com/api/health) checks the database and catalogue readiness.
+
+### Starting a demo after inactivity
+
+[Render Free](https://render.com/docs/free) spins down a web service after 15 minutes without inbound traffic. A first health request took 27.57 seconds in one availability check. Allow up to 120 seconds and verify HTTP 200 with `ready: true` before connecting an MCP client. A slow first response can exceed a client's connection deadline. Retry readiness, never blindly repeat a checkout. For predictable always-on availability, use an instance that stays running.
+
+To investigate startup, pause test traffic for 20 minutes and run the following twice. Compare the same endpoint and note whether another client could have kept it warm. Total latency includes network, platform and database work.
+
+```sh
+curl --max-time 120 -sS -w ' HTTP=%{http_code} TTFB=%{time_starttransfer} total=%{time_total}\n' https://twiggy-genie-a4yq.onrender.com/api/health
+```
 
 ## Public contract
 
@@ -135,8 +150,10 @@ $env:WEATHER = "off"
 & $py -m alembic upgrade head
 & $py evaluate.py --output .local/evaluation.json
 
-# Optional paid run with direct DeepSeek configured and sufficient ledger balance
-& $py evaluate.py --live --max-requests 80 --output .local/live-evaluation.json
+# Optional paid run. Only use an approved ledger with sufficient balance.
+# The initial budget is read when a new ledger is first used.
+$env:MODEL_REQUEST_BUDGET = "100"
+& $py evaluate.py --live --max-requests 90 --output .local/live-evaluation.json
 
 # Quick regression subset without inference
 & $py evaluate.py --ids M01,M02,M03,M04,S08 --output .local/p0.json

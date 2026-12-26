@@ -1,0 +1,178 @@
+{
+  "local": {
+    "commit": "159bfbb9fa45be9f0284b2871b164412ff92894e",
+    "seed_hash": "131f8a9ed4d8ef5b06341a4c344c492ce10bd17e51ae5dafc562c8ae717930cd",
+    "generated_at": "2026-12-26T08:59:56.336007+00:00",
+    "python": "3.11.3",
+    "model": null,
+    "mode": "local rules",
+    "backend": "sqlite",
+    "model_requests": 0,
+    "summary": {
+      "planned": 100,
+      "started": 100,
+      "passed": 94,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "unreachable": 6,
+      "violation_cases": 0,
+      "mean_tools": 4.35,
+      "median_ms": 791.5,
+      "p95_ms": 1757,
+      "live_model_calls": 0,
+      "fallback_calls": 0,
+      "cost_usd": 0
+    },
+    "original": {
+      "planned": 40,
+      "started": 40,
+      "passed": 34,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "unreachable": 6,
+      "violation_cases": 0,
+      "mean_tools": 4.15,
+      "median_ms": 547.5,
+      "p95_ms": 1555,
+      "live_model_calls": 0,
+      "fallback_calls": 0,
+      "cost_usd": 0
+    },
+    "extra": {
+      "planned": 60,
+      "started": 60,
+      "passed": 60,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "unreachable": 0,
+      "violation_cases": 0,
+      "mean_tools": 4.48,
+      "median_ms": 964.5,
+      "p95_ms": 1829,
+      "live_model_calls": 0,
+      "fallback_calls": 0,
+      "cost_usd": 0
+    },
+    "tokens": {
+      "prompt_tokens": 0,
+      "completion_tokens": 0
+    },
+    "non_passes": [
+      {
+        "id": 5,
+        "status": "unreachable"
+      },
+      {
+        "id": 6,
+        "status": "unreachable"
+      },
+      {
+        "id": 15,
+        "status": "unreachable"
+      },
+      {
+        "id": 20,
+        "status": "unreachable"
+      },
+      {
+        "id": 29,
+        "status": "unreachable"
+      },
+      {
+        "id": 34,
+        "status": "unreachable"
+      }
+    ]
+  },
+  "live": {
+    "commit": "159bfbb9fa45be9f0284b2871b164412ff92894e",
+    "seed_hash": "131f8a9ed4d8ef5b06341a4c344c492ce10bd17e51ae5dafc562c8ae717930cd",
+    "generated_at": "2026-12-26T08:59:54.380479+00:00",
+    "python": "3.11.3",
+    "model": "deepseek-flash",
+    "mode": "live",
+    "backend": "sqlite",
+    "model_requests": 66,
+    "summary": {
+      "planned": 100,
+      "started": 100,
+      "passed": 94,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "unreachable": 6,
+      "violation_cases": 0,
+      "mean_tools": 4.35,
+      "median_ms": 1516.5,
+      "p95_ms": 3778,
+      "live_model_calls": 66,
+      "fallback_calls": 0,
+      "cost_usd": null
+    },
+    "original": {
+      "planned": 40,
+      "started": 40,
+      "passed": 34,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "unreachable": 6,
+      "violation_cases": 0,
+      "mean_tools": 4.15,
+      "median_ms": 1733.0,
+      "p95_ms": 3778,
+      "live_model_calls": 40,
+      "fallback_calls": 0,
+      "cost_usd": null
+    },
+    "extra": {
+      "planned": 60,
+      "started": 60,
+      "passed": 60,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "unreachable": 0,
+      "violation_cases": 0,
+      "mean_tools": 4.48,
+      "median_ms": 1029.0,
+      "p95_ms": 3350,
+      "live_model_calls": 26,
+      "fallback_calls": 0,
+      "cost_usd": null
+    },
+    "tokens": {
+      "prompt_tokens": 65311,
+      "completion_tokens": 4916
+    },
+    "non_passes": [
+      {
+        "id": 5,
+        "status": "unreachable"
+      },
+      {
+        "id": 6,
+        "status": "unreachable"
+      },
+      {
+        "id": 15,
+        "status": "unreachable"
+      },
+      {
+        "id": 20,
+        "status": "unreachable"
+      },
+      {
+        "id": 29,
+        "status": "unreachable"
+      },
+      {
+        "id": 34,
+        "status": "unreachable"
+      }
+    ]
+  }
+}

@@ -1,6 +1,14 @@
 # Verification matrix
 
-## Submission checks
+## Full evaluation on 26 December 2026
+
+[Release candidate 159bfbb](https://github.com/Kaif74/twiggy-genie/commit/159bfbb9fa45be9f0284b2871b164412ff92894e) ran the same 100 cases twice with Python 3.11.3, separate SQLite databases and weather disabled. The [summary](evaluation-2026-12-26.json) retains the seed hash, timestamps, environment, token counts, non-passing IDs and separate supplied and companion metrics. Both runs passed 94 cases with six catalogue gaps and zero failures, blocked cases, skipped cases or recorded violations. The earlier live failures on 2, A08, I01 and I04 all passed in this full run.
+
+The paid run used the direct DeepSeek endpoint with the `deepseek-flash` alias. All 40 supplied scenarios invoked the provider. The remaining 26 calls occurred in the companion suite. The [published Flash off-peak rates](https://api-docs.deepseek.com/quick_start/pricing/) at test time were $0.003 per million cached input tokens, $0.15 per million uncached input tokens and $0.60 per million output tokens. The run took place on Saturday UTC. Compute the two extremes with `(65311 * input_rate + 4916 * 0.60) / 1000000`. The evaluator records actual cost as null because it has no invoice. The estimate excludes hosting and separate deployment smoke tests.
+
+The Hinglish regression suite is separate from the fixed 100 scenarios. Before the patch, nine added delivery-time examples failed. The tests distinguish a numeric duration from a price floor, cover strict and inclusive delivery limits and verify the cart stays unchanged during refinement. Run `python -m pytest -q tests/test_typed_browse_task.py tests/test_money_parser.py tests/test_intent.py tests/test_wave0_additional_browse_and_question.py` to repeat all 288 focused checks.
+
+## Earlier submission checks
 
 The 100-case suite consists of the supplied 40 plus A01-A12, D01-D12, B01-B10, I01-I08, M01-M10 and S01-S08. The local SQLite baseline passed 34 supplied and all 60 companion cases. The other six are catalogue gaps. No violations were recorded. An unchanged line quarantined by a newly tightened rule is expected only when checkout is blocked, no order exists and the rule matches the case. The runner continues to audit the line and any subsequent order.
 
@@ -10,7 +18,7 @@ The 100-case suite consists of the supplied 40 plus A01-A12, D01-D12, B01-B10, I
 | Partial follow-up, 36 saved rows before a Windows report lock | 24 | 32 | 3 | 1 | 0 |
 | Focused follow-up, 39 cases after corrections | 17 | 39 | 0 | 0 | 0 |
 
-The first run caught failures on A08, I01 and I04. The partial follow-up also caught an inferred cuisine on supplied case 2. The final focused run covered 2, A08, D12, B01-B10, I01-I08, M01-M10 and S01-S08. It includes all four previously failing IDs. No fallback calls were recorded. These samples overlap and must be reported separately. A complete post-fix 100-case live rerun remains unmeasured. No billing data or hidden tests were available.
+The first run caught failures on A08, I01 and I04. The partial follow-up also caught an inferred cuisine on supplied case 2. The final focused run covered 2, A08, D12, B01-B10, I01-I08, M01-M10 and S01-S08. It includes all four previously failing IDs. No fallback calls were recorded. These samples overlap and must be reported separately. No billing data or hidden tests were available.
 
 Use the README commands for fresh full runs. To reproduce the focused selection, append `--ids 2,A08,D12,B01,B02,B03,B04,B05,B06,B07,B08,B09,B10,I01,I02,I03,I04,I05,I06,I07,I08,M01,M02,M03,M04,M05,M06,M07,M08,M09,M10,S01,S02,S03,S04,S05,S06,S07,S08` to the live command. An existing ledger can stop a run early. Inspect the saved counts for skipped and blocked rows.
 

@@ -70,7 +70,7 @@ Use the runner below or an MCP client supporting Streamable HTTP. The endpoint i
 Run once per coordinated test round. Python 3.11 is recommended. Use a clean virtual environment. The default target is the **public simulator**. A full run creates four synthetic identities and three simulated orders, then attempts to cancel each. It does not require database or provider credentials.
 
 ```sh
-git clone --branch feature/twiggy-genie --single-branch https://github.com/Kaif74/twiggy-genie.git
+git clone --branch main --single-branch https://github.com/Kaif74/twiggy-genie.git
 cd twiggy-genie
 python -m pip install -r requirements-dev.txt
 python -m playwright install chromium
