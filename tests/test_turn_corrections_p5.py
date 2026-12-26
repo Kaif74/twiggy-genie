@@ -27,10 +27,10 @@ def wait_for(predicate, timeout=2.0):
 @pytest.fixture(autouse=True)
 def clean_pool():
     integ.clear_outcome_join()
-    integ.shutdown_observer_pool(wait=False)
+    integ.shutdown_observer_pool(wait=True, timeout=1.0)
     yield
     integ.clear_outcome_join()
-    integ.shutdown_observer_pool(wait=False)
+    integ.shutdown_observer_pool(wait=True, timeout=1.0)
 
 
 def test_bounded_pool_queue_saturation_age_and_lifecycle():
@@ -203,8 +203,14 @@ def test_comparator_runs_and_detects_seeded_difference_from_actual_outcome():
             "target_dish_id": "D0522", "quantity": 1,
             "options": [{"id": "D0522"}], "mutated": True,
         },
-        pre_state={"cart_revision": 2},
-        post_state={"cart_revision": 3},
+        pre_state={"cart_revision": 2, "total": 0, "order_count": 0, "lines": []},
+        post_state={"cart_revision": 3, "total": 140, "order_count": 0,
+                    "lines": [{"line_id": "new-line", "dish_id": "D0522",
+                               "contributor": "u1", "quantity": 1, "line_total": 140, "shared": False}]},
+        actor="u1", dispatches=[{"operation": "add", "ok": True,
+                                  "dish_id": "D0522", "quantity": 1, "shared": False,
+                                  "result_revision": 3}],
+        receipts=[("change", "OK", None)],
         guard_state="ok",
         replay_state="replay",
     )
@@ -241,8 +247,14 @@ def test_matching_mutation_outcome_telemetry_is_materialized():
     legacy = integ.materialize_legacy_outcome(
         reply={"kind": "mutate", "options": [{"id": "D0505"}], "mutated": True,
                "operation": "add", "target_dish_id": "D0505", "quantity": 1},
-        pre_state={"cart_revision": 2},
-        post_state={"cart_revision": 3},
+        pre_state={"cart_revision": 2, "total": 0, "order_count": 0, "lines": []},
+        post_state={"cart_revision": 3, "total": 92, "order_count": 0,
+                    "lines": [{"line_id": "new-line", "dish_id": "D0505",
+                               "contributor": "u1", "quantity": 1, "line_total": 92, "shared": False}]},
+        actor="u1", dispatches=[{"operation": "add", "ok": True,
+                                  "dish_id": "D0505", "quantity": 1, "shared": False,
+                                  "result_revision": 3}],
+        receipts=[("change", "OK", None)],
         guard_state="ok",
         replay_state="ok",
     )
@@ -283,7 +295,7 @@ def test_benchmark_off_vs_shadow_p95_incremental_latency_and_state_isolation():
     off = integ.benchmark_shadow_admission(
         snapshot_factory, "hi", mode="off", samples=120, warmup=20
     )
-    integ.shutdown_observer_pool(wait=False)
+    integ.shutdown_observer_pool(wait=True, timeout=1.0)
     integ.start_observer_pool(workers=2, queue_size=512, max_age=5)
     fast_runner = lambda *args, **kwargs: None
     shadow = integ.benchmark_shadow_admission(

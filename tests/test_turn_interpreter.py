@@ -488,19 +488,32 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         },
         "turn_compiler.py": base_allowed | {
             "dataclasses", "genie.turn_context", "genie.state_resolver",
+            "genie.cart_actions", "genie.money", "genie.duration",
         },
-        "turn_shadow.py": base_allowed | {"genie.turn_compiler"},
+        # Only the exact deterministic helpers used by P3. Their own import
+        # allowlists close the transitive purity boundary.
+        "cart_actions.py": {"re", "dataclasses", "enum", "genie.money"},
+        "money.py": {
+            "re", "unicodedata", "dataclasses", "decimal", "itertools",
+            "typing", "pydantic", "genie.duration",
+        },
+        "duration.py": {"re", "unicodedata", "dataclasses", "decimal"},
+        "turn_shadow.py": base_allowed | {"genie.turn_compiler", "genie.turn_context"},
         "turn_integration.py": base_allowed | {
             "asyncio", "collections", "os", "queue", "threading", "time",
             "genie.turn_context", "genie.state_resolver", "genie.turn_compiler",
             "genie.turn_shadow", "genie.turn_interpreter",
         },
+        "turn_reads.py": base_allowed | {
+            "os", "genie.turn_context", "genie.state_resolver", "genie.cart_actions",
+            "genie.browse_ranking", "genie.duration", "genie.money", "genie.read_topics",
+        },
+        # Exact transitive parser allowlists; no production or network import.
+        "browse_ranking.py": {"math", "re", "unicodedata", "dataclasses", "typing"},
+        "read_topics.py": {"re", "unicodedata", "dataclasses", "typing"},
         "turn_scenarios.py": base_allowed | {
             "random", "genie.turn_context", "genie.state_resolver",
             "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
-        },
-        "turn_reads.py": base_allowed | {
-            "os", "genie.turn_context", "genie.state_resolver",
         },
     }
     for name, allowed in allowed_by_module.items():
@@ -513,10 +526,21 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
                 module = node.module or ""
                 if getattr(node, "level", 0):
                     module = "genie." + module
-                imports.append(module)
+                if module == "genie":
+                    imports.extend("genie." + alias.name for alias in node.names)
+                else:
+                    imports.append(module)
         assert set(imports) <= allowed, (name, sorted(set(imports) - allowed))
         assert not ({"socket", "httpx", "requests", "urllib", "sqlalchemy",
                      "langgraph", "subprocess"} & set(imports))
+
+    # Importing one of these helpers also executes the package initializer.
+    package = ast.parse((ROOT / "genie" / "__init__.py").read_text("utf8"))
+    assert all(
+        isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        for node in package.body
+    )
 
     pure_names = set(allowed_by_module)
     for path in (ROOT / "genie").glob("*.py"):
@@ -525,9 +549,8 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         source = path.read_text("utf8")
         for module in (
             "turn_types", "turn_interpreter", "turn_context",
-            "state_resolver", "turn_compiler", "turn_shadow", "turn_integration",
-            "turn_reads",
+            "state_resolver", "turn_compiler", "turn_shadow", "turn_integration", "turn_reads",
         ):
-            if path.name == "agent.py" and module == "turn_integration":
+            if path.name in {"agent.py", "chat_replay.py"} and module == "turn_integration":
                 continue
             assert module not in source

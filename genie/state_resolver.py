@@ -9,6 +9,7 @@ a provider/network service.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -27,16 +28,20 @@ from genie.turn_context import (
     CheckoutFirstV2,
     CheckoutSecondV2,
     ClarificationQuestionV3,
+    FieldProvenance,
     ImmutableTurnContext,
     LineCandidate,
     OperationOrigin,
     PartialFields,
+    PendingProofTurn,
     QuantityQuestionV2,
     ReadOfferV2,
     ResultSetState,
     SelectedEvidence,
     StrictModel,
     SwapQuestionV2,
+    literal_budget_claims,
+    pending_proof_digest,
     question_id_for,
     validate_internal,
 )
@@ -202,8 +207,10 @@ class WouldMutateDecision(StrictModel):
     source_frame: BrowseState | None = None
     origin: OperationOrigin | None = None
     selected_evidence: tuple[SelectedEvidence, ...] = Field(default=(), max_length=32)
+    pending_proof: tuple[FieldProvenance, ...] = ()
+    pending_lineage: tuple[PendingProofTurn, ...] = ()
 
-    @field_validator("preconditions", "selected_evidence", mode="before")
+    @field_validator("preconditions", "selected_evidence", "pending_proof", "pending_lineage", mode="before")
     @classmethod
     def _preconditions_tuple(cls, value):
         return tuple(value or ())
@@ -229,6 +236,11 @@ Decision = Annotated[
 
 
 class Resolution(StrictModel):
+    origin: OperationOrigin | None = None
+    proposal: tt.ProposedTurnV1 | None = None
+    utterance_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    context_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    original_text: str | None = Field(default=None, max_length=tt.MAX_UTTERANCE_CHARS, exclude=True)
     decision: Decision
     proposed_question: ClarificationQuestionV3 | None = None
     carried_question: ClarificationQuestionV3 | None = None
@@ -585,6 +597,7 @@ def _line_candidates(ctx: ImmutableTurnContext, items=None):
             dish_id=item.dish_id,
             label=item.label,
             variant=item.variant,
+            restaurant=item.restaurant,
             quantity=item.quantity,
             line_total=item.line_total,
         )
@@ -762,6 +775,8 @@ def _reask(ctx: ImmutableTurnContext, question: ClarificationQuestionV3, *,
     updated = question.model_copy(update={
         "attempts": question.attempts + 1,
         "lineage_revision": ctx.chat_revision,
+        "proof_chain": (),
+        "proof_digest": None,
     })
     return _clarify(
         reason,
@@ -960,13 +975,17 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
         if patch.kind == "clear":
             data["exclude_cheapest"] = False
             data["ranking_mode"] = None
+            data["excluded_cheapest_price"] = None
         elif patch.kind == "set":
             data["ranking_mode"] = patch.value.mode
             if patch.value.exclude_cheapest is not None:
                 data["exclude_cheapest"] = patch.value.exclude_cheapest
             elif patch.value.mode == "cheapest":
                 data["exclude_cheapest"] = False
+        if not data.get("exclude_cheapest") or data.get("ranking_mode") != (base.ranking_mode if base else None):
+            data["excluded_cheapest_price"] = None
         provenance["exclude_cheapest"] = "explicit"
+        provenance["excluded_cheapest_price"] = "explicit"
         provenance["ranking"] = "explicit"
     try:
         return BrowseState.model_validate(data)
@@ -1248,15 +1267,82 @@ _ORDINALS = {
 }
 
 
-def _alias_grounded(alias: str, text: str) -> bool:
-    haystack = _norm_text(text)
-    if _norm_text(alias) in haystack:
+def _literal_selectors(text: str) -> tuple[set[int], set[str], set[str]]:
+    normalized = _norm_text(text)
+    ordinals = {
+        index for index, names in _ORDINALS.items()
+        if any(re.search(rf"\b{re.escape(name)}\b", normalized) for name in names)
+    }
+    ordinals |= {
+        index for index, names in {
+            1: ("pehla", "pehli", "पहला"), 2: ("dusra", "doosra", "dusri", "दूसरा"),
+            3: ("teesra", "tisra", "तीसरा"),
+        }.items() if any(re.search(rf"\b{re.escape(name)}\b", normalized) for name in names)
+    }
+    aliases = set(re.findall(r"\b(?:o[1-3]|l(?:[1-9]|1\d|20))\b", normalized))
+    codes = set(re.findall(r"\bd\d{4}\b", normalized))
+    return ordinals, aliases, codes
+
+
+def _literal_target_grounded(target, text: str, ctx: ImmutableTurnContext, *, operation: str, swap_part: bool = False) -> bool:
+    """Verify exact selector semantics; P3 separately proves action/polarity."""
+    if target.kind == "unresolved":
         return True
-    if alias.startswith("L") and alias[1:].isdigit():
+    quote = target.evidence.quote
+    # Swap may mention both source and replacement; validate each role's
+    # selected evidence independently, and let P3 prove the compound grammar.
+    scope = quote if swap_part else text
+    if re.search(r"\b(?:not|never|don t|do not|nahi|nahin|mat)\b", _norm_text(scope)):
+        return False
+    ordinals, aliases, codes = _literal_selectors(scope)
+    quote_ordinals, quote_aliases, quote_codes = _literal_selectors(quote)
+    line_target = target.kind in ("single_own_line", "named_own_line") or operation != "add"
+    if target.kind == "explicit_code":
+        code = target.code.casefold()
+        return codes == {code} and code in quote_codes and not aliases and not ordinals
+    if target.kind == "displayed_ordinal":
+        alias = ("l" if line_target else "o") + str(target.ordinal)
+        # A named ordinal or exact matching displayed alias is sufficient;
+        # two contradictory selectors can never authorize a choice.
+        return (
+            (ordinals == {target.ordinal} or aliases == {alias})
+            and ordinals <= {target.ordinal} and aliases <= {alias}
+            and not codes
+            and (target.ordinal in quote_ordinals or alias in quote_aliases)
+        )
+    if target.kind == "single_own_line":
+        alias = target.alias.casefold()
         index = int(alias[1:])
-        for word in _ORDINALS.get(index, ()):
-            if re.search(rf"\b{re.escape(word)}\b", haystack):
-                return True
+        if aliases or ordinals or codes:
+            return not codes and aliases <= {alias} and ordinals <= {index} and (
+                alias in quote_aliases or index in quote_ordinals
+            )
+        return len(ctx.visible_own_lines) == 1 and bool(
+            re.search(r"\b(?:it|this|that|one|isko|ise|yeh|ye|woh|usko)\b", _norm_text(quote))
+        )
+    if target.kind in ("named_dish", "named_own_line"):
+        name = _norm_text(target.name)
+        if not re.search(rf"\b{re.escape(name)}\b", _norm_text(quote)):
+            return False
+        alias = getattr(target, "alias", None)
+        if codes or ordinals or (aliases and (alias is None or aliases != {alias.casefold()})):
+            return False
+        if alias is not None and (alias.casefold() not in aliases or alias.casefold() not in quote_aliases):
+            return False
+        visible = ctx.visible_own_lines if line_target else ctx.visible_options
+        for item in visible:
+            other = _norm_base(item.label)
+            if other != name and name not in other and other not in name and re.search(
+                rf"\b{re.escape(other)}\b", _norm_text(scope),
+            ):
+                return False
+        return True
+    if target.kind == "current_single_result":
+        # An explicit dish code or competing ordinal cannot be transformed
+        # into a generic reference. A simple deictic is still resolved normally.
+        return not (ordinals or aliases or codes) and bool(
+            re.search(r"\b(?:it|this|that|one|them|isko|ise|yeh|ye|woh|usko)\b", _norm_text(quote))
+        )
     return False
 
 
@@ -1601,6 +1687,8 @@ def _match_line_candidate(candidates, target):
     if target.kind in ("named_own_line", "named_dish"):
         name = _norm_text(target.name)
         alias = getattr(target, "alias", None)
+        venue = getattr(target, "venue", None)
+        variant = getattr(target, "variant", None)
         matches = []
         for item in candidates:
             if alias is not None and item.alias != alias:
@@ -1610,6 +1698,10 @@ def _match_line_candidate(candidates, target):
                 _norm_base(item.label),
                 item.dish_id.casefold(),
             }:
+                continue
+            if venue is not None and (item.restaurant is None or _norm_text(venue) != _norm_text(item.restaurant)):
+                continue
+            if variant is not None and (item.variant is None or _norm_text(variant) != _norm_text(item.variant)):
                 continue
             matches.append(item)
         return matches
@@ -1654,103 +1746,53 @@ def _norm_budget_change(change):
     return change if change in ("set", "raise_by", "lower_by") else None
 
 
-def _answer_budget_pending(act, ctx: ImmutableTurnContext, question: ClarificationQuestionV3) -> Resolution:
-    if question.kind == "which_budget_scope":
-        scope = act.scope if act.scope != "unspecified" else None
-        if scope == "browse_filter":
-            amount = act.amount.value if act.amount is not None else question.fields.budget_amount
-            if amount is None:
-                return _clarify("budget_amount_missing", required_field="amount")
-            return _browse_refine_money(ctx, amount, _norm_budget_change(act.change) or "set")
-        if scope is None:
-            return _reask(
-                ctx, question,
-                reason="budget_scope_missing",
-                required_field="budget_scope",
-            )
-        amount = act.amount.value if act.amount is not None else question.fields.budget_amount
-        change = _norm_budget_change(act.change) or question.fields.budget_change
-        if (
-            act.amount is not None
-            and question.fields.budget_amount is not None
-            and act.amount.value != question.fields.budget_amount
-        ):
-            return _clarify(
-                "conflicting_pending_field",
-                required_field="budget_amount",
-                pending_action="keep",
-            )
+def _answer_budget_pending(act, ctx: ImmutableTurnContext, question: ClarificationQuestionV3, original_text: str) -> Resolution:
+    if not question.proof_chain:
+        return _clarify("stale_invalid_state", pending_action="clear")
+    literal_scope, literal_change, literal_amount = literal_budget_claims(original_text)
+    scope = literal_scope or question.fields.budget_scope
+    change = literal_change or question.fields.budget_change
+    amount = literal_amount if literal_amount is not None else question.fields.budget_amount
+    proposed_scope = getattr(act, "scope", "unspecified")
+    proposed_scope = proposed_scope if proposed_scope != "unspecified" else None
+    proposed_change = _norm_budget_change(getattr(act, "change", None))
+    proposed_amount = act.amount.value if getattr(act, "amount", None) is not None else None
+    if (
+        (proposed_scope is not None and proposed_scope != scope)
+        or (proposed_change is not None and proposed_change != change)
+        or (proposed_amount is not None and proposed_amount != literal_amount)
+        or (literal_scope is not None and question.fields.budget_scope is not None and literal_scope != question.fields.budget_scope)
+        or (literal_change is not None and question.fields.budget_change is not None and literal_change != question.fields.budget_change)
+        or (literal_amount is not None and question.fields.budget_amount is not None and literal_amount != question.fields.budget_amount)
+    ):
+        return _clarify("conflicting_pending_field", pending_action="keep")
+    if scope is None:
+        return _reask(ctx, question, reason="budget_scope_missing", required_field="budget_scope")
+    if amount is None:
+        if question.kind == "which_budget_amount":
+            return _reask(ctx, question, reason="budget_amount_missing", required_field="budget_amount")
         evidence = list(question.field_evidence)
-        evidence.append(_prov("budget_scope", f"scope={scope}", "scope", ctx))
-        if change is not None:
-            evidence.append(_prov("budget_change", f"change={change}", "action", ctx))
-        if act.amount is not None:
-            evidence.append(_prov(
-                "budget_amount", f"amount={act.amount.value}",
-                act.amount_evidence.role, ctx,
-            ))
-        evidence = list(_merge_prov([], evidence))
-        if amount is None:
-            next_question = _make_question(
-                ctx,
-                kind="which_budget_amount",
-                requested_field="budget_amount",
-                original_intent="budget_change",
-                fields=PartialFields(
-                    budget_scope=scope,
-                    budget_change=change,
-                    budget_amount=None,
-                ),
-                field_evidence=evidence,
-                source_frame=question.source_frame or ctx.browse_context,
-                history_epoch=question.history_epoch,
-                origin=question,
-            )
-            return _clarify(
-                "budget_amount_missing",
-                required_field="budget_amount",
-                question=next_question,
-                pending_action="propose",
-                retire_result_set=True,
-            )
-        return _would_mutate(
-            ctx,
-            operation="budget_change",
-            budget_scope=scope,
-            budget_change=change or "unspecified",
-            budget_amount=amount,
-            preconditions=_budget_preconditions(),
-            selected_evidence=_act_evidence(act),
-            pending_action="consume",
+        if literal_scope is not None:
+            evidence.append(_prov("budget_scope", f"scope={literal_scope}", "scope", ctx))
+        if literal_change is not None and question.fields.budget_change is None:
+            evidence.append(_prov("budget_change", f"change={literal_change}", "action", ctx))
+        next_question = _make_question(
+            ctx, kind="which_budget_amount", requested_field="budget_amount",
+            original_intent="budget_change", fields=PartialFields(budget_scope=scope, budget_change=change),
+            field_evidence=_merge_prov([], evidence), source_frame=question.source_frame or ctx.browse_context,
+            history_epoch=question.history_epoch, origin=question,
         )
-    # which_budget_amount
-    if act.amount is None:
-        return _reask(
-            ctx, question,
-            reason="budget_amount_missing",
-            required_field="budget_amount",
-        )
-    pending_scope = question.fields.budget_scope
-    scope = act.scope if act.scope != "unspecified" else pending_scope
+        return _clarify("budget_amount_missing", required_field="budget_amount", question=next_question,
+                        pending_action="propose", retire_result_set=True)
+    if change is None:
+        return _clarify("ambiguous_relative", required_field="amount")
     if scope == "browse_filter":
-        return _browse_refine_money(ctx, act.amount.value, _norm_budget_change(act.change) or "set")
-    if scope is None or scope != pending_scope:
-        return _clarify(
-            "conflicting_pending_field",
-            required_field="budget_scope",
-            pending_action="keep",
-        )
-    change = _norm_budget_change(act.change) or question.fields.budget_change
-    return _would_mutate(
-        ctx,
-        operation="budget_change",
-        budget_scope=scope,
-        budget_change=change or "unspecified",
-        budget_amount=act.amount.value,
-        preconditions=_budget_preconditions(),
-        selected_evidence=_act_evidence(act),
-        pending_action="consume",
-    )
+        result = _browse_refine_money(ctx, amount, change)
+        return result.model_copy(update={"pending_action": "consume"})
+    return _would_mutate(ctx, operation="budget_change", budget_scope=scope,
+                         budget_change=change, budget_amount=amount,
+                         preconditions=_budget_preconditions(), selected_evidence=_act_evidence(act),
+                         pending_action="consume")
 
 
 def _answer_quantity_pending(act, ctx: ImmutableTurnContext, question: ClarificationQuestionV3) -> Resolution:
@@ -1820,6 +1862,42 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
         return _reject("evidence_not_grounded")
     if len(proposal.acts) != 1:
         return _reject("unsupported_compound")
+    digest = hashlib.sha256(original_evidence.encode("utf8")).hexdigest()
+    result = _resolve_validated(proposal, context, original_evidence)
+    pending = context.pending if isinstance(context.pending, ClarificationQuestionV3) else None
+    # Never treat an unsealed, imported clarification as mutation authority.
+    if (pending is not None and result.pending_action == "consume"
+            and isinstance(result.decision, WouldMutateDecision) and result.decision.status == "hypothetical"):
+        if not pending.proof_chain:
+            result = _clarify("stale_invalid_state", pending_action="clear")
+        else:
+            result = result.model_copy(update={"decision": result.decision.model_copy(update={
+                "pending_proof": pending.field_evidence, "pending_lineage": pending.proof_chain,
+            })})
+    updates = {"origin": context.origin, "proposal": proposal, "utterance_digest": digest, "context_digest": context.admission_digest, "original_text": original_evidence}
+    for name in ("proposed_question", "carried_question"):
+        question = getattr(result, name)
+        if question is None:
+            continue
+        chain = pending.proof_chain if pending is not None and pending.request_digest == question.request_digest else ()
+        existing = tuple(field for turn in chain for field in turn.fields)
+        new_fields = tuple(field for field in question.field_evidence if field not in existing)
+        if not chain or new_fields or context.chat_revision > chain[-1].origin.chat_revision:
+            if chain and (context.request_digest in {item.request_digest for item in chain} or context.chat_revision <= chain[-1].origin.chat_revision):
+                return _clarify("stale_invalid_state", pending_action="clear").model_copy(update=updates)
+            chain += (PendingProofTurn(request_digest=context.request_digest, text_digest=digest,
+                                       origin=context.origin, fields=new_fields),)
+        data = question.model_dump(mode="json")
+        data["proof_chain"] = [turn.model_dump(mode="json") for turn in chain]
+        data["proof_digest"] = pending_proof_digest(data)
+        try:
+            updates[name] = ClarificationQuestionV3.model_validate(data)
+        except (ValueError, TypeError):
+            return _clarify("stale_invalid_state", pending_action="clear").model_copy(update=updates)
+    return result.model_copy(update=updates)
+
+
+def _resolve_validated(proposal, context: ImmutableTurnContext, original_evidence: str) -> Resolution:
     act = proposal.acts[0]
     kind = act.kind
 
@@ -1829,6 +1907,9 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
         return _reject("policy_owned_action")
 
     if kind == "pending_answer":
+        if (act.decision == "fill_slot" and isinstance(context.pending, ClarificationQuestionV3)
+                and context.pending.kind in ("which_budget_scope", "which_budget_amount")):
+            return _answer_budget_pending(act, context, context.pending, original_evidence)
         return _pending_answer(act, context)
 
     if kind == "decline":
@@ -1860,6 +1941,8 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
             result = result.model_copy(update={
                 "carried_question": context.pending.model_copy(update={
                     "lineage_revision": context.chat_revision,
+                    "proof_chain": (),
+                    "proof_digest": None,
                 })
             })
         return result
@@ -1919,11 +2002,18 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
         if isinstance(context.pending, ClarificationQuestionV3) and context.pending.kind in (
             "which_budget_scope", "which_budget_amount",
         ):
-            return _answer_budget_pending(act, context, context.pending)
+            return _answer_budget_pending(act, context, context.pending, original_evidence)
         pending_action = "clear" if context.pending is not None or context.pending_issue else "keep"
-        scope = act.scope
-        change = _norm_budget_change(act.change)
-        amount = act.amount.value if act.amount is not None else None
+        literal_scope, change, amount = literal_budget_claims(original_evidence)
+        scope = literal_scope or "unspecified"
+        if (
+            (act.scope != "unspecified" and act.scope != scope)
+            or (_norm_budget_change(act.change) is not None and _norm_budget_change(act.change) != change)
+            or (act.amount is not None and act.amount.value != amount)
+        ):
+            return _clarify("conflicting_pending_field", pending_action=pending_action)
+        if change is None:
+            return _clarify("ambiguous_relative", required_field="amount", pending_action=pending_action)
         if scope == "browse_filter":
             if amount is None:
                 return _clarify(
@@ -1939,7 +2029,7 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
             evidence.append(_prov("budget_change", f"change={change}", "action", context))
         if amount is not None:
             evidence.append(_prov(
-                "budget_amount", f"amount={amount}", act.amount_evidence.role, context
+                "budget_amount", f"amount={amount}", "money", context
             ))
         if scope == "unspecified":
             question = _make_question(
@@ -2024,17 +2114,24 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
 
     if kind in ("add", "set_total", "increment", "decrement", "multiply", "remove", "swap"):
         target = getattr(act, "target", None)
-        if (
-            target is not None
-            and target.kind == "single_own_line"
-            and len(context.visible_own_lines) > 1
-            and not _alias_grounded(target.alias, original_evidence)
+        if not _literal_target_grounded(target, original_evidence, context, operation=kind, swap_part=kind == "swap"):
+            reason = "ambiguous_multiple_lines" if target.kind in ("single_own_line", "named_own_line") else "target_invalid"
+            return _clarify(reason, required_field="target")
+        if kind == "swap" and not _literal_target_grounded(
+            act.replacement, original_evidence, context, operation="add", swap_part=True,
         ):
-            return _clarify(
-                "ambiguous_multiple_lines",
-                required_field="line",
-                pending_action="keep",
-            )
+            return _clarify("target_invalid", required_field="target")
+        for field in ("venue", "variant"):
+            value = getattr(target, field, None)
+            if value and not re.search(rf"\b{re.escape(_norm_text(value))}\b", _norm_text(original_evidence)):
+                question = context.pending
+                candidates = question.candidates if isinstance(question, ClarificationQuestionV3) and question.proof_chain else ()
+                if not candidates or any(
+                    getattr(candidate, "restaurant" if field == "venue" else "variant", None) is None
+                    or _norm_text(getattr(candidate, "restaurant" if field == "venue" else "variant")) != _norm_text(value)
+                    for candidate in candidates
+                ):
+                    return _clarify("target_invalid", required_field="target")
         if isinstance(context.pending, ClarificationQuestionV3):
             same_intent = context.pending.original_intent == kind
             if same_intent and context.pending.kind == "which_card" and kind != "swap":

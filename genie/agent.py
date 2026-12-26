@@ -239,6 +239,13 @@ class Turn:
             "code": data.get("code") or "OK",
         }
         self.trace.append(row)
+        shadow = getattr(self.admission, "shadow", None)
+        if shadow is not None and name == "add_to_cart":
+            try:
+                from . import turn_integration
+                turn_integration.note_cart_dispatch(shadow, args, data)
+            except Exception:  # noqa: BLE001 - observation only
+                shadow["dispatch_complete"] = False
         if self.notify:
             await self.notify({"tool": row})
         return data
@@ -955,6 +962,16 @@ class Turn:
         remaining = max(0, cart["budget"] - cart["total"])
         if additional:
             remaining = min(request.available, remaining)
+        shadow = getattr(self.admission, "shadow", None)
+        if shadow is not None:
+            shadow["read_offer"] = {
+                "read_purpose": request.purpose,
+                "read_limit": whole_cap if additional else request.limit,
+                "read_available": remaining if additional else request.available,
+                "read_browse_spend": request.browse_spend,
+                "read_quantity": quantity,
+                "read_allow_other_dish": request.allow_other_dish,
+            }
         money = MoneyRange(maximum=remaining, scope="remaining") if additional else task.money
         add_on = additional or task.add_on
         scope_budget = min(cart["budget"], cart["total"] + remaining) if add_on else cart["budget"]
@@ -1861,40 +1878,6 @@ class Turn:
         previous_reply = self.mem.pop("reply_context", None)
         if previous_epoch is not None and not self.personalization_current(previous_epoch):
             previous_reply = None
-        shadow_snapshot = None
-        shadow_pre_state = None
-        if os.getenv("GENIE_TURN_OBSERVER", "legacy").strip().lower() == "shadow":
-            try:
-                from . import turn_integration
-                preferences = (
-                    self.user.preferences
-                    if isinstance(getattr(self.user, "preferences", None), dict)
-                    else {}
-                )
-                enabled = preferences.get("enabled") is True
-                shadow_pre_state = {
-                    "cart_revision": getattr(self.admission, "cart_revision", 0),
-                }
-                shadow_snapshot = turn_integration.build_admitted_snapshot(
-                    actor=self.user.id,
-                    cart=self.admission.cart,
-                    scope_key=self.admission.key,
-                    generation=self.admission.generation,
-                    chat_revision=self.admission.revision,
-                    cart_revision=getattr(self.admission, "cart_revision", 0),
-                    now=d.now(),
-                    memory=self.mem,
-                    request_key=self.admission.request,
-                    request_digest=self.admission.request,
-                    payload_fingerprint=getattr(self.admission, "payload_fingerprint", ""),
-                    memory_enabled=enabled,
-                    memory_epoch=memory_epoch(preferences) if enabled else None,
-                    policy_version=None,
-                    profile_version=getattr(self.admission, "profile_version", None),
-                    membership_version=None,
-                )
-            except Exception:  # noqa: BLE001 - observer errors never alter primary
-                shadow_snapshot = None
         graph = StateGraph(Flow)
         graph.add_node("route", self.route)
         graph.add_edge(START, "route")
@@ -1972,24 +1955,6 @@ class Turn:
             self.mem["reply_personalization_epoch"] = self.personalization_epoch
         else:
             self.mem.pop("reply_personalization_epoch", None)
-        if shadow_snapshot is not None:
-            try:
-                from . import turn_integration
-                outcome = turn_integration.materialize_legacy_outcome(
-                    reply=answer,
-                    pre_state=shadow_pre_state,
-                    post_state=shadow_pre_state,
-                    guard_state="ok",
-                    replay_state="ok",
-                    evidence_complete=True,
-                )
-                turn_key = self.admission.request
-                turn_integration.record_legacy_outcome(turn_key, outcome)
-                await turn_integration.observe_shadow_nonblocking(
-                    shadow_snapshot, self.text, turn_key=turn_key,
-                )
-            except Exception:  # noqa: BLE001 - observer errors never alter primary
-                log.debug("Shadow observer skipped after an error.")
         return {**answer, "trace": self.trace, "usage": self.usage}
 
 
@@ -2062,6 +2027,31 @@ async def conversation(
         raise
     if not replay.complete(admission, memory, reply, raw):
         raise d.Problem("CHAT_STALE", "This chat request is no longer active. Review current state.")
+    # Only the already committed authoritative outcome may be observed. No
+    # observer awaits work, creates receipts, or runs again on a cached replay.
+    shadow = getattr(admission, "shadow", None)
+    if shadow is not None and shadow.get("outcome") is not None:
+        try:
+            from . import turn_integration
+            turn_integration.record_legacy_outcome(admission.request, shadow["outcome"])
+            await turn_integration.observe_shadow_nonblocking(
+                shadow["snapshot"], text, facts=shadow["facts"],
+                turn_key=admission.request,
+                financial_pending=shadow["financial_pending"],
+            )
+        except asyncio.CancelledError:
+            # Preserve genuine client/task cancellation; never convert an
+            # observer-only exception into primary recovery after commit.
+            if asyncio.current_task() is not None and asyncio.current_task().cancelling():
+                raise
+        except Exception:  # noqa: BLE001 - postcommit observation only
+            log.debug("Shadow observer skipped after an error.")
+        finally:
+            # A rejected admission/saturation cannot retain a join entry.
+            try:
+                turn_integration.pop_legacy_outcome(admission.request)
+            except Exception:  # noqa: BLE001 - postcommit observation only
+                log.debug("Shadow observer cleanup skipped.")
     return reply
 
 

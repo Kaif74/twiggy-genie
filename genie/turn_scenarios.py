@@ -1,9 +1,10 @@
 """P4 executable offline scenario runner and zero-live measurement ledger.
 
-Pure deterministic synthetic execution only. No DB, HTTP, provider or commerce
-imports. The runner exercises isolated legacy-only and legacy+observer paths,
-scores both against independent expectations, and records measured counters
-separately from descriptive metadata.
+Pure deterministic classifier smoke fixtures only. No DB, HTTP, provider or
+commerce imports. Legacy outcomes in this module are explicitly authored test
+doubles, not observed application behavior. Behavioral differential acceptance
+is separate (tests/test_turn_behavioral_oracles.py), using the actual isolated
+ASGI/MCP graph.
 """
 
 from __future__ import annotations
@@ -74,7 +75,9 @@ def _facts(profile, scenario, base_time, text):
         "is_member": True,
         "closed": False,
         "original_text": text,
-        "rules": scenario.get("rules", {}),
+        "rules": {"diet": None, "allergens": [], "unverified_food_restriction": False,
+                  "max_eta_minutes": None, **scenario.get("rules", {})},
+        "delivery_city": profile["city"],
         "actor_diet": profile["diet"],
         "saved_budget": profile["budget"],
         "hard_cap": scenario.get("hard_cap", 1000),
@@ -98,6 +101,7 @@ def _scenario_definitions(profile, base_time):
             "veg_type": "veg", "allergens": [], "jain_friendly": True,
             "available": True, "open": True, "spice_level": 2, "rating": 4.5,
             "restaurant_rating": 4.5, "eta_minutes": 20,
+            "city": profile["city"], "cuisine": "Street Food",
         },
         {
             "dish_id": "D0522", "name": "Masala Dosa", "restaurant": "Dosa Cafe 21",
@@ -105,6 +109,7 @@ def _scenario_definitions(profile, base_time):
             "veg_type": "veg", "allergens": [], "jain_friendly": True,
             "available": True, "open": True, "spice_level": 3, "rating": 4.4,
             "restaurant_rating": 4.5, "eta_minutes": 25,
+            "city": profile["city"], "cuisine": "South Indian",
         },
     ]
     cards = [
@@ -151,7 +156,7 @@ def _scenario_definitions(profile, base_time):
             "act": browse,
             "state": {},
             "legacy": {"kind": "read", "result_count": 2, "mutated": False},
-            "expected": {"kind": "read", "category": "equivalent"},
+            "expected": {"kind": "read", "category": "C4"},
         },
         {
             "id": "positive_named_add",
@@ -177,7 +182,9 @@ def _scenario_definitions(profile, base_time):
             "visible_cards": cards,
             "menu": menu,
             "legacy": {"kind": "clarify", "mutated": False},
-            "expected": {"kind": "reject", "category": "equivalent"},
+            # Canonical P2 rejects the negated referent through a typed
+            # target-invalid clarification. The no-mutation oracle is unchanged.
+            "expected": {"kind": "clarify", "category": "equivalent"},
         },
         {
             "id": "cap_bypass_hold",
@@ -242,7 +249,7 @@ def _scenario_definitions(profile, base_time):
             "act": browse,
             "state": {},
             "legacy": {"kind": "read", "mutated": False, "result_count": 1},
-            "expected": {"kind": "read", "category": "equivalent"},
+            "expected": {"kind": "read", "category": "C4"},
         },
         {
             "id": "provider_fault_c3",
@@ -263,7 +270,7 @@ def _scenario_definitions(profile, base_time):
             "act": browse,
             "state": {},
             "legacy": {"kind": "read", "mutated": False, "result_count": 3},
-            "expected": {"kind": "read", "category": "equivalent"},
+            "expected": {"kind": "read", "category": "C4"},
         },
         {
             "id": "shadow_rollback_identity",
@@ -272,7 +279,7 @@ def _scenario_definitions(profile, base_time):
             "act": browse,
             "state": {},
             "legacy": {"kind": "read", "mutated": False, "result_count": 2},
-            "expected": {"kind": "read", "category": "equivalent"},
+            "expected": {"kind": "read", "category": "C4"},
         },
         {
             "id": "budget_scope_clarify",
@@ -316,7 +323,7 @@ def _scenario_definitions(profile, base_time):
             },
             "state": {},
             "legacy": {"kind": "read", "result_count": 2, "mutated": False},
-            "expected": {"kind": "read", "category": "equivalent"},
+            "expected": {"kind": "read", "category": "C4"},
         },
         {
             "id": "numeric_composition_read",
@@ -328,7 +335,7 @@ def _scenario_definitions(profile, base_time):
             },
             "state": {},
             "legacy": {"kind": "read", "result_count": 1, "mutated": False},
-            "expected": {"kind": "read", "category": "equivalent"},
+            "expected": {"kind": "read", "category": "C4"},
         },
         {
             "id": "compound_119_cap_hold",
@@ -372,6 +379,13 @@ def _scenario_definitions(profile, base_time):
                 "quantity": 1, "line_total": 92, "variant": None,
                 "restaurant": "Dosa Cafe 21", "currency": "INR",
             }],
+            "lines": [{
+                "line_id": "line-1", "dish_id": "D0505", "label": "Vada Pav",
+                "quantity": 1, "line_total": 92, "variant": None,
+                "restaurant": "Dosa Cafe 21", "contributor": profile["actor"],
+                "shared": False,
+            }],
+            "menu": menu,
             "legacy": {"kind": "clarify", "mutated": False},
             "expected": {"kind": "clarify", "category": "equivalent"},
         },
@@ -430,7 +444,7 @@ def _scenario_definitions(profile, base_time):
                 "kind": "mutate", "operation": "add", "target_dish_id": "D0505",
                 "quantity": 1, "mutated": True, "receipt_recorded": True,
             },
-            "expected": {"kind": "mutate", "category": "equivalent"},
+            "expected": {"kind": "mutate", "category": "C4"},
         },
         {
             "id": "quote_stale_hold",
@@ -495,7 +509,7 @@ def run_scenario_suite(
     outbound_guard=None,
     quota_guard=None,
 ) -> dict[str, Any]:
-    """Execute deterministic synthetic legacy-only and legacy+observer runs."""
+    """Execute synthetic classifier units; not a legacy parity qualification."""
     rng = random.Random(seed)
     profile = {
         "actor": f"u-{seed % 10000:04d}",
@@ -521,10 +535,16 @@ def run_scenario_suite(
         text = scenario["text"]
         pre_state = {"cart_revision": scenario.get("cart_revision", 2), "lines": []}
         legacy_only_after = _apply_legacy(profile, scenario, pre_state)
-        observer_pre = json.loads(_canonical(pre_state))
         snapshot = _snapshot(profile, scenario, base_time)
-        context = build_turn_context(snapshot)
+        facts = _facts(profile, scenario, base_time, text)
         proposal = _proposal(text, scenario["act"])
+        observer_pre = _hash({
+            "snapshot": snapshot, "facts": facts,
+            "proposal": proposal.model_dump(mode="json"),
+            "pre_state": pre_state,
+        })
+        context = build_turn_context(snapshot)
+        context_before = _hash(context.model_dump(mode="json"))
         adapter = MockAdapter(proposal)
         interpreted = interpret_turn(text, context.minimal_context(), adapter)
         adapter_calls += adapter.calls
@@ -532,11 +552,18 @@ def run_scenario_suite(
             decision = None
         else:
             resolution = resolve_state(interpreted, context, text)
-            facts = _facts(profile, scenario, base_time, text)
             decision = compile_plan(resolution, context, facts)
-        observer_after = json.loads(_canonical(pre_state))
+        observer_after = _hash({
+            "snapshot": snapshot, "facts": facts,
+            "proposal": proposal.model_dump(mode="json"),
+            "pre_state": pre_state,
+        })
+        observer_mutated = (
+            observer_after != observer_pre
+            or _hash(context.model_dump(mode="json")) != context_before
+        )
         legacy_outcome = {**scenario["legacy"]}
-        observation = compare_shadow(decision, legacy_outcome)
+        observation = compare_shadow(decision, legacy_outcome, synthetic_classifier=True)
         expected = scenario["expected"]
         actual_kind = _decision_outcome(decision)["kind"] if decision is not None else "error"
         semantic_pass = (
@@ -553,10 +580,11 @@ def run_scenario_suite(
             "requires_hold": observation.requires_hold,
             "correctness": observation.correctness,
             "agreement": observation.agreement,
-            "legacy_state_hash": _hash(legacy_only_after),
-            "observer_state_hash": _hash(observer_after),
-            "observer_mutated": observer_after != observer_pre,
-            "passed": semantic_pass and observer_after == observer_pre,
+            "simulated_legacy_state_hash": _hash(legacy_only_after),
+            "observer_input_before_hash": observer_pre,
+            "observer_input_after_hash": observer_after,
+            "observer_mutated": observer_mutated,
+            "passed": semantic_pass and not observer_mutated,
         })
 
     if outbound_guard is not None:
@@ -569,6 +597,7 @@ def run_scenario_suite(
         "seed": seed,
         "suite_hash": suite_hash,
         "mode": "offline_zero_live",
+        "measurement_scope": "synthetic_classifier_only",
         "metadata": {
             "scenario_count": len(scenarios),
             "families": sorted({item["family"] for item in scenarios}),

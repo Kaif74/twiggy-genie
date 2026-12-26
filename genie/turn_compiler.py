@@ -8,19 +8,26 @@ approval tokens, and never executes a cart or checkout operation.
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
+from dataclasses import dataclass
+from hashlib import sha256
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 import genie.turn_types as tt
-from genie.state_resolver import Resolution
+from genie import cart_actions as ca
+from genie.duration import parse_duration
+from genie.money import MoneyRange, money_action_residue, parse_money
+from genie.state_resolver import Resolution, resolve_state
 from genie.turn_context import (
     BrowseState,
     ImmutableTurnContext,
     OperationOrigin,
     SelectedEvidence,
+    literal_budget_claims,
     validate_internal,
 )
 
@@ -57,16 +64,14 @@ def _safe_text(value: str) -> str:
 
 
 class CompileRules(StrictModel):
-    diet: tt.Diet | None = None
-    allergens: tuple[str, ...] = ()
-    unverified_food_restriction: bool = False
-    max_eta_minutes: int | None = Field(default=None, ge=0, le=1440)
+    diet: tt.Diet | None
+    allergens: tuple[str, ...]
+    unverified_food_restriction: bool
+    max_eta_minutes: int | None = Field(ge=0, le=1440)
 
     @field_validator("allergens", mode="before")
     @classmethod
     def _allergens_tuple(cls, value):
-        if value is None:
-            return ()
         return _as_tuple(value)
 
     @field_validator("allergens")
@@ -82,26 +87,28 @@ class CompileDish(StrictModel):
     name: str = Field(min_length=1, max_length=90)
     restaurant: str = Field(min_length=1, max_length=80)
     restaurant_id: str = Field(min_length=1, max_length=128)
-    variant: str | None = Field(default=None, min_length=1, max_length=80)
+    variant: str | None = Field(min_length=1, max_length=80)
     unit_price: int = Field(ge=0, le=MAX_MONEY)
-    veg_type: Literal["veg", "nonveg", "egg"] = "veg"
-    allergens: tuple[str, ...] = ()
-    jain_friendly: bool = True
-    available: bool = True
-    open: bool = True
-    spice_level: int = Field(default=2, ge=0, le=5)
-    rating: float = Field(default=4.5, ge=0.0, le=5.0)
-    restaurant_rating: float = Field(default=4.5, ge=0.0, le=5.0)
+    veg_type: Literal["veg", "nonveg", "egg"]
+    allergens: tuple[str, ...]
+    jain_friendly: bool
+    available: bool
+    open: bool
+    spice_level: int = Field(ge=0, le=5)
+    rating: float = Field(ge=0.0, le=5.0)
+    restaurant_rating: float = Field(ge=0.0, le=5.0)
     eta_minutes: int = Field(ge=0, le=1440)
+    city: str | None = Field(max_length=60)
+    cuisine: str | None = Field(max_length=40)
 
     @field_validator("allergens", mode="before")
     @classmethod
     def _allergens_tuple(cls, value):
-        if value is None:
-            return ()
         return _as_tuple(value)
 
-    @field_validator("name", "restaurant", "variant", "allergens")
+    @field_validator(
+        "name", "restaurant", "restaurant_id", "variant", "allergens", "city", "cuisine"
+    )
     @classmethod
     def _texts(cls, value):
         if value is None:
@@ -119,10 +126,15 @@ class CompileLine(StrictModel):
     label: str = Field(min_length=1, max_length=90)
     quantity: int = Field(ge=1, le=MAX_QUANTITY)
     contributor: str = Field(min_length=1, max_length=128)
-    shared: bool = False
+    shared: bool
     line_total: int = Field(ge=0, le=MAX_MONEY)
     restaurant: str = Field(min_length=1, max_length=80)
-    variant: str | None = Field(default=None, min_length=1, max_length=80)
+    variant: str | None = Field(min_length=1, max_length=80)
+
+
+class MemberDiet(StrictModel):
+    actor: str = Field(min_length=1, max_length=128)
+    diet: tt.Diet | None
 
 
 class AuthoritativeFacts(StrictModel):
@@ -148,13 +160,18 @@ class AuthoritativeFacts(StrictModel):
     lines: tuple[CompileLine, ...] = Field(max_length=100)
     menu: tuple[CompileDish, ...] = Field(max_length=1000)
     group_member_diets: tuple[tt.Diet, ...] = Field(default=(), max_length=20)
+    member_diets_by_actor: tuple[MemberDiet, ...] = Field(default=(), max_length=20)
+    menu_complete: bool = False
+    delivery_city: str | None = Field(default=None, max_length=60)
 
     @field_validator("original_text")
     @classmethod
     def _valid_original(cls, value: str) -> str:
         return _safe_text(value)
 
-    @field_validator("lines", "menu", "group_member_diets", mode="before")
+    @field_validator(
+        "lines", "menu", "group_member_diets", "member_diets_by_actor", mode="before"
+    )
     @classmethod
     def _tuples(cls, value):
         if value is None:
@@ -169,6 +186,11 @@ class AuthoritativeFacts(StrictModel):
         dish_ids = [item.dish_id for item in self.menu]
         if len(dish_ids) != len(set(dish_ids)):
             raise ValueError("Menu dish IDs must be unique.")
+        member_ids = [item.actor for item in self.member_diets_by_actor]
+        if len(member_ids) != len(set(member_ids)):
+            raise ValueError("Member identities must be unique.")
+        if self.delivery_city is not None:
+            _safe_text(self.delivery_city)
         return self
 
 
@@ -211,8 +233,15 @@ class CompileWouldMutate(StrictModel):
     reason: str = Field(min_length=1, max_length=64, pattern=REASON_RE)
     status: Literal["hypothetical", "blocked"]
     operation: Literal[
-        "add", "set_total", "increment", "decrement", "multiply",
-        "remove", "swap", "budget_change", "clear_own",
+        "add",
+        "set_total",
+        "increment",
+        "decrement",
+        "multiply",
+        "remove",
+        "swap",
+        "budget_change",
+        "clear_own",
     ]
     target_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
     target_line_id: str | None = Field(default=None, min_length=1, max_length=128)
@@ -238,12 +267,16 @@ class CompileWouldMutate(StrictModel):
     origin: OperationOrigin | None = None
     selected_evidence: tuple[SelectedEvidence, ...] = Field(default=(), max_length=32)
     remaining_blockers: tuple[str, ...] = Field(default=(), max_length=32)
+    bound_resolution: Resolution | None = Field(default=None, exclude=True, repr=False)
+    facts_fingerprint: str | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$", exclude=True, repr=False
+    )
 
-    @field_validator("preconditions", "selected_evidence", "remaining_blockers", mode="before")
+    @field_validator(
+        "preconditions", "selected_evidence", "remaining_blockers", mode="before"
+    )
     @classmethod
     def _preconditions_tuple(cls, value):
-        if value is None:
-            return ()
         return _as_tuple(value)
 
     @field_validator("preconditions")
@@ -269,246 +302,418 @@ CompileDecision = Annotated[
 ]
 
 
-def _normalize(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
+# The existing cart_actions and money/duration parsers already consume complete
+# user clauses, not provider guesses. These adapters only add narrowly anchored
+# references/scopes that the pure legacy helpers do not represent.
+@dataclass(frozen=True)
+class _Literal:
+    operation: str
+    dish_id: str | None = None
+    line_id: str | None = None
+    replacement_dish_id: str | None = None
+    quantity: int | None = None
+    factor: int | None = None
+    budget_scope: str | None = None
+    budget_change: str | None = None
+    budget_amount: int | None = None
+    money: MoneyRange | None = None
+    eta: int | None = None
 
 
-def _literal_issue(text: str) -> str | None:
-    normalized = _normalize(text).strip()
-    conditional = re.search(
-        r"\b(?:if|when|suppose|assuming|imagine|pretend)\b[^.!?]{0,120}"
-        r"\b(?:add|order|remove|swap|set|change|increase|raise|lower|decrease|double|make|limit)\b",
-        normalized,
-    ) or re.search(r"\bwhat if\b", normalized) or re.search(
-        r"\bwhat would\b[^.!?]{0,80}\b(?:cost|be|happen)\b", normalized
-    )
-    if conditional:
-        return "literal_conditional"
-    quoted = re.search(
-        r"(?:^|[\s,;:])(?:type|say|write|quote|message says|he said|she said|they said|merchant says?)\s+[\"'“]",
-        normalized,
-    ) or re.search(
-        r"[\"'“][^\"'”]{0,120}\b(?:add|order|remove|swap|set|change|increase|raise|lower|decrease|double|make)\b[^\"'”]{0,120}[\"'”]",
-        normalized,
-    )
-    if quoted:
-        return "literal_quoted"
-    if re.search(
-        r"\b(?:do nothing|nothing yet|no action|never mind|forget it|skip it|wait)\b",
-        normalized,
-    ):
-        return "literal_negated"
-    negated = re.search(
-        r"\b(?:don't|do not|dont|never|not now)\s+"
-        r"(?:add|order|remove|swap|set|change|increase|raise|lower|decrease|double|make)\b",
-        normalized,
-    ) or re.search(
-        r"\b(?:add|order|remove|swap|set|change|increase|raise|lower|decrease|double|make)\b"
-        r"[^.!?]{0,40}\b(?:nahi|nahin|mat|not)\b",
-        normalized,
-    ) or re.search(
-        r"\b(?:mat|nahi|nahin)\b[^.!?]{0,40}"
-        r"\b(?:add|order|remove|swap|set|change|increase|raise|lower|decrease|double|make|karna)\b",
-        normalized,
-    )
-    if negated:
-        return "literal_negated"
-    action_words = (
-        r"\b(?:add|order|remove|delete|drop|swap|replace|set|change|update|increase|"
-        r"raise|lower|decrease|reduce|double|triple|multiply|make|clear|empty|limit|"
-        r"budget|cap|spend|give|get|include|bring|want)\b"
-    )
-    read_words = (
-        r"\b(?:show|list|suggest|recommend|display|options?|what|which|"
-        r"tell me|browse|find)\b"
-    )
-    if re.search(read_words, normalized) and not re.search(action_words, normalized):
-        return "non_action_request"
-    return None
+def _refuse(message="literal_action_not_grounded"):
+    raise ca.GroundingError(message)
 
 
-_ORDINAL_WORDS = {
-    1: ("first", "1st"),
-    2: ("second", "2nd"),
-    3: ("third", "3rd"),
-    4: ("fourth", "4th"),
-    5: ("fifth", "5th"),
-    6: ("sixth", "6th"),
-    7: ("seventh", "7th"),
-    8: ("eighth", "8th"),
-    9: ("ninth", "9th"),
-    10: ("tenth", "10th"),
-}
-
-
-def _ordinal_grounded(text: str, ordinal: int) -> bool:
-    normalized = _normalize(text)
-    for word in _ORDINAL_WORDS.get(ordinal, ()):
-        if re.search(rf"\b{re.escape(word)}\b", normalized):
-            return True
-    if re.search(rf"\b(?:number|option|choice|#)\s*{ordinal}\b", normalized):
-        return True
-    any_ordinal = any(
-        re.search(rf"\b{re.escape(word)}\b", normalized)
-        for words in _ORDINAL_WORDS.values()
-        for word in words
-    )
-    return ordinal == 1 and not any_ordinal
-
-
-def _alias_grounded(alias: str, text: str) -> bool:
-    normalized = _normalize(text)
-    if alias.casefold() in normalized:
-        return True
-    if alias.startswith("L") and alias[1:].isdigit():
-        return _ordinal_grounded(text, int(alias[1:]))
-    return False
-
-
-def _quantity_claims(text: str) -> tuple[list[int], bool]:
-    normalized = _normalize(text)
-    currency = re.compile(
-        r"(?:₹|rs\.?|inr|rupees?)\s*-?\d+(?:\.\d+)?|"
-        r"\d+(?:\.\d+)?\s*(?:₹|rs\.?|inr|rupees?)"
-    )
-    cleaned = currency.sub(" ", normalized)
-    cleaned = re.sub(
-        r"\bline[\s-]*(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b",
-        " ",
-        cleaned,
-    )
-    cleaned = re.sub(r"\bl\d+\b", " ", cleaned)
-    for words in _ORDINAL_WORDS.values():
-        for word in words:
-            cleaned = re.sub(rf"\b{re.escape(word)}\b", " ", cleaned)
-    invalid = bool(
-        re.search(r"(?:^|\s)-\s*\d", normalized)
-        or re.search(r"\b\d+\.\d+\b", cleaned)
-        or re.search(r"\b(?:minus|negative)\b", normalized)
-    )
-    claims = [int(match.group()) for match in re.finditer(r"\d+", cleaned)]
-    for word, value in _WORD_NUMBERS.items():
-        if re.search(rf"\b{re.escape(word)}\b", cleaned):
-            claims.append(value)
-    return claims, invalid
-
-
-def _affirmative_operation(text: str, operation: str) -> bool:
-    normalized = _normalize(text)
-    patterns = {
-        "add": r"\b(?:add|order|include|get|give|bring|want)\b",
-        "set_total": r"\b(?:set|make|change|update|put)\b",
-        "increment": r"\b(?:add|more|increase|raise)\b",
-        "decrement": r"\b(?:less|reduce|decrease|remove|lower|fewer)\b",
-        "multiply": r"\b(?:double|triple|multiply|times)\b",
-        "remove": r"\b(?:remove|delete|drop|take|clear|change)\b",
-        "swap": r"\b(?:swap|replace|instead|change)\b",
-        "budget_change": r"\b(?:budget|limit|cap|spend|raise|lower|reduce|increase|set|change)\b",
-        "clear_own": r"\b(?:clear|empty|remove all)\b",
-    }
-    pattern = patterns.get(operation)
-    return bool(pattern and re.search(pattern, normalized))
-
-
-def _verify_selected_evidence(decision, text: str) -> str | None:
-    normalized = _normalize(text)
-    for item in decision.selected_evidence:
-        if _normalize(item.quote) not in normalized:
-            return "evidence_not_grounded"
-    if not decision.selected_evidence:
-        return None
-    if not any(item.slot == "action" for item in decision.selected_evidence):
-        return "invalid_evidence"
-    for item in decision.selected_evidence:
-        if item.slot == "target_ordinal" and item.value is not None:
-            try:
-                ordinal = int(item.value)
-            except (TypeError, ValueError):
-                return "literal_target_not_grounded"
-            if not _ordinal_grounded(text, ordinal):
-                return "literal_target_not_grounded"
-        elif item.slot in ("target_name", "line_name") and item.value is not None:
-            base = re.sub(r"\s*\([^)]*\)\s*$", "", item.value)
-            if (
-                _normalize(item.value) not in normalized
-                and _normalize(base) not in normalized
-            ):
-                return "literal_target_not_grounded"
-        elif item.slot in ("target_variant", "target_venue") and item.value is not None:
-            if _normalize(item.value) not in normalized:
-                return "literal_target_not_grounded"
-        elif item.slot == "target_code" and item.value is not None:
-            if item.value.casefold() not in text.casefold():
-                return "literal_target_not_grounded"
-        elif (
-            item.slot == "line_alias"
-            and item.value is not None
-            and not _alias_grounded(item.value, text)
+def _catalogue(facts):
+    restaurants, dishes = {}, {}
+    for dish in facts.menu:
+        venue = {"name": dish.restaurant}
+        if (
+            dish.restaurant_id in restaurants
+            and restaurants[dish.restaurant_id] != venue
         ):
-            return "literal_target_not_grounded"
-    return None
+            _refuse("inconsistent_venue_facts")
+        restaurants[dish.restaurant_id] = venue
+        name = dish.name
+        if dish.variant and ca.norm(dish.variant) not in ca.norm(name):
+            name = f"{name} ({dish.variant})"
+        dishes[dish.dish_id] = {"name": name, "restaurant_id": dish.restaurant_id}
+    return dishes, restaurants
 
 
-def _verify_quantity_semantics(decision, text: str) -> str | None:
-    claims, invalid = _quantity_claims(text)
-    if invalid:
-        return "literal_value_not_grounded"
-    op = decision.operation
-    if op == "budget_change":
-        return None
-    if op == "remove":
-        return None
-    if op == "multiply":
-        if decision.factor is None or decision.factor not in claims:
-            return "literal_value_not_grounded"
-        return None
-    if op == "add":
-        expected = decision.quantity if decision.quantity is not None else 1
-        if not claims:
-            return None if expected == 1 else "literal_value_not_grounded"
-        if expected not in claims:
-            return "literal_value_not_grounded"
-        if decision.quantity is None and any(value != 1 for value in claims):
-            return "literal_value_not_grounded"
-        return None
-    if op == "swap":
-        if decision.quantity is not None and decision.quantity not in claims:
-            return "literal_value_not_grounded"
-        return None
-    if decision.quantity is not None and decision.quantity not in claims:
-        return "literal_value_not_grounded"
-    return None
+def _known_order(text, facts):
+    dishes, venues = _catalogue(facts)
+    try:
+        return ca.ground_order(text, dishes, venues)
+    except ca.GroundingError:
+        # A literal bare base name may identify several variants; retain all
+        # candidate IDs and require a unique eligible exact result below.
+        # The complete parser still consumes the entire command in both passes.
+        bases = {
+            did: {**d, "name": d["name"].split("(", 1)[0].strip()}
+            for did, d in dishes.items()
+        }
+        if bases == dishes:
+            raise
+        return ca.ground_order(text, bases, venues)
 
 
-_WORD_NUMBERS = {
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
-    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
-    "double": 2,
-}
+def _origin_options(context):
+    source = context.result_set
+    if source is None and context.pending is not None:
+        source = getattr(context.pending, "origin_result", None)
+    return source
 
 
-def _number_in_text(text: str, value: int) -> bool:
-    normalized = _normalize(text)
-    digits = "".join(
-        str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in normalized
+def _single_card(context, allowed=None):
+    source = _origin_options(context)
+    if source is None or context.result_issue is not None:
+        _refuse("no_current_result")
+    ids = [did for did in source.options if allowed is None or did in allowed]
+    if len(ids) != 1 or ids[0] in context.retired_dish_ids:
+        _refuse("ambiguous_reference")
+    return ids[0]
+
+
+def _line_for(context, facts, target, allowed=None):
+    """Resolve literal names/IDs/whole aliases against only exact owned lines."""
+    name = ca.subject(target or "")
+    own = {x.line_id: x for x in facts.lines if x.contributor == facts.actor}
+    visible = [x for x in context.visible_own_lines if x.line_id in own]
+    if allowed is not None:
+        visible = [x for x in visible if x.dish_id in allowed]
+    if not name or re.fullmatch(ca._DEICTIC, name):
+        matching = visible
+    elif alias := re.fullmatch(r"(?:line\s+)?l([1-9]|1\d|20)", name):
+        matching = [x for x in visible if x.alias.casefold() == "l" + alias[1]]
+    elif ordinal := re.fullmatch(
+        r"(?:the\s+)?(?:line\s+)?(first|second|third|last)(?:\s+(?:one|line))?", name
+    ):
+        # Positional line commands are not aliases for a displayed dish card.
+        index = {"first": 0, "second": 1, "third": 2, "last": -1}[ordinal[1]]
+        matching = (
+            [visible[index]]
+            if visible and -len(visible) <= index < len(visible)
+            else []
+        )
+    else:
+        name = re.sub(r"^(?:the|my)\s+", "", name).strip()
+        matching = [
+            x
+            for x in visible
+            if ca.line_matches_target({"name": x.label, "dish_id": x.dish_id}, name)
+        ]
+    if len(matching) != 1:
+        _refuse("ambiguous_reference")
+    item = matching[0]
+    line = own[item.line_id]
+    if item.dish_id != line.dish_id or item.quantity != line.quantity:
+        _refuse("target_fact_mismatch")
+    return line
+
+
+_PRIVATE_END = re.compile(
+    r"\s+(?:for me|for myself|just for me|mere liye|sirf mere liye)(?: please)?$"
+)
+# Exact scope words are rejected only on a group-cart command; avoid silently
+# changing a customer's shared request to a private item.
+_COLLECTIVE = re.compile(
+    r"\b(?:shared|share|everyone|everybody|family|friends?|guests?|members?|group|"
+    r"our|ours|we|us|all of us|for two|for [2-9]|for office|for the office|"
+    r"sab|sabhi|sabke|sabko|hum|ham|humare|hamare|dono|donon)\b"
+    r"|(?:सभी|सबके|हमारे|दोनों|ग्रुप|समूह)"
+)
+
+
+def _literal_budget(text, context, decision):
+    """Use the shared exact P2 budget grammar and validated pending lineage.
+
+    Current claims are independently grounded; only the canonical admitted
+    question can supply a missing earlier scope/amount/operation. No model
+    choice can fill an unproven value or change an explicit prior claim.
+    """
+    scope, change, amount = literal_budget_claims(text)
+    if decision.pending_proof or decision.pending_lineage:
+        question = context.pending
+        if (
+            question is None
+            or getattr(question, "kind", None)
+            not in ("which_budget_scope", "which_budget_amount")
+            or decision.pending_proof != question.field_evidence
+            or decision.pending_lineage != question.proof_chain
+            or not question.proof_chain
+            or all(x is None for x in (scope, change, amount))
+        ):
+            _refuse("budget_scope_missing")
+        earlier = question.fields
+        for current, prior in (
+            (scope, earlier.budget_scope),
+            (change, earlier.budget_change),
+            (amount, earlier.budget_amount),
+        ):
+            if current is not None and prior is not None and current != prior:
+                _refuse("literal_value_not_grounded")
+        scope = scope or earlier.budget_scope
+        change = change or earlier.budget_change
+        amount = amount if amount is not None else earlier.budget_amount
+    if scope is None:
+        _refuse("budget_scope_missing")
+    if change is None or amount is None:
+        _refuse("literal_value_not_grounded")
+    return _Literal(
+        "budget_change", budget_scope=scope, budget_change=change, budget_amount=amount
     )
-    tokens = set()
-    for match in re.finditer(r"\d[\d,]*", digits):
-        token = match.group(0).replace(",", "")
-        if token.isdigit():
-            tokens.add(int(token))
-    for word, number in _WORD_NUMBERS.items():
-        if re.search(rf"\b{re.escape(word)}\b", normalized) and number == value:
-            return True
-    return value in tokens
 
 
-def _value_grounded(text: str, value: int | None, *, always: bool = False) -> bool:
-    if value is None:
-        return True
-    if not always and value == 1:
-        return True
-    return _number_in_text(text, value)
+def _literal_action(text, context, facts, decision):
+    """Ground one complete literal operation, independently of model roles.
+
+    Any unsupported, multi-target, questioned, partial or conflicting command
+    fails closed. Cart_actions owns full named add/quantity/choice syntax;
+    only whole-clause adapters cover distinct decrement/remove/swap and budget
+    shapes. The model-selected target is checked against actual literal entity
+    or uniquely visible reference, never used to fill a missing word.
+    """
+    if decision.operation == "budget_change":
+        return _literal_budget(text, context, decision)
+    if ca.negative_action(text):
+        _refuse("literal_negated")
+    # Preserve restrictions after consuming numeric modifiers: read scope,
+    # current exact price and ETA are checked on the whole candidate basket.
+    duration = parse_duration(text)
+    price = parse_money(text)
+    if duration.error or price.error:
+        _refuse("literal_value_not_grounded")
+    s = ca.subject(duration.masked() if duration.spans else text)
+    if facts.is_group and _COLLECTIVE.search(s):
+        _refuse("shared_scope_uncertain")
+    s = _PRIVATE_END.sub("", s)
+    # The money parser removes only recognized money spans. Remaining text
+    # must still match a complete command; arbitrary suffixes don't disappear.
+    try:
+        residue = ca.subject(money_action_residue(s))
+    except ValueError:
+        _refuse("literal_value_not_grounded")
+    kw = {"money": price.money, "eta": duration.maximum}
+    # No explicit count: the exact displayed result quantity is authoritative
+    # for "add it", while "add one" is an explicit quantity.
+    ref = ca.choice_reference(residue)
+    if ref is not None and ref.shared:
+        _refuse("shared_scope_uncertain")
+    if ref is not None and ref.dish_id:
+        if not re.match(r"^(?:please\s+|actually\s+|now\s+)*(?:add|order)\s+", residue):
+            _refuse("literal_action_not_grounded")
+        return _Literal("add", dish_id=ref.dish_id, quantity=1, **kw)
+    if ref is not None and ref.index is not None:
+        if not re.match(
+            r"^(?:please\s+|actually\s+|now\s+)*(?:(?:can|could) you\s+)?(?:add|order|get me)\s+",
+            residue,
+        ):
+            _refuse("literal_action_not_grounded")
+        source = _origin_options(context)
+        if (
+            source is None
+            and context.result_issue is None
+            and residue in ("add it", "add one")
+        ):
+            line = _line_for(context, facts, "")
+            return _Literal(
+                "add", dish_id=line.dish_id, line_id=line.line_id, quantity=1, **kw
+            )
+        if source is None or context.result_issue is not None:
+            _refuse("no_current_result")
+        if residue in ("add it", "add one"):
+            did = _single_card(context)
+            qty = source.quantity if residue == "add it" else 1
+        else:
+            if ref.requires_two and len(source.options) != 2:
+                _refuse("ambiguous_reference")
+            if not -len(source.options) <= ref.index < len(source.options):
+                _refuse("ambiguous_reference")
+            did, qty = source.options[ref.index], source.quantity
+            if did in context.retired_dish_ids:
+                _refuse("stale_result_reference")
+        return _Literal("add", dish_id=did, quantity=qty, **kw)
+    # Explicit counted deictic add, never choose an ordinal from arbitrary
+    # text. Reuse the legacy whole number grammar.
+    match = re.fullmatch(
+        r"(?:(?:please|actually|now)\s+)*add\s+(?P<count>"
+        + ca._AMOUNT
+        + r")\s+(?:(?:of\s+)?(?:it|this|that|them)|more)(?: please)?",
+        residue,
+    )
+    if match:
+        qty = ca._amount(match["count"])
+        if residue.endswith("more") or (
+            _origin_options(context) is None and context.result_issue is None
+        ):
+            line = _line_for(context, facts, "")
+            return _Literal(
+                "add", dish_id=line.dish_id, line_id=line.line_id, quantity=qty, **kw
+            )
+        return _Literal("add", dish_id=_single_card(context), quantity=qty, **kw)
+    # Existing exact set/increment/multiply helper. "increase/decrease TO"
+    # means SET_TOTAL; "reduce BY" means a decrement. Canonicalize only a
+    # full recognized clause, reusing its quantity parsing.
+    q = ca.quantity_operation(residue)
+    operation = q.operation.value if q else None
+    extra_q = re.fullmatch(
+        r"(?:(?:please|actually|now)\s+)*(?P<verb>increase|raise|reduce|decrease|lower)\s+"
+        r"(?P<target>.+?)\s+(?P<relation>to|by)\s+(?P<count>"
+        + ca._AMOUNT
+        + r")(?: please)?",
+        residue,
+    )
+    if extra_q:
+        relation, verb = extra_q["relation"], extra_q["verb"]
+        if relation == "to":
+            q = ca.quantity_operation(
+                "make " + extra_q["target"] + " " + extra_q["count"]
+            )
+            operation = "set_total"
+        elif verb in ("reduce", "decrease", "lower"):
+            q = ca.quantity_operation(
+                "increase " + extra_q["target"] + " by " + extra_q["count"]
+            )
+            operation = "decrement"
+        else:
+            q = ca.quantity_operation(
+                "increase " + extra_q["target"] + " by " + extra_q["count"]
+            )
+            operation = "increment"
+    multiply = re.fullmatch(
+        r"(?:(?:please|actually|now)\s+)*multiply\s+(.+?)\s+by\s+("
+        + ca._AMOUNT
+        + r")(?: please)?",
+        residue,
+    )
+    if multiply:
+        q = ca.QuantityOperation(
+            ca.Operation.MULTIPLY, multiply[1], ca._amount(multiply[2])
+        )
+        operation = "multiply"
+    if q is not None:
+        line = _line_for(context, facts, q.target)
+        return _Literal(
+            operation,
+            dish_id=line.dish_id,
+            line_id=line.line_id,
+            quantity=q.amount if operation != "multiply" else None,
+            factor=q.amount if operation == "multiply" else None,
+            **kw,
+        )
+    # Bounded remove and swap. A counted removal is a decrement, not deletion.
+    remove = re.fullmatch(
+        r"(?:(?:please|actually|now)\s+)*(?:remove|delete)\s+(.+?)(?:\s+from the cart)?(?: please)?",
+        residue,
+    )
+    if remove:
+        target = remove[1]
+        count = re.fullmatch(r"(" + ca._AMOUNT + r")\s+(?:of\s+)?(.+)", target)
+        line = _line_for(context, facts, count[2] if count else target)
+        return _Literal(
+            "decrement" if count else "remove",
+            dish_id=line.dish_id,
+            line_id=line.line_id,
+            quantity=ca._amount(count[1]) if count else None,
+            **kw,
+        )
+    swap = re.fullmatch(
+        r"(?:(?:please|actually|now)\s+)*(?:swap|replace|change)\s+(.+?)\s+(?:for|with|to)\s+(.+?)(?: please)?",
+        s,
+    )
+    if swap:
+        line = _line_for(context, facts, swap[1])
+        order = _known_order("add " + swap[2], facts)
+        if order.ranked or order.operation != ca.Operation.ADD or order.quantity != 1:
+            _refuse("literal_action_not_grounded")
+        did = _single_card(context, order.dish_ids)
+        return _Literal(
+            "swap",
+            dish_id=line.dish_id,
+            line_id=line.line_id,
+            replacement_dish_id=did,
+            **kw,
+        )
+    # Finally exact full named add. No broad delegated meal/ranking authority
+    # in this phase; no implicit appetite or read-only phrase may add.
+    if not re.match(
+        r"^(?:(?:please|actually|now)\s+)*(?:(?:can|could|would) you\s+)?"
+        r"(?:add|order|get me|i (?:would like|want) to (?:add|order))\s+",
+        s,
+    ):
+        _refuse("literal_action_not_grounded")
+    order = _known_order(s, facts)
+    if order.ranked:
+        _refuse("literal_target_not_grounded")
+    if (
+        order.operation == ca.Operation.INCREMENT
+        or _origin_options(context) is None
+        and decision.target_line_id is not None
+    ):
+        line = _line_for(context, facts, "", allowed=order.dish_ids)
+        operation = "add" if decision.operation == "add" else order.operation.value
+        return _Literal(
+            operation,
+            dish_id=line.dish_id,
+            line_id=line.line_id,
+            quantity=order.quantity,
+            **kw,
+        )
+    if order.operation != ca.Operation.ADD:
+        _refuse("literal_action_not_grounded")
+    direct_codes = {
+        value.upper()
+        for value in re.findall(r"(?<!\w)d\d{4}(?!\w)", residue, re.IGNORECASE)
+    }
+    if len(direct_codes) == 1 and direct_codes == set(order.dish_ids):
+        did = next(iter(direct_codes))
+    else:
+        did = _single_card(context, order.dish_ids)
+    return _Literal("add", dish_id=did, quantity=order.quantity, **kw)
+
+
+def _bind_literal(decision, literal, facts):
+    """Compare server-resolved action to verified literal, then use its values."""
+    if decision.operation != literal.operation:
+        _refuse("literal_operation_not_grounded")
+    if literal.operation == "budget_change":
+        if decision.budget_scope != literal.budget_scope:
+            _refuse("budget_scope_missing")
+        if (
+            decision.budget_change != literal.budget_change
+            or decision.budget_amount != literal.budget_amount
+        ):
+            _refuse("literal_value_not_grounded")
+        return decision
+    if (
+        decision.target_dish_id != literal.dish_id
+        or decision.target_line_id != literal.line_id
+        or decision.replacement_dish_id != literal.replacement_dish_id
+    ):
+        _refuse("literal_target_not_grounded")
+    if decision.quantity is not None and decision.quantity != literal.quantity:
+        _refuse("literal_value_not_grounded")
+    if decision.factor != literal.factor:
+        _refuse("literal_value_not_grounded")
+    if literal.operation == "add" and literal.line_id:
+        line = next((x for x in facts.lines if x.line_id == literal.line_id), None)
+        if line is None or line.shared:
+            _refuse("shared_scope_uncertain")
+    # A missing model count can never create an arbitrary mutation quantity.
+    # The complete literal parser found either a true explicit count, or the
+    # retained exact result quantity, or the existing add-one default.
+    return decision.model_copy(update={"quantity": literal.quantity})
+
+
+def _facts_fingerprint(facts):
+    canonical = json.dumps(
+        facts.model_dump(mode="json"),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _eligible(dish: CompileDish, diet: tt.Diet | None) -> bool:
@@ -530,8 +735,13 @@ def _preconditions(*groups) -> tuple[str, ...]:
             if item not in result:
                 result.append(item)
     for required in (
-        "current_scope", "current_generation", "current_revision",
-        "current_policy", "literal_evidence", "policy_checked", "atomic_receipt",
+        "current_scope",
+        "current_generation",
+        "current_revision",
+        "current_policy",
+        "literal_evidence",
+        "policy_checked",
+        "atomic_receipt",
     ):
         if required not in result:
             result.append(required)
@@ -615,19 +825,12 @@ def _hypothetical(
 
 
 def _origin_authority_matches(decision_origin, context_origin) -> bool:
-    fields = (
-        "actor", "cart", "scope_key", "generation", "chat_revision",
-        "cart_revision", "request_key", "payload_fingerprint",
-        "policy_version", "profile_version", "membership_version",
-        "memory_enabled", "memory_epoch", "now",
-    )
-    return all(
-        getattr(decision_origin, name) == getattr(context_origin, name)
-        for name in fields
-    )
+    return decision_origin is not None and decision_origin == context_origin
 
 
-def _scope_issue(context: ImmutableTurnContext, facts: AuthoritativeFacts, *, require_versions: bool) -> str | None:
+def _scope_issue(
+    context: ImmutableTurnContext, facts: AuthoritativeFacts, *, require_versions: bool
+) -> str | None:
     if (
         context.actor != facts.actor
         or context.cart != facts.cart
@@ -640,7 +843,11 @@ def _scope_issue(context: ImmutableTurnContext, facts: AuthoritativeFacts, *, re
     for attr in ("policy_version", "profile_version", "membership_version"):
         context_value = getattr(context.origin, attr)
         facts_value = getattr(facts, attr)
-        if context_value is not None and facts_value is not None and context_value != facts_value:
+        if (
+            context_value is not None
+            and facts_value is not None
+            and context_value != facts_value
+        ):
             return "stale_scope"
         if require_versions and (context_value is None or facts_value is None):
             return "insufficient_origin"
@@ -669,6 +876,7 @@ def _dish_food_blockers(
     *,
     shared: bool = False,
     check_actor_diet: bool = True,
+    contributor: str | None = None,
 ) -> list[str]:
     blockers = []
     if set(facts.rules.allergens).intersection(dish.allergens):
@@ -677,10 +885,25 @@ def _dish_food_blockers(
         blockers.append("food_policy_conflict_diet")
     if check_actor_diet and not _eligible(dish, facts.actor_diet):
         blockers.append("food_policy_conflict_diet")
-    if shared and facts.group_member_diets and not all(
-        _eligible(dish, diet) for diet in facts.group_member_diets
-    ):
-        blockers.append("food_policy_conflict_diet")
+    member_diets = {x.actor: x.diet for x in facts.member_diets_by_actor}
+    if facts.is_group and contributor is not None and contributor != facts.actor:
+        if contributor not in member_diets:
+            blockers.append("insufficient_member_policy_facts")
+        elif not _eligible(dish, member_diets[contributor]):
+            blockers.append("food_policy_conflict_diet")
+    if shared and facts.is_group:
+        if not member_diets:
+            blockers.append("insufficient_member_policy_facts")
+        elif not all(_eligible(dish, diet) for diet in member_diets.values()):
+            blockers.append("food_policy_conflict_diet")
+        if facts.group_member_diets and not all(
+            _eligible(dish, diet) for diet in facts.group_member_diets
+        ):
+            blockers.append("food_policy_conflict_diet")
+    if facts.delivery_city is None or dish.city is None:
+        blockers.append("insufficient_delivery_facts")
+    elif facts.delivery_city.casefold() != dish.city.casefold():
+        blockers.append("delivery_city_mismatch")
     return blockers
 
 
@@ -691,10 +914,13 @@ def _frame_blocker(
     new_total: int,
     menu: dict[str, CompileDish],
     context: ImmutableTurnContext,
+    current_total: int = 0,
 ) -> str | None:
     if frame is None:
         return None
-    if not context.memory_enabled and (frame.history_mode is not None or frame.exclude_last):
+    if not context.memory_enabled and (
+        frame.history_mode is not None or frame.exclude_last
+    ):
         return "memory_disabled"
     money = frame.money
     if money is None and frame.spend is not None:
@@ -702,23 +928,41 @@ def _frame_blocker(
         if value > frame.spend:
             return "origin_filter_mismatch"
     if money is not None:
-        value = dish.unit_price if money.scope == "unit" else new_total
-        if (
-            money.minimum is not None
-            and (
-                value < money.minimum
-                or (value == money.minimum and not money.minimum_inclusive)
-            )
+        value = (
+            dish.unit_price
+            if money.scope == "unit"
+            else max(0, new_total - current_total)
+            if money.scope == "remaining"
+            else new_total
+        )
+        if money.minimum is not None and (
+            value < money.minimum
+            or (value == money.minimum and not money.minimum_inclusive)
         ):
             return "origin_filter_mismatch"
-        if (
-            money.maximum is not None
-            and (
-                value > money.maximum
-                or (value == money.maximum and not money.maximum_inclusive)
-            )
+        if money.maximum is not None and (
+            value > money.maximum
+            or (value == money.maximum and not money.maximum_inclusive)
         ):
             return "origin_filter_mismatch"
+    if frame.topic_status != "resolved" or frame.rating_pending is not None:
+        return "origin_filter_mismatch"
+    if frame.history_mode is not None or frame.exclude_last:
+        # This pure bounded menu snapshot does not prove fresh delivered
+        # history eligibility. Do not infer authority from stale ranking.
+        return "insufficient_history_facts"
+    eta_max = min(
+        (x for x in (frame.minutes, frame.maximum_minutes) if x is not None),
+        default=None,
+    )
+    if eta_max is not None and dish.eta_minutes > eta_max:
+        return "origin_filter_mismatch"
+    if frame.minimum_minutes is not None and dish.eta_minutes < frame.minimum_minutes:
+        return "origin_filter_mismatch"
+    if frame.city is not None and (dish.city or "").casefold() != frame.city.casefold():
+        return "origin_filter_mismatch"
+    if frame.cuisine and (dish.cuisine or "").casefold() != frame.cuisine.casefold():
+        return "origin_filter_mismatch"
     if frame.min_dish_rating is not None and dish.rating < frame.min_dish_rating:
         return "origin_filter_mismatch"
     if frame.max_dish_rating is not None and dish.rating > frame.max_dish_rating:
@@ -743,18 +987,27 @@ def _frame_blocker(
         return "origin_filter_mismatch"
     if frame.restaurant_id and dish.restaurant_id != frame.restaurant_id:
         return "origin_filter_mismatch"
-    if frame.excluded_dish and dish.name.casefold() == frame.excluded_dish.casefold():
-        return "origin_filter_mismatch"
-    if (
-        frame.excluded_restaurant
-        and dish.restaurant.casefold() == frame.excluded_restaurant.casefold()
+    if frame.excluded_dish and ca.norm(frame.excluded_dish) in (
+        ca.norm(dish.name),
+        ca.norm(dish.name.split("(", 1)[0]),
     ):
         return "origin_filter_mismatch"
-    if frame.excluded_cheapest_price is not None and dish.unit_price == frame.excluded_cheapest_price:
+    if frame.excluded_restaurant and frame.excluded_restaurant.casefold() in (
+        dish.restaurant.casefold(),
+        dish.restaurant_id.casefold(),
+    ):
         return "origin_filter_mismatch"
-    if frame.exclude_cheapest and menu:
-        cheapest = min(item.unit_price for item in menu.values())
-        if dish.unit_price <= cheapest:
+    if (
+        frame.excluded_cheapest_price is not None
+        and dish.unit_price == frame.excluded_cheapest_price
+    ):
+        return "origin_filter_mismatch"
+    if frame.exclude_cheapest:
+        # Only the authoritative origin floor can establish the exact
+        # exclusion; the copied menu may be incomplete or unfiltered.
+        if frame.excluded_cheapest_price is None:
+            return "insufficient_ranking_facts"
+        if dish.unit_price <= frame.excluded_cheapest_price:
             return "origin_filter_mismatch"
     return None
 
@@ -787,12 +1040,15 @@ def _basket_candidate_blockers(
         if not dish.open:
             blockers.append("restaurant_closed")
         candidate_dishes.append((dish, item.shared))
-        blockers.extend(_dish_food_blockers(
-            facts,
-            dish,
-            shared=item.shared,
-            check_actor_diet=item.contributor == facts.actor,
-        ))
+        blockers.extend(
+            _dish_food_blockers(
+                facts,
+                dish,
+                shared=item.shared,
+                check_actor_diet=item.contributor == facts.actor,
+                contributor=item.contributor,
+            )
+        )
     if not target_dish.available:
         blockers.append("catalog_unavailable")
     if not target_dish.open:
@@ -809,10 +1065,15 @@ def _basket_candidate_blockers(
     )
     if facts.rules.max_eta_minutes is not None and eta > facts.rules.max_eta_minutes:
         blockers.append("eta_limit_exceeded")
-    if facts.hard_cap is None and facts.saved_budget is None and facts.extra_budget is None:
+    if facts.hard_cap is None and facts.saved_budget is None:
         blockers.append("budget_facts_unavailable")
     frame_reason = _frame_blocker(
-        frame, target_dish, new_total=new_total, menu=menu, context=context
+        frame,
+        target_dish,
+        new_total=new_total,
+        menu=menu,
+        context=context,
+        current_total=sum(item.line_total for item in facts.lines),
     )
     if frame_reason is not None:
         blockers.append(frame_reason)
@@ -866,13 +1127,46 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
     except Exception:  # noqa: BLE001 - malformed context fails closed
         return _reject("invalid_input")
     try:
-        if isinstance(authoritative_facts, AuthoritativeFacts) or type(authoritative_facts) is dict:
+        if (
+            isinstance(authoritative_facts, AuthoritativeFacts)
+            or type(authoritative_facts) is dict
+        ):
             facts = validate_internal(AuthoritativeFacts, authoritative_facts)
         else:
             return _reject("invalid_input")
     except Exception:  # noqa: BLE001 - invalid facts fail closed
         return _reject("invalid_input")
 
+    decision = resolution.decision
+    if decision.kind == "reject":
+        return _reject(decision.reason)
+    try:
+        if (
+            resolution.origin != context.origin
+            or resolution.proposal is None
+            or resolution.utterance_digest
+            != sha256(facts.original_text.encode("utf-8")).hexdigest()
+        ):
+            return _reject("invalid_origin")
+        canonical = resolve_state(resolution.proposal, context, facts.original_text)
+        if canonical != resolution:
+            return _reject("stale_plan_evidence")
+        result = _compile_verified(canonical, context, facts)
+        if isinstance(result, CompileWouldMutate) and result.status == "hypothetical":
+            # Exclude private proof from model/telemetry serialization; P7
+            # receives the intact typed server-only object and recompiles.
+            result = result.model_copy(
+                update={
+                    "bound_resolution": canonical,
+                    "facts_fingerprint": _facts_fingerprint(facts),
+                }
+            )
+        return result
+    except Exception:  # noqa: BLE001 - malformed internal proof cannot authorize
+        return _reject("invalid_input")
+
+
+def _compile_verified(resolution, context, facts) -> CompileDecision:
     decision = resolution.decision
     scope_issue = _scope_issue(
         context, facts, require_versions=decision.kind == "would_mutate"
@@ -885,7 +1179,10 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         return _reject("invalid_origin")
     if not _origin_authority_matches(decision.origin, context.origin):
         return _reject("stale_scope")
-    if decision.origin.result_id is not None and decision.origin.result_id != context.origin.result_id:
+    if (
+        decision.origin.result_id is not None
+        and decision.origin.result_id != context.origin.result_id
+    ):
         return _reject("stale_result_reference")
     if (
         decision.origin.question_id is not None
@@ -898,8 +1195,15 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
     if decision.operation == "legacy_pending_answer":
         return _reject("legacy_capability_existing_flow")
     if decision.operation not in {
-        "add", "set_total", "increment", "decrement", "multiply",
-        "remove", "swap", "budget_change", "clear_own",
+        "add",
+        "set_total",
+        "increment",
+        "decrement",
+        "multiply",
+        "remove",
+        "swap",
+        "budget_change",
+        "clear_own",
     }:
         return _reject("unsupported_action")
     if decision.status == "blocked":
@@ -910,25 +1214,26 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
     if facts.is_group and not facts.is_member:
         return _reject("role_not_permitted")
 
-    issue = _literal_issue(facts.original_text)
-    if issue is not None:
-        return _reject(issue)
     if decision.operation == "clear_own":
         return _blocked(decision, "clear_own_not_enabled")
-    if decision.selected_evidence and not _affirmative_operation(
-        facts.original_text, decision.operation
-    ):
-        return _reject("literal_non_action")
-    if "fresh_explicit_code" in decision.preconditions:
-        code = (decision.target_dish_id or "").casefold()
-        if not code or code not in facts.original_text.casefold():
-            return _reject("literal_target_not_grounded")
-    evidence_issue = _verify_selected_evidence(decision, facts.original_text)
-    if evidence_issue is not None:
-        return _reject(evidence_issue)
-    quantity_issue = _verify_quantity_semantics(decision, facts.original_text)
-    if quantity_issue is not None:
-        return _reject(quantity_issue)
+    try:
+        literal = _literal_action(facts.original_text, context, facts, decision)
+        decision = _bind_literal(decision, literal, facts)
+    except ca.GroundingError as exc:
+        # Never expose parser exception text (it can contain untrusted input).
+        reason = str(exc)
+        if reason in (
+            "budget_scope_missing",
+            "literal_value_not_grounded",
+            "shared_scope_uncertain",
+            "ambiguous_reference",
+        ):
+            return _clarify(
+                reason, "budget_scope" if reason == "budget_scope_missing" else "target"
+            )
+        return _clarify("literal_action_not_grounded", "target")
+    except (ValueError, TypeError):
+        return _clarify("literal_action_not_grounded", "target")
 
     # Origin result freshness/proof.
     if decision.origin_result_id is not None:
@@ -943,7 +1248,10 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
             or source.expires <= context.now
         ):
             return _reject("stale_result_reference")
-        if decision.origin_generation is not None and decision.origin_generation != context.generation:
+        if (
+            decision.origin_generation is not None
+            and decision.origin_generation != context.generation
+        ):
             return _reject("stale_result_reference")
         if (
             decision.origin_cart_revision is not None
@@ -952,13 +1260,24 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
             return _reject("stale_result_reference")
         if decision.source_frame is not None and source.frame != decision.source_frame:
             return _reject("stale_result_reference")
-        if not context.memory_enabled and source.frame is not None and (
-            source.frame.history_mode is not None
-            or source.frame.exclude_last
-            or any(entry.source == "inherited" for entry in source.frame.provenance)
+        # Same-chat inherited query/cuisine slots are not personalized
+        # history. Only actual history/epoch dependence is invalidated by a
+        # disabled memory setting, independently of ordinary context retention.
+        if source.personalization_epoch is not None and (
+            not context.memory_enabled
+            or source.personalization_epoch != context.memory_epoch
         ):
             return _reject("memory_disabled")
-        if decision.origin_quantity is not None and source.quantity != decision.origin_quantity:
+        if (
+            not context.memory_enabled
+            and source.frame is not None
+            and (source.frame.history_mode is not None or source.frame.exclude_last)
+        ):
+            return _reject("memory_disabled")
+        if (
+            decision.origin_quantity is not None
+            and source.quantity != decision.origin_quantity
+        ):
             return _reject("stale_result_reference")
         if decision.origin_spend != source.spend:
             return _reject("stale_result_reference")
@@ -971,10 +1290,6 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
             return _reject("stale_result_reference")
 
     op = decision.operation
-    if op == "budget_change" and not _value_grounded(
-        facts.original_text, decision.budget_amount, always=True
-    ):
-        return _reject("literal_value_not_grounded")
 
     parsed, cart_error = _validate_cart(facts)
     if cart_error is not None:
@@ -987,7 +1302,10 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         target_line = lines.get(decision.target_line_id)
         if target_line is None:
             return _blocked(decision, "target_fact_mismatch")
-        if decision.target_dish_id is not None and decision.target_dish_id != target_line.dish_id:
+        if (
+            decision.target_dish_id is not None
+            and decision.target_dish_id != target_line.dish_id
+        ):
             return _blocked(decision, "target_fact_mismatch")
         if target_line.contributor != facts.actor:
             return _blocked(decision, "role_not_permitted")
@@ -1012,12 +1330,15 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
                 remaining_blockers.append("catalog_unavailable")
             if not dish.open:
                 remaining_blockers.append("restaurant_closed")
-            remaining_blockers.extend(_dish_food_blockers(
-                facts,
-                dish,
-                shared=item.shared,
-                check_actor_diet=item.contributor == facts.actor,
-            ))
+            remaining_blockers.extend(
+                _dish_food_blockers(
+                    facts,
+                    dish,
+                    shared=item.shared,
+                    check_actor_diet=item.contributor == facts.actor,
+                    contributor=item.contributor,
+                )
+            )
         if len(remaining_restaurants) > 1:
             remaining_blockers.append("multiple_restaurants")
         if (
@@ -1039,14 +1360,15 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         scope = decision.budget_scope
         evidence_change = next(
             (
-                item.value for item in decision.selected_evidence
+                item.value
+                for item in decision.selected_evidence
                 if item.slot == "budget_change"
             ),
             None,
         )
-        if (
-            decision.budget_change not in ("set", "raise_by", "lower_by")
-            or (evidence_change is not None and evidence_change not in ("set", "raise_by", "lower_by"))
+        if decision.budget_change not in ("set", "raise_by", "lower_by") or (
+            evidence_change is not None
+            and evidence_change not in ("set", "raise_by", "lower_by")
         ):
             return _clarify("budget_change_unspecified", "operation")
         if scope == "browse_filter":
@@ -1063,7 +1385,7 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
             return _reject("invalid_budget_scope")
         if not facts.is_host:
             return _blocked(decision, "role_not_permitted")
-        if facts.hard_cap is None and facts.saved_budget is None and facts.extra_budget is None:
+        if facts.hard_cap is None and facts.saved_budget is None:
             return _reject("insufficient_facts")
         amount = decision.budget_amount
         if decision.budget_change in ("raise_by", "lower_by"):
@@ -1083,7 +1405,9 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         return _hypothetical(
             decision,
             preconditions=(
-                "role_authority", "budget_arithmetic", *extra_preconditions,
+                "role_authority",
+                "budget_arithmetic",
+                *extra_preconditions,
             ),
             resulting_budget_limit=new_limit,
             new_total=current_total,
@@ -1096,7 +1420,10 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         target_line = lines.get(decision.target_line_id)
         if target_line is None:
             return _blocked(decision, "target_fact_mismatch")
-        if decision.target_dish_id is not None and decision.target_dish_id != target_line.dish_id:
+        if (
+            decision.target_dish_id is not None
+            and decision.target_dish_id != target_line.dish_id
+        ):
             return _blocked(decision, "target_fact_mismatch")
         if target_line.contributor != facts.actor:
             return _blocked(decision, "role_not_permitted")
@@ -1129,13 +1456,15 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
     if shown is not None and (
         shown.restaurant != effective_dish.restaurant
         or (shown.variant or None) != (effective_dish.variant or None)
+        or ca.norm(shown.label) != ca.norm(effective_dish.name)
     ):
         return _blocked(decision, "target_fact_mismatch")
 
     if op == "add":
         add_qty = decision.quantity if decision.quantity is not None else 1
         matching = [
-            item for item in facts.lines
+            item
+            for item in facts.lines
             if item.contributor == facts.actor
             and item.dish_id == target_dish_id
             and item.shared is False
@@ -1143,7 +1472,13 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         if len(matching) > 1:
             return _reject("ambiguous_commerce_lines")
         matching_line = matching[0] if matching else None
-        resulting_qty = (matching_line.quantity if matching_line is not None else 0) + add_qty
+        if decision.target_line_id is not None and (
+            matching_line is None or matching_line.line_id != decision.target_line_id
+        ):
+            return _reject("target_fact_mismatch")
+        resulting_qty = (
+            matching_line.quantity if matching_line is not None else 0
+        ) + add_qty
         if resulting_qty > MAX_QUANTITY:
             return _blocked(decision, "quantity_out_of_range")
         new_total = current_total + target_dish.unit_price * add_qty
@@ -1153,10 +1488,6 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         result_qty = (
             decision.quantity if decision.quantity is not None else target_line.quantity
         )
-        if decision.quantity is None:
-            claims, _ = _quantity_claims(facts.original_text)
-            if any(value != target_line.quantity for value in claims):
-                return _reject("literal_value_not_grounded")
         if not 1 <= result_qty <= MAX_QUANTITY:
             return _blocked(decision, "quantity_out_of_range")
         new_total = (
@@ -1208,6 +1539,69 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
         frame=decision.source_frame,
         replacement_line=replacement_line,
     )
+    if literal.money is not None:
+        m = literal.money
+        value = (
+            effective_dish.unit_price
+            if m.scope == "unit"
+            else max(0, new_total - current_total)
+            if m.scope == "remaining"
+            else new_total
+        )
+        if (m.maximum is not None and value > m.maximum) or (
+            m.minimum is not None and value < m.minimum
+        ):
+            blockers.append("literal_money_mismatch")
+    if literal.eta is not None:
+        candidate_eta = max(
+            [effective_dish.eta_minutes]
+            + [
+                menu[x.dish_id].eta_minutes
+                for x in facts.lines
+                if replacement_line is None or x.line_id != replacement_line[0]
+            ],
+        )
+        if candidate_eta > literal.eta:
+            blockers.append("literal_eta_mismatch")
+    # The existing cart-action suffix parser only accepts bounded ingredient
+    # label syntax. It is not a new food declaration engine. Require supported
+    # literal restrictions already reflected in the authoritative rules and
+    # decline unknown ingredient labels until the safety gate resolves them.
+    text = ca.subject(facts.original_text)
+    known = {
+        "milk": "dairy",
+        "dairy": "dairy",
+        "peanut": "peanut",
+        "peanuts": "peanut",
+        "tree nut": "tree_nut",
+        "tree nuts": "tree_nut",
+        "tree-nut": "tree_nut",
+        "tree-nuts": "tree_nut",
+        "gluten": "gluten",
+        "egg": "egg",
+        "eggs": "egg",
+        "shellfish": "shellfish",
+        "soy": "soy",
+        "soya": "soy",
+    }
+    for match in ca._FOOD_FILTER.finditer(text):
+        clause = re.sub(r"^(?:with no|without|no|avoid)\s+", "", match[0])
+        labels = [known.get(x.strip()) for x in clause.split(" and ")]
+        if None in labels or not set(labels) <= set(facts.rules.allergens):
+            blockers.append("literal_restriction_unverified")
+    if re.search(
+        r"\b(?:vegetarian|veg|jain|eggetarian)\s+only\b|\bi am (?:vegetarian|veg|jain|eggetarian)\b",
+        text,
+    ):
+        diet = (
+            "jain"
+            if "jain" in text
+            else "eggetarian"
+            if "eggetarian" in text
+            else "veg"
+        )
+        if not _eligible(effective_dish, diet):
+            blockers.append("food_policy_conflict_diet")
     if decision.origin_spend is not None and new_total > decision.origin_spend:
         blockers.append("origin_spend_exceeded")
     if blockers:
@@ -1232,8 +1626,12 @@ def compile_plan(resolution, context, authoritative_facts) -> CompileDecision:
 def _cap_check(decision, facts: AuthoritativeFacts, new_total: int):
     if facts.hard_cap is not None and new_total > facts.hard_cap:
         return _blocked(decision, "hard_cap_exceeded", new_total=new_total)
-    limits = [value for value in (facts.saved_budget, facts.hard_cap) if value is not None]
-    fresh_cap = min(limits) if limits else MAX_MONEY
+    limits = [
+        value for value in (facts.saved_budget, facts.hard_cap) if value is not None
+    ]
+    if not limits:
+        return _blocked(decision, "budget_facts_unavailable", new_total=new_total)
+    fresh_cap = min(limits)
     if new_total > fresh_cap:
         return _blocked(decision, "effective_budget_exceeded", new_total=new_total)
     return None

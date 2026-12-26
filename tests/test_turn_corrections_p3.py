@@ -24,7 +24,12 @@ def request(text="add one Vada Pav", ordinal=1):
         state={"result_set": p.two_card_result()},
         visible_cards=p.two_cards(),
     )
-    a = p.add_act(p.target_ordinal(ordinal, quote=text), quote=text)
+    target = (
+        p.target_named_dish("Vada Pav", quote="Vada Pav")
+        if text == "add one Vada Pav" and ordinal == 1
+        else p.target_ordinal(ordinal, quote=text)
+    )
+    a = p.add_act(target, quote=text)
     r = resolve(a, c, text)
     facts = f.facts(
         original_text=text,
@@ -113,8 +118,11 @@ def test_blocked_plan_stays_blocked():
         fs,
     )
     refused(plan)
-    assert plan.status == "blocked"
-    assert plan.blocked_reason == "clear_own_not_enabled"
+    assert plan.kind == "reject" and plan.reason == "invalid_origin"
+    # Genuine policy-blocked plans retain their blocker.
+    c, r, fs = request()
+    plan = cp.compile_plan(r, c, {**fs, "hard_cap": 50})
+    assert plan.status == "blocked" and plan.blocked_reason == "hard_cap_exceeded"
 
 
 @pytest.mark.parametrize(
@@ -131,34 +139,43 @@ def test_budget_scope_mode_and_domain_are_rejected(text, scope, mode):
 
 
 def test_positive_budget_amount_then_scope_and_scope_then_amount():
-    text = "change my budget limit to 1000"
     c = context()
-    first = resolve(p.budget_act(scope="order_hard_cap", amount=1000, quote=text), c, text)
+    text = "set order limit to 1000"
+    first = resolve(
+        p.budget_act(scope="order_hard_cap", amount=1000, quote=text), c, text
+    )
     plan = cp.compile_plan(first, c, f.facts(original_text=text))
-    assert plan.kind == "would_mutate"
-    assert plan.resulting_budget_limit == 1000
-
-    ask = resolve(
-        p.budget_act(amount=1000, quote="change my budget limit to 1000"), c, text
-    ).proposed_question
-    assert ask is not None
-    pending = context(
-        state={"pending": ask.model_dump(mode="json")},
-        chat_revision=6,
-        request_digest="second",
-    )
-    answered_text = "for this order"
-    answered = resolve(
-        p.budget_act(scope="order_hard_cap", quote=answered_text),
-        pending,
-        answered_text,
-    )
-    facts = f.facts(original_text=f"{text} {answered_text}", chat_revision=6)
-    # Recompute with the original amount/scope proof against the carried question.
-    plan = cp.compile_plan(answered, pending, facts)
-    assert plan.kind == "would_mutate"
-    assert plan.budget_scope == "order_hard_cap"
-    assert plan.budget_amount == 1000
+    assert plan.status == "hypothetical" and plan.resulting_budget_limit == 1000
+    for opening, act, answer in (
+        (
+            "change budget to 1000",
+            p.budget_act(amount=1000, quote="change budget to 1000"),
+            "for this order",
+        ),
+        (
+            "set order limit",
+            p.budget_act(scope="order_hard_cap", quote="set order limit"),
+            "1000 rupees",
+        ),
+    ):
+        ask = resolve(act, c, opening).proposed_question
+        assert ask is not None
+        pending = context(
+            state={"pending": ask.model_dump(mode="json")},
+            chat_revision=6,
+            request_digest="second",
+        )
+        answered = resolve(p.pending_answer("fill_slot", quote=answer), pending, answer)
+        plan = cp.compile_plan(
+            answered, pending, f.facts(original_text=answer, chat_revision=6)
+        )
+        assert plan.kind == "would_mutate" and plan.status == "hypothetical", (
+            answered,
+            plan,
+        )
+        assert plan.budget_scope == "order_hard_cap" and plan.budget_amount == 1000
+        assert plan.resulting_budget_limit == 1000
+        assert plan.bound_resolution.decision.pending_lineage
 
 
 @pytest.mark.parametrize(
@@ -260,10 +277,15 @@ def test_swap_positive_control_derives_two_from_source_line():
 
 
 def test_malformed_resolution_and_missing_role_facts_fail_closed():
-    refused(cp.compile_plan(sr.Resolution.model_construct(), context(), f.facts(original_text="add")))
+    refused(
+        cp.compile_plan(
+            sr.Resolution.model_construct(), context(), f.facts(original_text="add")
+        )
+    )
     c, r, fs = request()
     missing = {
-        key: value for key, value in fs.items()
+        key: value
+        for key, value in fs.items()
         if key not in ("is_host", "is_member", "saved_budget", "hard_cap", "rules")
     }
     refused(cp.compile_plan(r, c, missing))
