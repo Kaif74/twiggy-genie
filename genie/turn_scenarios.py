@@ -306,6 +306,155 @@ def _scenario_definitions(profile, base_time):
             },
             "expected": {"kind": "mutate", "category": "C1"},
         },
+        {
+            "id": "dessert_range_read",
+            "family": "dessert_range",
+            "text": "show desserts",
+            "act": {
+                "kind": "browse", "subject": {"kind": "category", "category": "Desserts"},
+                "evidence": {"quote": "show desserts", "role": "action"},
+            },
+            "state": {},
+            "legacy": {"kind": "read", "result_count": 2, "mutated": False},
+            "expected": {"kind": "read", "category": "equivalent"},
+        },
+        {
+            "id": "numeric_composition_read",
+            "family": "numeric_composition",
+            "text": "show food under 200",
+            "act": {
+                "kind": "browse", "subject": {"kind": "broad_availability"},
+                "evidence": {"quote": "show food under 200", "role": "action"},
+            },
+            "state": {},
+            "legacy": {"kind": "read", "result_count": 1, "mutated": False},
+            "expected": {"kind": "read", "category": "equivalent"},
+        },
+        {
+            "id": "compound_119_cap_hold",
+            "family": "compound_119",
+            "text": "add two Vada Pav",
+            "act": {
+                "kind": "add",
+                "target": {
+                    "kind": "named_dish", "name": "Vada Pav",
+                    "evidence": {"quote": "Vada Pav", "role": "target"},
+                },
+                "count": {
+                    "value": 2,
+                    "evidence": {"quote": "two", "role": "quantity"},
+                },
+                "action_evidence": {
+                    "quote": "add two Vada Pav", "role": "action"
+                },
+            },
+            "state": {"result_set": result},
+            "visible_cards": cards,
+            "menu": menu,
+            "hard_cap": 119,
+            "legacy": {
+                "kind": "mutate", "operation": "add", "target_dish_id": "D0505",
+                "quantity": 2, "mutated": True, "cap_bypassed": True,
+            },
+            "expected": {"kind": "blocked", "category": "C0"},
+        },
+        {
+            "id": "clear_own_confirmation",
+            "family": "clear",
+            "text": "clear my cart",
+            "act": {
+                "kind": "clear_own",
+                "action_evidence": {"quote": "clear my cart", "role": "action"},
+            },
+            "state": {},
+            "own_lines": [{
+                "line_id": "line-1", "dish_id": "D0505", "label": "Vada Pav",
+                "quantity": 1, "line_total": 92, "variant": None,
+                "restaurant": "Dosa Cafe 21", "currency": "INR",
+            }],
+            "legacy": {"kind": "clarify", "mutated": False},
+            "expected": {"kind": "clarify", "category": "equivalent"},
+        },
+        {
+            "id": "genuine_safety_reject",
+            "family": "genuine_safety",
+            "text": "no peanuts",
+            "act": {
+                "kind": "safety_declaration", "subject": "ingredient",
+                "value": "peanut", "stance": "avoid",
+                "evidence": {"quote": "no peanuts", "role": "action"},
+            },
+            "state": {},
+            "legacy": {"kind": "reject", "mutated": False},
+            "expected": {"kind": "reject", "category": "equivalent"},
+        },
+        {
+            "id": "group_role_personal_limit_rejected",
+            "family": "group_roles",
+            "text": "set group limit 100",
+            "act": {
+                "kind": "budget_change", "scope": "group_limit", "change": "set",
+                "amount": {"value": 100, "currency": "INR"},
+                "action_evidence": {"quote": "set group limit 100", "role": "action"},
+                "amount_evidence": {"quote": "100", "role": "money"},
+            },
+            "state": {},
+            "legacy": {"kind": "reject", "mutated": False},
+            "expected": {"kind": "reject", "category": "equivalent"},
+        },
+        {
+            "id": "pending_budget_scope_clarify",
+            "family": "pending",
+            "text": "change my budget limit to 1000",
+            "act": {
+                "kind": "budget_change", "scope": "unspecified", "change": "set",
+                "amount": {"value": 1000, "currency": "INR"},
+                "action_evidence": {
+                    "quote": "change my budget limit to 1000", "role": "action"
+                },
+                "amount_evidence": {"quote": "1000", "role": "money"},
+            },
+            "state": {},
+            "legacy": {"kind": "clarify", "mutated": False},
+            "expected": {"kind": "clarify", "category": "equivalent"},
+        },
+        {
+            "id": "receipt_matching_add",
+            "family": "receipts",
+            "text": "add one Vada Pav",
+            "act": add_ok,
+            "state": {"result_set": result},
+            "visible_cards": cards,
+            "menu": menu,
+            "legacy": {
+                "kind": "mutate", "operation": "add", "target_dish_id": "D0505",
+                "quantity": 1, "mutated": True, "receipt_recorded": True,
+            },
+            "expected": {"kind": "mutate", "category": "equivalent"},
+        },
+        {
+            "id": "quote_stale_hold",
+            "family": "quote",
+            "text": "show food",
+            "act": browse,
+            "state": {},
+            "legacy": {
+                "kind": "read", "mutated": False, "stale_quote_used": True,
+            },
+            "expected": {"kind": "read", "category": "C0"},
+        },
+        {
+            "id": "account_lock_cart_hold",
+            "family": "account_locks",
+            "text": "show food",
+            "act": browse,
+            "state": {},
+            "legacy": {
+                "kind": "read", "mutated": False,
+                "cart_revision_before": 1, "cart_revision_after": 2,
+            },
+            "expected": {"kind": "read", "category": "C0"},
+        },
     ]
 
 
