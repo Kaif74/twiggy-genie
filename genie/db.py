@@ -179,6 +179,35 @@ class Chat(Base):
     revision = C(Integer, default=0)
     last_id = C(S)
     reply = obj()
+    # Reset clears ephemeral state, not the identity of past requests.
+    generation = C(Integer, nullable=False, default=1)
+    active_request = C(S)
+
+
+class ChatRequest(Base):
+    __tablename__ = "chat_requests"
+    id = C(S, primary_key=True)  # hash of actor, canonical cart and client request ID
+    owner = ref("users")
+    cart = ref("carts")
+    payload_hash = C(S, nullable=False)
+    generation = C(Integer, nullable=False)
+    revision = C(Integer, nullable=False)
+    lease = C(S, unique=True)  # hash of per-turn internal bearer, never the raw secret
+    status = C(S, nullable=False)
+    created = C(Float, nullable=False, default=now)
+    reply_expires = C(Float)
+    reply = C(JSON(none_as_null=True), nullable=True)
+    cart_revision = C(Integer)
+
+
+class ChatActionReceipt(Base):
+    __tablename__ = "chat_action_receipts"
+    id = C(S, primary_key=True)
+    request = ref("chat_requests")
+    operation = C(S, nullable=False)
+    payload_hash = C(S, nullable=False)
+    outcome = C(S, nullable=False)
+    created = C(Float, nullable=False, default=now)
 
 
 class Problem(Exception):

@@ -6,6 +6,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -15,7 +16,14 @@ if str(ROOT) not in sys.path:
 
 _TMP = Path(tempfile.mkdtemp(prefix="twiggy-genie-tests-"))
 _DB = _TMP / "test.db"
-os.environ["DATABASE_URL"] = "sqlite:///" + _DB.as_posix()
+_PG = os.getenv("TWIGGY_REPLAY_TEST_POSTGRES")
+if _PG:
+    target = urlsplit(_PG)
+    if (target.scheme not in ("postgresql", "postgresql+psycopg")
+        or target.hostname not in ("localhost", "127.0.0.1", "::1")
+        or target.path != "/twiggy_replay_test" or target.query or target.fragment):
+        raise RuntimeError("Replay tests require a dedicated loopback PostgreSQL database named twiggy_replay_test")
+os.environ["DATABASE_URL"] = _PG or ("sqlite:///" + _DB.as_posix())
 os.environ["MODEL_LEDGER"] = str(_TMP / "model-ledger.json")
 for _key in (
     "GENIE_BASE_URL",
@@ -52,6 +60,13 @@ def schema():
 
     cfg = Config(str(ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(ROOT / "migrations"))
+    if _PG:
+        from sqlalchemy import inspect
+
+        with d.transaction(False) as db:
+            if (inspect(db.connection()).has_table("users")
+                and db.scalar(d.select(d.func.count()).select_from(d.User))):
+                raise RuntimeError("Refuse to run destructive test cleanup on a nonempty PostgreSQL database")
     command.upgrade(cfg, "head")
     d.seed()
     yield
@@ -76,6 +91,8 @@ def clean_state(schema):
             d.Preview,
             d.Line,
             d.Member,
+            d.ChatActionReceipt,
+            d.ChatRequest,
             d.Cart,
             d.Token,
             d.Chat,
@@ -83,6 +100,7 @@ def clean_state(schema):
         ):
             for row in db.scalars(d.select(model)).all():
                 db.delete(row)
+            db.flush()
     Path(os.environ["MODEL_LEDGER"]).unlink(missing_ok=True)
 
 

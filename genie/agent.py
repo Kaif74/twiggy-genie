@@ -15,6 +15,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import select
 
+from . import chat_replay as replay
 from . import db as d
 from . import replies
 from .browse import (
@@ -160,6 +161,8 @@ class Turn:
         notify,
         live,
         evaluation=False,
+        raw=None,
+        admission=None,
     ):
         self.client, self.user, self.text, self.mem = client, user, text, memory
         self.s = text.lower().strip(" \n.!?,")
@@ -169,6 +172,7 @@ class Turn:
         self.usage = {}
         self.live = live
         self.evaluation = evaluation
+        self.raw, self.admission = raw, admission
         self.reply_search = False
         self.scope = {"cart_id": cart_id} if cart_id else {}
 
@@ -190,6 +194,16 @@ class Turn:
             await self.notify({"tool": row})
         return data
 
+    def direct_write(self, operation, args, callback):
+        """Fence in-process chat writes under the same receipt contract as MCP."""
+        with d.transaction() as db:
+            actor = d.identify(db, self.raw)
+            record = replay.guard(db, actor, self.admission.lease, raw=self.raw)
+            marker = replay.before_action(db, record, operation, args)
+            value = callback(db, actor)
+            replay.after_action(db, record, operation, marker)
+            return value
+
     def restriction_clarification(self):
         names = self.mem.get("unverified_restrictions", [])
         if names:
@@ -210,11 +224,13 @@ class Turn:
         # Write member declarations before discovery even if no compatible meal
         # is found. Existing approvals must not outlive a new restriction.
         try:
-            with d.transaction() as db:
-                declare_chat_allergens(
-                    db, self.user, self.cart_id, known,
-                    unresolved=bool(unknown),
-                )
+            self.direct_write(
+                "declare_food_restrictions",
+                {"allergens": known, "unresolved": bool(unknown)},
+                lambda db, actor: declare_chat_allergens(
+                    db, actor, self.cart_id, known, unresolved=bool(unknown)
+                ),
+            )
         except d.Problem as problem:
             return result(str(problem), "blocked")
         self.mem["rules"] = combine(self.mem.get("rules", {}), {"allergens": known})
@@ -236,8 +252,13 @@ class Turn:
             # This explicit correction is distinct from reset, and cannot
             # clear known/allergens from cart rules or saved preferences.
             try:
-                with d.transaction() as db:
-                    clear_unverified_food_restriction(db, self.user, self.cart_id)
+                self.direct_write(
+                    "clear_unverified_restriction",
+                    {},
+                    lambda db, actor: clear_unverified_food_restriction(
+                        db, actor, self.cart_id
+                    ),
+                )
             except d.Problem as problem:
                 return result(str(problem), "blocked")
             self.mem.pop("unverified_restrictions", None)
@@ -285,8 +306,11 @@ class Turn:
                 order=receipt,
             )
         if s.startswith(("remember ", "forget ", "disable memory")):
-            with d.transaction() as db:
-                u = db.get(d.User, self.user.id)
+            def save_preferences(db, actor):
+                u = db.scalar(
+                    select(d.User).where(d.User.id == actor.id).with_for_update()
+                    .execution_options(populate_existing=True)
+                )
                 prefs = {**u.preferences}
                 if s.startswith(("forget", "disable")):
                     prefs = {"enabled": False}
@@ -312,9 +336,10 @@ class Turn:
                             )
                         prefs["cuisine"] = match
                 u.preferences = prefs
-            return result(
-                "Preferences updated. You can change these in your profile.", "memory"
-            )
+                return result(
+                    "Preferences updated. You can change these in your profile.", "memory"
+                )
+            return self.direct_write("preferences", {"command": self.text}, save_preferences)
         if m := re.fullmatch(
             r"(?:set|raise|change)(?: my| the)? (?P<group>group )?"
             r"(?:limit|budget)(?: to)? ₹?(?P<limit>\d{1,6})",
@@ -1097,28 +1122,26 @@ async def conversation(
     notify=None,
     live=False,
     evaluation=False,
+    admission=None,
 ):
-    key = d.digest(user.id + "|" + str(cart_id))
-    with d.transaction() as db:
-        db.scalar(select(d.User).where(d.User.id == user.id).with_for_update())
-        chat = db.get(d.Chat, key)
-        if not chat:
-            chat = d.Chat(id=key, owner=user.id, state={}, busy=0, revision=0)
-            db.add(chat)
-        if chat.last_id == request_id:
-            return chat.reply
-        if chat.busy > d.now():
-            raise d.Problem("BUSY", "Finish the previous message first.")
-        chat.busy = d.now() + 90
-        chat.revision += 1
-        revision = chat.revision
-        memory = dict(chat.state)
-    reply = None
+    if admission is None:
+        admission = replay.reserve(raw, user, text, request_id, cart_id)
+    if isinstance(admission, d.Problem):
+        raise admission
+    if isinstance(admission, dict):
+        return admission
+    # Alias the personal cart exactly as the original agent expects, but the
+    # ledger, generation and server-side fence use its canonical identifier.
+    cart_id = None if admission.cart == user.id else admission.cart
+    memory = admission.memory
     try:
         async with (
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app) if app else None,
-                headers={"Authorization": "Bearer " + raw},
+                headers={
+                    "Authorization": "Bearer " + raw,
+                    replay.HEADER: admission.lease,
+                },
                 timeout=25,
             ) as http,
             streamable_http_client(base + "/mcp", http_client=http) as (
@@ -1139,21 +1162,32 @@ async def conversation(
                 notify,
                 live,
                 evaluation,
+                raw=raw,
+                admission=admission,
             )
             reply = await turn.run()
-        return reply
-    finally:
-        with d.transaction() as db:
-            chat = db.scalar(select(d.Chat).where(d.Chat.id == key).with_for_update())
-            if revision == chat.revision:
-                chat.busy = 0
-                if reply:
-                    chat.state = memory
-                    chat.last_id = request_id
-                    chat.reply = reply
+    except BaseException as exc:
+        # CancelledError intentionally included. A hard process death is
+        # recovered from the durable reservation/receipts at lease expiry.
+        settled = replay.complete(admission, memory, None, raw)
+        if not settled and isinstance(exc, Exception):
+            # The SDK may wrap a domain error in an ExceptionGroup. The
+            # durable fence, rather than the wrapper's shape, determines
+            # whether this is a superseded request or ordinary recovery.
+            raise d.Problem("CHAT_STALE", "This chat request is no longer active. Review current state.") from exc
+        raise
+    if not replay.complete(admission, memory, reply, raw):
+        raise d.Problem("CHAT_STALE", "This chat request is no longer active. Review current state.")
+    return reply
 
 
-async def stream(app, raw, user, text, request_id, cart_id):
+async def emit_text(reply, queue):
+    for word in reply["text"].split(" "):
+        await queue.put({"delta": word + " "})
+        await asyncio.sleep(0.018)
+
+
+async def stream(app, raw, user, text, request_id, cart_id, admission=None):
     queue = asyncio.Queue()
 
     async def produce():
@@ -1166,11 +1200,11 @@ async def stream(app, raw, user, text, request_id, cart_id):
                 cart_id,
                 app=app,
                 notify=queue.put,
+                admission=admission,
                 live=bool(os.getenv("GENIE_MODEL") or os.getenv("DEEPSEEK_API_KEY")),
             )
-            for word in reply["text"].split(" "):
-                await queue.put({"delta": word + " "})
-                await asyncio.sleep(0.018)
+            replay.delivery(raw, user, request_id, cart_id)
+            await emit_text(reply, queue)
             await queue.put({"done": reply})
         except Exception as e:
             log.exception("Chat request failed")
@@ -1178,7 +1212,8 @@ async def stream(app, raw, user, text, request_id, cart_id):
                 {
                     "error": str(e)
                     if isinstance(e, d.Problem)
-                    else "I couldn’t finish. Check your cart before retrying."
+                    else "I couldn’t finish. Check your cart before retrying.",
+                    "code": e.body["code"] if isinstance(e, d.Problem) else "CHAT_RECOVERY_REQUIRED",
                 }
             )
         finally:
@@ -1187,7 +1222,22 @@ async def stream(app, raw, user, text, request_id, cart_id):
     task = asyncio.create_task(produce())
     try:
         while (entry := await queue.get()) is not None:
+            if "done" in entry:
+                # Graph completion can precede animated text by several
+                # seconds. Do not send old cards after a newer reset/turn.
+                try:
+                    entry.update(replay.delivery(raw, user, request_id, cart_id))
+                except d.Problem as problem:
+                    entry = {"error": str(problem), "code": problem.body["code"]}
             yield json.dumps(entry) + "\n"
     finally:
         if not task.done():
             task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            if isinstance(admission, replay.Admission):
+                # If the stream was cancelled before produce entered
+                # conversation(), clear only that exact reservation.
+                replay.complete(admission, admission.memory, None, raw)

@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import chat_replay as replay
 from . import commerce as co
 from . import db as d
 from .catalog import Diet, Profile, Restrictions, Strict, catalogue
@@ -117,6 +118,7 @@ async def security(req, call_next):
     ):
         return JSONResponse({"message": "Check origin."}, 403)
     ctx = None
+    lease_ctx = None
     try:
         if path in ("/api/auth/login", "/api/auth/signup", "/api/eval/token"):
             throttle(
@@ -150,6 +152,7 @@ async def security(req, call_next):
                 raise d.Problem("UNAUTHORIZED", "Bearer token required.", 401)
             person(req, False)
             ctx = bearer.set(token(req))
+            lease_ctx = replay.lease_header.set(req.headers.get(replay.HEADER, ""))
         resp = await call_next(req)
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
@@ -162,6 +165,8 @@ async def security(req, call_next):
     finally:
         if ctx is not None:
             bearer.reset(ctx)
+        if lease_ctx is not None:
+            replay.lease_header.reset(lease_ctx)
 
 
 @app.get("/api/health")
@@ -301,6 +306,16 @@ class Account(Strict):
 def update(body: Account, req: Request):
     with d.transaction() as db:
         actor = d.identify(db, token(req), True)
+        # Match commerce and fenced chat writes: cart locks before user
+        # locks, deterministic order for multi-cart profile invalidation.
+        carts = []
+        if body.profile:
+            carts = list(db.scalars(
+                select(d.Cart).where(
+                    (d.Cart.owner == actor.id)
+                    | d.Cart.id.in_(select(d.Member.cart).where(d.Member.user == actor.id))
+                ).order_by(d.Cart.id).with_for_update()
+            ))
         u = db.scalar(
             select(d.User)
             .where(d.User.id == actor.id)
@@ -312,18 +327,6 @@ def update(body: Account, req: Request):
         if body.profile:
             u.profile = body.profile.model_dump()
             u.version += 1
-            carts = list(
-                db.scalars(
-                    select(d.Cart)
-                    .where(
-                        (d.Cart.owner == u.id)
-                        | d.Cart.id.in_(
-                            select(d.Member.cart).where(d.Member.user == u.id)
-                        )
-                    )
-                    .with_for_update()
-                )
-            )
             for c in carts:
                 c.extra = None
                 co.invalidate(db, c)
@@ -561,14 +564,9 @@ class Message(Target):
 
 @app.post("/api/chat/reset")
 def reset(req: Request, body: Target):
-    u = person(req)
     with d.transaction() as db:
-        key = d.digest(u.id + "|" + str(body.cart_id))
-        chat = db.scalar(select(d.Chat).where(d.Chat.id == key).with_for_update())
-        if chat and chat.busy > d.now():
-            raise d.Problem("BUSY", "Wait for the previous reply.")
-        if chat:
-            db.delete(chat)
+        u = d.identify(db, token(req), True)
+        replay.reset(db, u, body.cart_id, token(req))
     return {"ok": True}
 
 
@@ -578,8 +576,14 @@ async def chat(req: Request, body: Message):
 
     u = person(req)
     throttle(("chat", u.id), 30)
+    admission = replay.reserve(token(req), u, body.text, body.request_id, body.cart_id)
+    if isinstance(admission, d.Problem):
+        raise admission
     return StreamingResponse(
-        stream(app, token(req), u, body.text, body.request_id, body.cart_id),
+        stream(
+            app, token(req), u, body.text, body.request_id, body.cart_id,
+            admission=admission,
+        ),
         media_type="application/x-ndjson",
         headers={"X-Accel-Buffering": "no"},
     )

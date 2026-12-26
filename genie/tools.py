@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import chat_replay as replay
 from .catalog import Diet, Restrictions, catalogue
 from .commerce import NeedsBudget, cart, change, place, preview, track
 from .db import Problem, identify, transaction
@@ -150,17 +151,36 @@ class Receipt(Result):
 
 
 def execute(raw, fn, args, web=False):
+    lease = replay.lease_header.get()
+    mutation = fn in (change, preview, place) or (fn is track and args.get("cancel"))
+
+    def begin(db):
+        u = identify(db, raw, web)
+        if not lease:
+            return u, None, None
+        record = replay.guard(db, u, lease, fn, args, raw=raw)
+        marker = replay.before_action(db, record, fn.__name__, args) if mutation else None
+        return u, record, marker
+
+    def finish(db, record, marker, result):
+        if marker:
+            replay.after_action(db, record, fn.__name__, marker, result.get("code") or "OK")
+        return result
+
     try:
         try:
-            with transaction(fn is not catalogue) as db:
-                u = identify(db, raw, web)
+            with transaction(fn is not catalogue or bool(lease)) as db:
+                u, record, marker = begin(db)
                 result = fn(db, u, **args)
-                return {"ok": True, **result}
+                return finish(db, record, marker, {"ok": True, **result})
         except ValueError as error:
             raise Problem("INVALID", str(error) or "Check the request.", 422) from error
     except NeedsBudget as e:
+        # The tentative cart edit rolled back. Challenge creation must perform
+        # the same generation/lease check and atomic receipt as a successful edit.
         with transaction() as db:
-            return e.record(db, identify(db, raw, web))
+            u, record, marker = begin(db)
+            return finish(db, record, marker, e.record(db, u))
 
 
 def call(cls, fn, **args):
