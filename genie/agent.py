@@ -1861,6 +1861,23 @@ class Turn:
         previous_reply = self.mem.pop("reply_context", None)
         if previous_epoch is not None and not self.personalization_current(previous_epoch):
             previous_reply = None
+        shadow_snapshot = None
+        if os.getenv("GENIE_TURN_OBSERVER", "legacy").strip().lower() == "shadow":
+            try:
+                from . import turn_integration
+                shadow_snapshot = turn_integration.build_admitted_snapshot(
+                    actor=self.user.id,
+                    cart=self.admission.cart,
+                    scope_key=self.admission.key,
+                    generation=self.admission.generation,
+                    chat_revision=self.admission.revision,
+                    cart_revision=getattr(self.admission, "cart_revision", 0),
+                    now=d.now(),
+                    memory=self.mem,
+                    request_digest=self.admission.request,
+                )
+            except Exception:  # noqa: BLE001 - observer errors never alter primary
+                shadow_snapshot = None
         graph = StateGraph(Flow)
         graph.add_node("route", self.route)
         graph.add_edge(START, "route")
@@ -1938,6 +1955,14 @@ class Turn:
             self.mem["reply_personalization_epoch"] = self.personalization_epoch
         else:
             self.mem.pop("reply_personalization_epoch", None)
+        if shadow_snapshot is not None:
+            try:
+                from . import turn_integration
+                await turn_integration.observe_shadow_nonblocking(
+                    shadow_snapshot, self.text,
+                )
+            except Exception:  # noqa: BLE001 - observer errors never alter primary
+                log.debug("Shadow observer skipped after an error.")
         return {**answer, "trace": self.trace, "usage": self.usage}
 
 

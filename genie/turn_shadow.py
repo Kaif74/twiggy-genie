@@ -329,9 +329,9 @@ def _safe_int(value, *, low, high):
 
 def _hash_id(value) -> str:
     if type(value) is not str or not value:
-        return "fixture_unknown"
+        return "obs_unknown"
     digest = hashlib.sha256(value.encode("utf8")).hexdigest()[:16]
-    return "fixture_" + digest
+    return "obs_" + digest
 
 
 def _safe_enum(value, allowed, default):

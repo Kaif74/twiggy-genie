@@ -488,6 +488,11 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "dataclasses", "genie.turn_context", "genie.state_resolver",
         },
         "turn_shadow.py": base_allowed | {"genie.turn_compiler"},
+        "turn_integration.py": base_allowed | {
+            "asyncio", "os", "threading", "genie.turn_context",
+            "genie.state_resolver", "genie.turn_compiler", "genie.turn_shadow",
+            "genie.turn_interpreter",
+        },
     }
     for name, allowed in allowed_by_module.items():
         tree = ast.parse((ROOT / "genie" / name).read_text("utf8"))
@@ -511,6 +516,8 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         source = path.read_text("utf8")
         for module in (
             "turn_types", "turn_interpreter", "turn_context",
-            "state_resolver", "turn_compiler", "turn_shadow",
+            "state_resolver", "turn_compiler", "turn_shadow", "turn_integration",
         ):
+            if path.name == "agent.py" and module == "turn_integration":
+                continue
             assert module not in source

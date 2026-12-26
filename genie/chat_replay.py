@@ -48,6 +48,7 @@ class Admission:
     memory: dict
     view_id: str | None = None
     selection: dict | None = None
+    cart_revision: int = 0
 
 
 def hash_object(value):
@@ -309,7 +310,7 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
         )
         return Admission(
             user.id, c.id, key, rid, chat.revision, chat.generation,
-            raw_lease, dict(chat.state), view_id, selection,
+            raw_lease, dict(chat.state), view_id, selection, c.revision,
         )
 
 

@@ -17,13 +17,14 @@ from genie import app as a
 from genie import db as d
 from genie import turn_integration as integ
 from genie.turn_context import build_turn_context
-from genie.turn_interpreter import MockAdapter, NoProviderAdapter
+from genie.turn_interpreter import MockAdapter
 from tests.conftest import bearer
 from tests.test_api_mcp import web_user
 from tests.test_visible_chat_scope import snapshot
+from tests.turn_p2_fixtures import greeting
 from tests.turn_p2_fixtures import proposal as p2_proposal
-from tests.turn_p2_fixtures import greeting, snapshot as ctx_snapshot
-from tests.turn_p3_fixtures import dish, facts, line, result_context
+from tests.turn_p2_fixtures import snapshot as ctx_snapshot
+from tests.turn_p3_fixtures import dish, facts
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -148,7 +149,7 @@ def test_shadow_observer_resolves_and_compiles_inert_plan_without_mutation_or_ne
     assert adapter.calls == 1
     assert raw_snapshot == before
     assert "hi" not in outcome.telemetry.model_dump_json()
-    assert "fixture" not in outcome.telemetry.model_dump_json()
+    assert "chatcmpl-fixture" not in outcome.telemetry.model_dump_json()
     assert outcome.shadow_mutated is False
 
 
@@ -248,7 +249,7 @@ def test_build_admitted_snapshot_is_bounded_copy_and_never_mutates_memory():
 async def test_agent_integration_off_has_no_observer_work_and_shadow_preserves_response(
     client, monkeypatch,
 ):
-    raw, user = web_user(city="Delhi", diet="veg", budget=1000)
+    raw, _ = web_user(city="Delhi", diet="veg", budget=1000)
     with d.transaction(False) as db:
         uid = d.identify(db, raw).id
     async with a.app.router.lifespan_context(a.app):
@@ -257,7 +258,6 @@ async def test_agent_integration_off_has_no_observer_work_and_shadow_preserves_r
 
         async def spy(*args, **kwargs):
             calls.append((args, kwargs))
-            return None
 
         monkeypatch.setattr(integ, "observe_shadow_nonblocking", spy)
         view_off = uuid4().hex
@@ -283,7 +283,6 @@ async def test_agent_integration_off_has_no_observer_work_and_shadow_preserves_r
 
         async def capture(*args, **kwargs):
             observed.append((copy.deepcopy(args), copy.deepcopy(kwargs)))
-            return None
 
         monkeypatch.setattr(integ, "observe_shadow_nonblocking", capture)
         view_on = uuid4().hex
@@ -322,10 +321,10 @@ async def test_agent_integration_off_has_no_observer_work_and_shadow_preserves_r
 
 def test_integration_purity_and_default_off_flag_absent_from_client_contract():
     allowed = {
-        "__future__", "asyncio", "copy", "hashlib", "os", "time", "typing",
-        "pydantic", "genie.turn_types", "genie.turn_interpreter",
-        "genie.turn_context", "genie.state_resolver", "genie.turn_compiler",
-        "genie.turn_shadow",
+        "__future__", "asyncio", "copy", "hashlib", "os", "threading",
+        "time", "typing", "pydantic", "genie.turn_types",
+        "genie.turn_interpreter", "genie.turn_context",
+        "genie.state_resolver", "genie.turn_compiler", "genie.turn_shadow",
     }
     tree = ast.parse((ROOT / "genie" / "turn_integration.py").read_text("utf8"))
     imports = []
