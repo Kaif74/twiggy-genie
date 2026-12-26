@@ -1751,6 +1751,10 @@ function App() {
           {modal === "browse" && (
             <BrowseMenus
               user={user}
+              cartId={group || user.id}
+              revision={cart?.cart_id === (group || user.id) ? cart.revision : undefined}
+              shared={!!group && shared}
+              refreshCart={refresh}
               search={search}
               setSearch={Q}
               pick={pick}
@@ -1774,12 +1778,20 @@ type RestaurantMatch = {
 
 function BrowseMenus({
   user,
+  cartId,
+  revision,
+  shared,
+  refreshCart,
   search,
   setSearch,
   pick,
   disabled,
 }: {
   user: User;
+  cartId: string;
+  revision?: number;
+  shared: boolean;
+  refreshCart: () => void;
   search: string;
   setSearch: (query: string) => void;
   pick: (id: string) => void;
@@ -1789,18 +1801,25 @@ function BrowseMenus({
   const [result, setResult] = useState<{
     user: User;
     query: string;
+    scope: string;
     retry: number;
     state: "loading" | "ready" | "unavailable";
     restaurants: RestaurantMatch[];
+    message?: string;
   }>();
+  const scope = new URLSearchParams({
+    cart_id: cartId,
+    shared: String(shared),
+    ...(revision === undefined ? {} : { expected_revision: String(revision) }),
+  }).toString();
   useEffect(() => {
     let current = true;
-    const identity = { user, query: search, retry };
+    const identity = { user, query: search, scope, retry };
     setResult({ ...identity, state: "loading", restaurants: [] });
     const timer = setTimeout(async () => {
       try {
         const data = await api(
-          "restaurants?query=" + encodeURIComponent(search),
+          "restaurants?" + scope + "&query=" + encodeURIComponent(search),
         );
         if (!Array.isArray(data?.restaurants)) throw Error("Invalid search response.");
         if (current)
@@ -1809,19 +1828,25 @@ function BrowseMenus({
             state: "ready",
             restaurants: data.restaurants,
           });
-      } catch {
+      } catch (err) {
         if (current)
-          setResult({ ...identity, state: "unavailable", restaurants: [] });
+          setResult({
+            ...identity,
+            state: "unavailable",
+            restaurants: [],
+            message: err instanceof ApiError && err.code === "UNVERIFIED_ALLERGEN"
+              ? err.message : undefined,
+          });
       }
     }, 180);
     return () => {
       current = false;
       clearTimeout(timer);
     };
-  }, [user, search, retry]);
+  }, [user, search, scope, retry]);
   // Do not render results for a previous query, even during the debounce.
   const view =
-    result?.user === user && result.query === search && result.retry === retry
+    result?.user === user && result.query === search && result.scope === scope && result.retry === retry
       ? result
       : undefined;
   return (
@@ -1836,15 +1861,16 @@ function BrowseMenus({
         />
       </label>
       <p className="fine">
-        {user.profile.city} · {diets[user.profile.diet]} · Profile filters
-        applied
+        {cartId === user.id
+          ? user.profile.city + " · " + diets[user.profile.diet] + " · Cart and profile filters applied"
+          : "Group delivery location · Group cart and dietary filters applied"}
       </p>
       {!view || view.state === "loading" ? (
         <p role="status">Searching menus…</p>
       ) : view.state === "unavailable" ? (
         <div>
-          <p role="alert">Search unavailable.</p>
-          <button onClick={() => setRetry((n) => n + 1)}>Retry search</button>
+          <p role="alert">{view.message || "Search unavailable."}</p>
+          <button onClick={() => { refreshCart(); setRetry((n) => n + 1); }}>Retry search</button>
         </div>
       ) : (
         <>
@@ -1852,7 +1878,7 @@ function BrowseMenus({
             <p>No matching menus. Try another search.</p>
           )}
           {view.restaurants.map((r) => (
-            <MenuCard key={r.id} r={r} pick={pick} disabled={disabled} />
+            <MenuCard key={r.id} r={r} pick={pick} disabled={disabled} scope={scope} refreshCart={refreshCart} />
           ))}
         </>
       )}
@@ -1864,30 +1890,38 @@ function MenuCard({
   r,
   pick,
   disabled,
+  scope,
+  refreshCart,
 }: {
   r: RestaurantMatch;
   pick: (id: string) => void;
   disabled: boolean;
+  scope: string;
+  refreshCart: () => void;
 }) {
   const [items, set] = useState<Dish[]>([]);
   const [status, setStatus] = useState<
     "idle" | "loading" | "ready" | "unavailable"
   >("idle");
   const inFlight = useRef(false);
+  const [message, setMessage] = useState("");
   async function loadMenu() {
     if (inFlight.current || status === "ready") return;
     inFlight.current = true;
     setStatus("loading");
+    setMessage("");
     try {
-      const data = await api("restaurants/" + r.id + "/menu");
+      const data = await api("restaurants/" + r.id + "/menu?" + scope);
       set(
         data.dishes.filter((dish: Dish) =>
           r.matching_dish_ids.includes(dish.id),
         ),
       );
       setStatus("ready");
-    } catch {
+    } catch (err) {
       set([]);
+      if (err instanceof ApiError && err.code === "UNVERIFIED_ALLERGEN")
+        setMessage(err.message);
       setStatus("unavailable");
     } finally {
       inFlight.current = false;
@@ -1909,8 +1943,8 @@ function MenuCard({
       {status === "loading" && <p role="status">Loading menu…</p>}
       {status === "unavailable" && (
         <div>
-          <p role="alert">Menu unavailable</p>
-          <button onClick={loadMenu}>Retry menu</button>
+          <p role="alert">{message || "Menu unavailable"}</p>
+          <button onClick={() => { refreshCart(); void loadMenu(); }}>Retry menu</button>
         </div>
       )}
       {status === "ready" && !items.length && (

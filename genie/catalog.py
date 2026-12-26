@@ -159,15 +159,41 @@ def catalogue(
     offset=0,
     include_closed=False,
     query_scope: Literal["any", "dish"] = "any",
+    cart_id=None,
+    expected_revision=None,
+    quantity=1,
+    shared=False,
 ):
     p = user.profile
+    policy_rules = {}
+    if cart_id is not None:
+        from .policy import cart_read_policy
+
+        if type(quantity) is not int or not 1 <= quantity <= 100:
+            raise ValueError("Quantity must be between 1 and 100.")
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+            raise ValueError("Invalid cart revision.")
+        policy = cart_read_policy(db, user.id, cart_id, expected_revision, shared)
+        p = policy["profile"]
+        policy_rules = policy["rules"]
+        if city and city.lower().replace("bangalore", "bengaluru") != p["city"].lower():
+            raise Problem("CITY", "Outside the delivery city.")
+        # A hard cart cap cannot be relaxed by a wider browse filter. A saved
+        # profile budget is deliberately not a hard cap at catalogue time.
+        if (cap := policy_rules.get("max_total")) is not None:
+            unit_cap = cap // quantity
+            max_price = unit_cap if max_price is None else min(unit_cap, max_price)
+        if (eta_cap := policy_rules.get("max_eta")) is not None:
+            max_eta = eta_cap if max_eta is None else min(eta_cap, max_eta)
+    elif expected_revision is not None:
+        raise ValueError("Cart revision requires cart_id.")
     opened = open_ids(db)
     if restaurant_id and restaurant_id not in REST:
         raise Problem("NOT_FOUND", "Restaurant not found.", 404)
     if diet is not None and diet not in ("veg", "nonveg", "eggetarian", "jain"):
         raise ValueError("Unsupported diet")
     area = (city or p["city"]).lower().replace("bangalore", "bengaluru")
-    rules = {"diet": diet, "allergens": normalize(allergens or [])}
+    rules = combine(policy_rules, {"diet": diet, "allergens": normalize(allergens or [])})
     matches = {}
     for rid, r in REST.items():
         if restaurant_id and rid != restaurant_id:
@@ -190,7 +216,7 @@ def catalogue(
     terms = query.casefold().split()
     for did, d in DISH.items():
         r = matches.get(d["restaurant_id"])
-        if not r:
+        if not r or (cart_id is not None and not r["is_open"]):
             continue
         # A named restaurant can still have an empty filtered menu.
         if cuisine and cuisine.lower() not in r["cuisine"].lower():

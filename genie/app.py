@@ -348,6 +348,10 @@ def search(
     veg_only: bool = False,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Query(ge=0)] = None,
+    quantity: Annotated[int, Query(ge=1, le=100)] = 1,
+    shared: bool = False,
 ):
     args = locals().copy()
     args.pop("req")
@@ -366,6 +370,10 @@ def menu(
     min_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
     max_spice: Annotated[int | None, Query(ge=0, le=5)] = None,
     veg_only: bool = False,
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Query(ge=0)] = None,
+    quantity: Annotated[int, Query(ge=1, le=100)] = 1,
+    shared: bool = False,
 ):
     args = locals().copy()
     args.pop("req")

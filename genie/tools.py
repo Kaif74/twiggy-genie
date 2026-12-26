@@ -190,8 +190,12 @@ def search_restaurants(
     offset: Annotated[int, Field(ge=0)] = 0,
     include_closed: bool = False,
     query_scope: Literal["any", "dish"] = "any",
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Field(ge=0, strict=True)] = None,
+    quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
+    shared: bool = False,
 ) -> Search:
-    """Search by city, cuisine, dish, rating, dietary needs, price in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only."""
+    """Search by city, cuisine, dish, rating, dietary needs, price in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only. For cart recommendations include cart_id to enforce current cart policy, delivery location and quantity; shared=True for a shared dish."""
     return call(Search, catalogue, **locals())
 
 
@@ -208,8 +212,12 @@ def get_menu(
     max_spice: int | None = None,
     cuisine: str | None = None,
     query_scope: Literal["any", "dish"] = "any",
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Field(ge=0, strict=True)] = None,
+    quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
+    shared: bool = False,
 ) -> Menu:
-    """List compatible dishes for a restaurant ID, with price, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct."""
+    """List compatible dishes for a restaurant ID, with price, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct. For cart recommendations include cart_id and the latest revision; shared=True for shared dishes."""
     return call(Menu, catalogue, **locals())
 
 

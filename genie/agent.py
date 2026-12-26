@@ -39,6 +39,7 @@ from .intent import (
     requested_action,
     requested_allergens,
 )
+from .policy import group_browse_scope
 
 log = logging.getLogger(__name__)
 weather_cache = {}
@@ -572,6 +573,7 @@ class Turn:
         if not cart["ok"]:
             return result(cart["message"], "blocked")
         self.mem["host"] = cart["host"]
+        filters.update(cart_id=cart["cart_id"], expected_revision=cart["revision"], quantity=quantity)
 
         async def gather(query):
             if request.get("restaurant"):
@@ -584,7 +586,9 @@ class Turn:
                     "search_restaurants",
                     **{**filters, "query": query},
                 )
-                restaurants = found.get("restaurants", [])
+                if not found["ok"]:
+                    raise d.Problem(found["code"], found["message"])
+                restaurants = found["restaurants"]
             rows = []
             seen = set()
             for r in restaurants[:4]:
@@ -593,7 +597,9 @@ class Turn:
                     restaurant_id=r["id"],
                     **{**filters, "query": query},
                 )
-                if not menu["ok"] or not menu["restaurant"]["is_open"]:
+                if not menu["ok"]:
+                    raise d.Problem(menu["code"], menu["message"])
+                if not menu["restaurant"]["is_open"]:
                     continue
                 for dish in menu["dishes"]:
                     if effective_cap is not None and dish["price"] * quantity > effective_cap:
@@ -612,13 +618,18 @@ class Turn:
                     break
             return rows[:3]
 
-        rows = await gather(filters["query"])
         query = filters["query"]
-        # A different dish is allowed only in response to an explicit offer
-        # accepted by the customer. A failed refinement must keep its topic.
-        if not rows and query and (limit is not None or request.get("allow_other_dish")):
-            query = ""
+        try:
             rows = await gather(query)
+            # A different dish is allowed only in response to an explicit offer
+            # accepted by the customer. A failed refinement must keep its topic.
+            if not rows and query and (limit is not None or request.get("allow_other_dish")):
+                query = ""
+                rows = await gather(query)
+        except d.Problem as problem:
+            for key in ("options", "options_revision", "options_spend"):
+                self.mem.pop(key, None)
+            return result(str(problem), "blocked")
         previous = self.mem.get("last_search", {})
         frame = BrowseFrame(
             query=query,
@@ -640,7 +651,12 @@ class Turn:
                 "I still couldn’t find a matching option in your city under these restrictions. Would you like to change a filter?",
                 "no_match",
             )
-        sky = await weather(self.user.profile["city"])
+        sky = await weather(d.REST[rows[0]["restaurant_id"]]["city"])
+        latest = await self.tool("view_cart", **self.scope)
+        if not latest["ok"] or latest["closed"] or latest["revision"] != cart["revision"]:
+            for key in ("options", "options_revision", "options_spend"):
+                self.mem.pop(key, None)
+            return result(latest.get("message") or "The cart changed. Review it again.", "blocked")
         for entry in rows:
             entry["why"] = []
         self.mem.update(
@@ -664,6 +680,24 @@ class Turn:
         if requested_action(self.s) != "remove" and (clarification := self.restriction_clarification()):
             return clarification
         source = self.swap_answer[0]["text"] if self.swap_answer else self.text
+        # Natural-language discovery/selection is currently private by default.
+        # Do not promise a shared-compatible recommendation then lose sharing
+        # scope on a refinement or a later "add it"; the explicit group menu
+        # toggle and exact shared dish ID already have a typed shared flag.
+        if (
+            self.cart_id
+            and requested_action(source) != "remove"
+            and group_browse_scope(source) == "shared_or_uncertain"
+        ):
+            scoped = await self.tool("view_cart", **self.scope)
+            if not scoped["ok"]:
+                return result(scoped["message"], "blocked")
+            if scoped["group"]:
+                return result(
+                    "For shared dishes, open Group order, enable 'Use Add buttons for shared dishes', "
+                    "then Explore menus to see options filtered for the whole group.",
+                    "clarify",
+                )
         followup = None if self.swap_answer or self.quantity_followup else refinement_kind(source)
         try:
             if self.swap_answer:
@@ -878,12 +912,16 @@ class Turn:
             "max_price": rules.get("max_total"),
             "min_spice": 4 if ai.spice == "spicy" else None,
             "max_spice": 2 if ai.spice == "mild" else None,
+            "cart_id": cart["cart_id"],
+            "expected_revision": cart["revision"],
+            "quantity": ai.quantity,
         }
         restaurants = []
         target_id = None
         if ai.mode == "swap":
             old = d.DISH[line["dish_id"]]
             ai.quantity = line["quantity"]
+            filters.update(quantity=ai.quantity, shared=line["shared"])
             if "less spicy" in source.casefold():
                 if old["spice_level"] <= 0:
                     return result("No milder swap available. Your item is unchanged.", "no_match")
@@ -905,11 +943,6 @@ class Turn:
                         f"I couldn’t find a restaurant named {ai.restaurant}. Could you check the name or tell me a dish?",
                         "clarify",
                     )
-                if not target["is_open"]:
-                    return result(
-                        f"{target['name']} is closed right now. Should I look for another option?",
-                        "blocked",
-                    )
                 target_id = target["id"]
                 restaurants = [{"id": target_id}]
             else:
@@ -917,6 +950,8 @@ class Turn:
                     "search_restaurants",
                     **filters,
                 )
+                if not found["ok"]:
+                    return result(found["message"], "blocked")
                 restaurants = found["restaurants"]
         fav = set()
         if self.user.preferences.get("enabled", True):
@@ -938,7 +973,8 @@ class Turn:
                 "I don’t have a previous favourite yet. What should we try?", "clarify"
             )
         hour = datetime.now(timezone(timedelta(hours=5.5))).hour
-        sky = await weather(self.user.profile["city"])
+        sky = None
+        sky_loaded = False
         choices = []
         restaurants.sort(
             key=lambda r: (
@@ -953,8 +989,18 @@ class Turn:
                 restaurant_id=r["id"],
                 **filters,
             )
-            if not menu["ok"] or not menu["restaurant"]["is_open"]:
+            if not menu["ok"]:
+                return result(menu["message"], "blocked")
+            if not menu["restaurant"]["is_open"]:
+                if target_id:
+                    return result(
+                        f"{menu['restaurant']['name']} is closed right now. Should I look for another option?",
+                        "blocked",
+                    )
                 continue
+            if not sky_loaded:
+                sky = await weather(menu["restaurant"]["city"])
+                sky_loaded = True
             for dish in menu["dishes"]:
                 if ai.mode == "swap":
                     if dish["id"] == line["dish_id"]:
@@ -1012,6 +1058,9 @@ class Turn:
                 selected.append(x)
             if len(selected) == 3:
                 break
+        latest = await self.tool("view_cart", **self.scope)
+        if not latest["ok"] or latest["closed"] or latest["revision"] != cart["revision"]:
+            return result(latest.get("message") or "The cart changed. Review it again.", "blocked")
         self.mem.update(
             options=[x["id"] for x in selected],
             quantity=ai.quantity,
