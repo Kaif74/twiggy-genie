@@ -4,7 +4,7 @@
 - Schema version: `1`
 - Tool/function name: `propose_turn`
 - Canonical schema: [`turn-v1.schema.json`](./turn-v1.schema.json)
-- Canonical schema SHA-256: `7ef7805163e3e2a2aedbdc0d277df7372cd817fc2dfc0e99febcc290a351fe26`
+- Canonical schema SHA-256: `04e883430340b69c9c8beb815dc3f9449a6d31e69dacde60bc9c2f1f182b2e9e`
 - Fixture protocol: [`turn-v1.examples.json`](./turn-v1.examples.json) (`fixture_version: 1`)
 - Pure contract module: `genie/turn_types.py`
 - Pure decoder/interpreter adapter: `genie/turn_interpreter.py`
@@ -96,7 +96,18 @@ claiming `quantity`) are rejected by models, decoder and schema:
 | ReadHistory evidence | `ScopeEvidence` | `scope` or `action` |
 | Safety declaration/question/correction | `SafetyEvidence` | `subject`, `action`, `correction`, `negation` |
 | Pending answer evidence | `PendingAnswerEvidence` | `ack`, `scope`, `money`, `quantity`, `target`, `subject`, `action`, `correction`, `negation` |
-| Clear patches (any slot) | `Evidence` plus slot validator | bounded slot-specific correction/negation family |
+| Money clear | `ClearMoney / MoneyClearEvidence` | `money`, `correction`, `negation`, `action` |
+| Subject, venue, diet, cuisine clear | `ClearSubject / SubjectClearEvidence` | `subject`, `target`, `correction`, `negation`, `action` |
+| Quantity clear | `ClearQuantity / QuantityClearEvidence` | `quantity`, `correction`, `negation`, `action` |
+| Duration clear | `ClearDuration / DurationClearEvidence` | `time`, `correction`, `negation`, `action` |
+| Rating, dish rating, restaurant rating clear | `ClearRating / RatingClearEvidence` | `rating`, `correction`, `negation`, `action` |
+| Ranking clear | `ClearRanking / RankingClearEvidence` | `subject`, `rating`, `scope`, `correction`, `negation`, `action` |
+| Spice clear | `ClearSpice / SpiceClearEvidence` | `subject`, `quantity`, `correction`, `negation`, `action` |
+
+Each specialized Clear is a member of its slot's emitted tagged union, so the
+published schema rejects the same wrong role as the decoder; generic Clear
+is a base type only, not a wire branch. Field role validity is still not
+semantic grounding or permission.
 
 Evidence bounds remain: `quote` 1–160 non-blank characters with no NUL,
 control characters or surrogates; optional 0-based `occurrence` up to 1000.
@@ -172,7 +183,16 @@ The single `rating` slot is retained as a bounded legacy single-subject shorthan
 independent `dish_rating` and `restaurant_rating` slots preserve both legacy
 bounds without collapsing one into the other. `LegacyBrowseResidual` is typed,
 strict and bounded (no arbitrary dictionary/grammar) for lossless projection of
-remaining legacy read-state fields; it is not executable authority.
+remaining legacy read-state fields; it is not executable authority. It is a
+canonical **server-side** snapshot only. Before the injected adapter is called,
+a validated defensive projection replaces the entire `browse.legacy` with
+`None`; it never sends residual IDs, history-mode metadata, raw legacy
+venues/exclusions or other residual fields. The original canonical state remains
+unchanged, including zero ETA and independent filter slots. All residual text
+(including every venue) is validated before projection; malformed input is not
+silently erased to make it acceptable. P2/P5 must retain canonical BrowseTask
+state independently and construct any future provider view from approved
+presentation fields only. No provider transport is added here.
 
 ### Typed domains
 
@@ -203,7 +223,7 @@ remaining legacy read-state fields; it is not executable authority.
 
 `MinimalTurnContext` is a bounded, presentation-only snapshot supplied by the
 server; it is never persisted or model-authored. The adapter receives a freshly
-validated defensive copy; invalid/corrupted instances with extra nested fields or
+validated defensive projection with the server-only legacy residual removed; invalid/corrupted instances with extra nested fields or
 duplicate aliases are rejected as `invalid_input` before any adapter call, and an
 adapter cannot mutate the caller's original collections.
 
@@ -232,11 +252,16 @@ mappings/instances cannot carry duplicate keys (that ambiguity is structurally
 absent) and are still checked for the same size, depth, finite-number,
 integer-range, JSON-compatible shape/cycle and model-invalidation rules. Typed
 instances (including `model_construct`/`model_copy` results) are never trusted by
-class identity and are fully revalidated.
+class identity and are fully revalidated. Typed conversion tracks active-path
+cycles and bounds container depth and total visits before serialization or
+copying; repeated acyclic values remain valid. Raw and parsed keys/strings,
+including ignored envelope metadata, reject unpaired Unicode surrogates.
+Valid Hindi text and supplementary characters such as emoji remain accepted.
 
 Envelope rules: exactly one assistant choice (`role="assistant"`, `index` absent
 or 0), known consistent `finish_reason` (`tool_calls`, `content_filter`, `length`),
-only absent/`null`/empty-string content in a tool-call response, no refusal, one
+only absent/`null`/empty-string content in a tool-call response, no refusal, no
+non-null legacy `function_call` (including empty string), one
 `function` tool call named exactly `propose_turn`, with string or mapping
 arguments. `content_filter` maps to `refusal`; `length` to `truncated_output`;
 other unknown/inconsistent/role-mismatched/non-string nonempty content envelopes
@@ -261,7 +286,7 @@ Failure messages are fixed safe strings; raw provider bodies, exception messages
 and hostile utterance/evidence text are never echoed. A malformed typed failure
 object (unknown code/stage/status or unexpected field) fails safely as
 `invalid_response` without leaking its message; `make_failure` sanitizes unknown
-codes. Reported HTTP failures keep only bounded status mapping (401/403 auth,
+or non-string codes and stages. Reported HTTP failures keep only bounded status mapping (401/403 auth,
 408 timeout, 429 rate limit, 400/422 bad request, 5xx unavailable, other valid
 statuses generic HTTP error; invalid status values drop the status).
 
