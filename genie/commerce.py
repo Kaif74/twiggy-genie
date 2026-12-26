@@ -221,6 +221,8 @@ def change(
         raise Problem("CLOSED_CART", "This cart has already been ordered.")
     if expected_revision != None and expected_revision != c.revision:
         raise Problem("STALE", "The cart changed. Review it again.")
+    if budget_approval is not None and operation not in ("add", "set", "swap"):
+        raise Problem("STALE", "Budget approval is not valid for this cart edit.")
     if operation == "restrict":
         if c.owner != u.id:
             raise Problem("HOST", "Only the host can set group constraints.", 403)
@@ -293,6 +295,22 @@ def change(
     if target.quantity > 100:
         raise Problem("QUANTITY", "Maximum quantity is 100.")
     candidate = summarize(db, c, people, items)
+    match = [
+        operation, line_id, dish_id, quantity, shared, candidate["total"],
+        c.revision, people[u.id].version, c.rules,
+    ]
+    approved = False
+    if budget_approval is not None:
+        check = c.challenge
+        approved = (
+            isinstance(check, dict) and check.get("key") == digest(budget_approval)
+            and check.get("for") == match and now() < check.get("until", 0)
+            and "BUDGET" in candidate["blockers"]
+        )
+        if not approved:
+            # A stale or altered approval is not a fresh edit request. Never
+            # replace a newer challenge or apply an edit now within budget.
+            raise Problem("STALE", "Budget approval expired or changed. Review the cart again.")
     if operation != "remove" and candidate["blockers"]:
         reason = next((x for x in candidate["blockers"] if x != "BUDGET"), "BUDGET")
         if reason != "BUDGET":
@@ -305,24 +323,7 @@ def change(
                 proposed_total=total,
                 limit=candidate["budget"],
             )
-        match = [
-            operation,
-            line_id,
-            dish_id,
-            quantity,
-            shared,
-            total,
-            c.revision,
-            people[u.id].version,
-            c.rules,
-        ]
-        check = c.challenge
-        if (
-            budget_approval
-            and check.get("key") == digest(budget_approval)
-            and check["for"] == match
-            and now() < check["until"]
-        ):
+        if approved:
             c.extra = total
         else:
             # Roll back the candidate while retaining only a challenge for this exact edit.

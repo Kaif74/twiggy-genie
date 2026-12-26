@@ -562,12 +562,17 @@ class Message(Target):
 @app.post("/api/chat/reset")
 def reset(req: Request, body: Target):
     u = person(req)
+    from .pending import revoke_chat_capability
+
     with d.transaction() as db:
+        # Cart then conversation is the shared reset/fencing lock order.
+        cart = co.locked(db, u, body.cart_id)
         key = d.digest(u.id + "|" + str(body.cart_id))
         chat = db.scalar(select(d.Chat).where(d.Chat.id == key).with_for_update())
         if chat and chat.busy > d.now():
             raise d.Problem("BUSY", "Wait for the previous reply.")
         if chat:
+            revoke_chat_capability(db, u, body.cart_id, chat.state.get("pending"), cart=cart)
             db.delete(chat)
     return {"ok": True}
 
