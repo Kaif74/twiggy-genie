@@ -30,6 +30,8 @@ def dish(
     restaurant_id=None,
     restaurant_rating=4.5,
     eta_minutes=20,
+    city="Delhi",
+    cuisine="Street Food",
 ):
     return {
         "dish_id": dish_id,
@@ -47,6 +49,8 @@ def dish(
         "rating": rating,
         "restaurant_rating": restaurant_rating,
         "eta_minutes": eta_minutes,
+        "city": city,
+        "cuisine": cuisine,
     }
 
 
@@ -98,6 +102,9 @@ def facts(
     lines=None,
     menu=None,
     group_member_diets=(),
+    member_diets_by_actor=(),
+    delivery_city="Delhi",
+    menu_complete=False,
 ):
     return {
         "actor": actor,
@@ -114,7 +121,13 @@ def facts(
         "is_member": is_member,
         "closed": closed,
         "original_text": original_text,
-        "rules": rules or {},
+        "rules": {
+            "diet": None,
+            "allergens": [],
+            "unverified_food_restriction": False,
+            "max_eta_minutes": None,
+            **(rules or {}),
+        },
         "actor_diet": actor_diet,
         "saved_budget": saved_budget,
         "hard_cap": hard_cap,
@@ -122,6 +135,9 @@ def facts(
         "lines": list(lines or []),
         "menu": list(menu if menu is not None else [dish()]),
         "group_member_diets": list(group_member_diets),
+        "member_diets_by_actor": list(member_diets_by_actor),
+        "delivery_city": delivery_city,
+        "menu_complete": menu_complete,
     }
 
 
@@ -157,9 +173,7 @@ def mutate(operation="add", **overrides):
 
 
 def clarify(reason="no_active_question", field=None):
-    return Resolution(
-        decision=ClarifyDecision(reason=reason, required_field=field)
-    )
+    return Resolution(decision=ClarifyDecision(reason=reason, required_field=field))
 
 
 def reject(reason="unsupported_action"):
@@ -167,13 +181,13 @@ def reject(reason="unsupported_action"):
 
 
 def read_plan():
-    return Resolution(
-        decision=ReadPlanDecision(reason="browse_new", browse=None)
-    )
+    return Resolution(decision=ReadPlanDecision(reason="browse_new", browse=None))
 
 
 def ack():
-    return Resolution(decision=AckDecision(ack_kind="acknowledge", reason="acknowledged"))
+    return Resolution(
+        decision=AckDecision(ack_kind="acknowledge", reason="acknowledged")
+    )
 
 
 def context(
@@ -221,3 +235,90 @@ __all__ = [
     "result_set",
     "snapshot",
 ]
+
+
+def actual(utterance, act, *, fact_snapshot=None, ctx_snapshot=None):
+    """Exercise the genuine pure P1→P2→P3 boundary (never manufacture authority)."""
+    from genie import state_resolver, turn_compiler, turn_context
+    from tests.turn_p2_fixtures import proposal
+
+    fact_snapshot = facts() if fact_snapshot is None else dict(fact_snapshot)
+    fact_snapshot["original_text"] = utterance
+    if ctx_snapshot is None:
+        own = [
+            {
+                key: item[key]
+                for key in (
+                    "line_id",
+                    "dish_id",
+                    "label",
+                    "quantity",
+                    "line_total",
+                    "variant",
+                    "restaurant",
+                )
+            }
+            for item in fact_snapshot["lines"]
+            if item["contributor"] == fact_snapshot["actor"] and not item["shared"]
+        ]
+        cards = [
+            card(
+                item["dish_id"],
+                item["name"],
+                item["restaurant"],
+                item["unit_price"],
+                item["eta_minutes"],
+                variant=item["variant"],
+            )
+            for item in fact_snapshot["menu"]
+        ]
+        ctx_snapshot = snapshot(
+            state={
+                "result_set": result_set(options=[item["dish_id"] for item in cards])
+            }
+            if cards
+            else {},
+            visible_cards=cards,
+            own_lines=own,
+        )
+    context_obj = turn_context.build_turn_context(ctx_snapshot)
+    resolution = state_resolver.resolve_state(proposal(act), context_obj, utterance)
+    facts_obj = turn_compiler.AuthoritativeFacts.model_validate(fact_snapshot)
+    return (
+        turn_compiler.compile_plan(resolution, context_obj, facts_obj),
+        context_obj,
+        facts_obj,
+    )
+
+
+def add_exact(text="add it", *, dish_id=None, qty=None, count_quote=None):
+    from tests import turn_p2_fixtures as p
+
+    target = (
+        p.target_explicit(dish_id, quote=dish_id)
+        if dish_id
+        else p.target_current(quote="it")
+    )
+    act = p.add_act(target, count=qty, quote=text)
+    if qty is not None and count_quote:
+        act["count"]["evidence"] = p.ev(count_quote, "quantity")
+    return act
+
+
+def line_act(operation, text, *, name="Vada Pav", amount=None, replacement=None):
+    from tests import turn_p2_fixtures as p
+
+    target = p.target_named_line(name, quote=name)
+    if operation == "swap":
+        return p.swap_act(
+            target, p.target_named_dish(replacement, quote=replacement), quote=text
+        )
+    if operation == "remove":
+        return p.remove_act(target, quote=text)
+    make = {
+        "set_total": p.set_total_act,
+        "increment": p.increment_act,
+        "decrement": p.decrement_act,
+        "multiply": p.multiply_act,
+    }[operation]
+    return make(target, amount, quote=text)
