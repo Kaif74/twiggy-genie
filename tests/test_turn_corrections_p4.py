@@ -17,6 +17,10 @@ from genie import turn_shadow as sh
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _classify(decision, outcome):
+    return sh.compare_shadow(decision, outcome, synthetic_classifier=True)
+
+
 @pytest.mark.parametrize(
     "legacy",
     [
@@ -26,14 +30,14 @@ ROOT = Path(__file__).resolve().parents[1]
     ],
 )
 def test_non_mutating_decision_cannot_hide_side_effects(legacy):
-    observation = sh.compare_shadow(cp.CompileNoop(reason="acknowledged"), legacy)
+    observation = _classify(cp.CompileNoop(reason="acknowledged"), legacy)
     assert observation.requires_hold
     assert observation.category in ("C0", "C1")
 
 
 def test_invalid_decision_and_malformed_legacy_are_c4_not_equivalent():
-    assert sh.compare_shadow({}, {"kind": "reject"}).category == "C4"
-    assert sh.compare_shadow(
+    assert _classify({}, {"kind": "reject"}).category == "C4"
+    assert _classify(
         cp.CompileNoop(reason="acknowledged"), {"kind": "junk"}
     ).category == "C4"
 
@@ -47,10 +51,10 @@ def test_missing_oracle_is_c4_and_present_oracle_authorizes_miss():
         quantity=1,
         preconditions=("current_revision",),
     )
-    missing = sh.compare_shadow(decision, {"kind": "noop"})
+    missing = _classify(decision, {"kind": "noop"})
     assert missing.category == "C4"
     assert missing.correctness == "unknown"
-    oracle = sh.compare_shadow(
+    oracle = _classify(
         decision,
         {
             "kind": "noop", "oracle_available": True, "expected_kind": "mutate",
@@ -72,7 +76,7 @@ def test_false_claim_overrides_matching_mutation(flag):
         quantity=1,
         preconditions=("current_revision",),
     )
-    observation = sh.compare_shadow(
+    observation = _classify(
         decision,
         {
             "kind": "mutate", "operation": "add", "target_dish_id": "D0505",
@@ -84,7 +88,7 @@ def test_false_claim_overrides_matching_mutation(flag):
 
 
 def test_reason_cannot_become_free_form_operation_class_and_surrogates_are_safe():
-    observation = sh.compare_shadow(
+    observation = _classify(
         cp.CompileNoop(reason="canary_private_label"), {"kind": "noop"}
     )
     assert "canary" not in observation.operation_class

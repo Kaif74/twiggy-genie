@@ -10,8 +10,9 @@ import pytest
 from pydantic import ValidationError
 
 from genie import turn_reads as tr
-from genie.state_resolver import ReadPlanDecision, Resolution
+from genie.state_resolver import ReadPlanDecision, Resolution, resolve_state
 from genie.turn_context import BrowseState, build_turn_context
+from tests import turn_p2_fixtures as p
 from tests.turn_p2_fixtures import (
     browse_raw,
     pending_answer,
@@ -42,18 +43,10 @@ def test_read_activation_defaults_off_and_explicit_modes_only():
 
 def test_read_only_plans_clarify_ack_and_nonfinancial_decline_are_accepted():
     ctx = context_with_browse(
-        query="dosa",
-        topic_status="resolved",
+        query="dosa", quantity=2, topic_status="resolved",
         provenance={"query": "explicit"},
     )
-    resolution = Resolution(
-        decision=ReadPlanDecision(
-            reason="browse_refine",
-            browse=ctx.browse_context,
-            purpose="browse",
-            quantity=2,
-        )
-    )
+    resolution = resolve_state(proposal(p.refine_act({"quantity": {"kind": "keep"}}, quote="same options")), ctx, "same options")
     command = tr.prepare_read_turn(resolution, ctx)
     assert command.kind == "read_plan"
     assert command.reason == "browse_refine"
@@ -62,32 +55,23 @@ def test_read_only_plans_clarify_ack_and_nonfinancial_decline_are_accepted():
     assert command.legacy_browse_task()["query"] == "dosa"
     assert command.writes_allowed is False
     assert "approval_token" not in command.model_dump()
+    assert command.origin == ctx.origin
+    assert command.context_digest == ctx.admission_digest
 
-    # Clarify from a missing topic / budget scope.
     clarify_ctx = build_turn_context(snapshot())
-    clarify = Resolution(
-        decision=__import__("genie.state_resolver", fromlist=["ClarifyDecision"]).ClarifyDecision(
-            reason="budget_scope_missing", required_field="budget_scope"
-        )
-    )
+    clarify = resolve_state(proposal(p.budget_act(quote="change my budget")), clarify_ctx, "change my budget")
     command = tr.prepare_read_turn(clarify, clarify_ctx)
     assert command.kind == "clarify"
     assert command.required_field == "budget_scope"
 
-    # Acknowledgment/decline are inert and never write.
-    from genie.state_resolver import AckDecision
-
-    command = tr.prepare_read_turn(
-        Resolution(decision=AckDecision(ack_kind="acknowledge", reason="acknowledged")),
-        clarify_ctx,
-    )
+    command = tr.prepare_read_turn(resolve_state(proposal(p.acknowledge("okay")), clarify_ctx, "okay"), clarify_ctx)
     assert command.kind == "ack"
-    command = tr.prepare_read_turn(
-        Resolution(decision=AckDecision(ack_kind="decline", reason="declined")),
-        clarify_ctx,
-    )
+    command = tr.prepare_read_turn(resolve_state(proposal(p.decline()), clarify_ctx, "no thanks"), clarify_ctx)
     assert command.kind == "decline"
     assert command.writes_allowed is False
+    # No standalone shape is a read or acknowledgement authority.
+    fabricated = Resolution(decision=ReadPlanDecision(reason="browse_refine", browse=ctx.browse_context))
+    assert tr.prepare_read_turn(fabricated, ctx).kind == "reject"
 
 
 def test_mutation_and_financial_pending_resolutions_are_rejected_by_read_only_gate():
@@ -124,7 +108,6 @@ def test_mutation_and_financial_pending_resolutions_are_rejected_by_read_only_ga
         )
     )
     # Build a valid read offer via the P2 resolver so the resolution is realistic.
-    from genie.state_resolver import resolve_state
     from tests.turn_p2_fixtures import utterance_for
 
     prop = proposal(pending_answer("accept", quote="yes"))
@@ -234,9 +217,8 @@ def test_extended_p1_only_filters_fail_closed_in_legacy_bridge():
         venues=(),
         provenance=(),
     )
-    resolution = Resolution(
-        decision=ReadPlanDecision(reason="browse_refine", browse=extended)
-    )
+    ctx = build_turn_context(snapshot(state={"browse_context": extended.model_dump(mode="json")}))
+    resolution = resolve_state(proposal(p.refine_act({"quantity": {"kind": "keep"}})), ctx, "refine")
     command = tr.prepare_read_turn(resolution, ctx)
     assert command.kind == "clarify"
     assert command.reason == "legacy_bridge_unsupported_filter"
@@ -247,6 +229,7 @@ def test_read_activation_module_is_pure_and_has_no_execution_or_network_surface(
     allowed = {
         "__future__", "copy", "os", "re", "typing", "pydantic",
         "genie.turn_types", "genie.turn_context", "genie.state_resolver",
+        "genie.browse_ranking", "genie.duration", "genie.money", "genie.read_topics", "genie.cart_actions",
     }
     tree = ast.parse((ROOT / "genie" / "turn_reads.py").read_text("utf8"))
     imports = []

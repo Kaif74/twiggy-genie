@@ -353,7 +353,15 @@ def test_raise_it_to_200_is_browse_refinement_never_hard_cap_write():
             "amount_evidence": ev("₹200", "money"),
         }
     )
-    cap_result = resolve(hard_cap, ctx, "Raise it to ₹200")
+    ambiguous = resolve(hard_cap, ctx, "Raise it to ₹200")
+    assert ambiguous.decision.kind == "clarify"
+    # Explicit order cap establishes the scope; the ambiguous utterance does not.
+    explicit_text = "Raise this order limit to ₹200"
+    explicit_cap = proposal({
+        **hard_cap.acts[0].model_dump(mode="json"),
+        "action_evidence": ev(explicit_text, "action"),
+    })
+    cap_result = resolve(explicit_cap, ctx, explicit_text)
     assert cap_result.decision.kind == "would_mutate"
     assert cap_result.decision.operation == "budget_change"
     assert cap_result.decision.status == "hypothetical"
@@ -379,7 +387,14 @@ def test_raise_it_to_200_is_browse_refinement_never_hard_cap_write():
             "amount_evidence": ev("₹200", "money"),
         }
     )
-    filter_result = resolve(browse_filter, ctx, "Raise it to ₹200")
+    ambiguous_filter = resolve(browse_filter, ctx, "Raise it to ₹200")
+    assert ambiguous_filter.decision.kind == "clarify"
+    explicit_filter = "Raise search budget to ₹200"
+    browse_filter = proposal({
+        **browse_filter.acts[0].model_dump(mode="json"),
+        "action_evidence": ev(explicit_filter, "action"),
+    })
+    filter_result = resolve(browse_filter, ctx, explicit_filter)
     assert filter_result.decision.kind == "read_plan"
     assert filter_result.proposed_browse.money.maximum == 200
     assert filter_result.decision.kind != "would_mutate"
