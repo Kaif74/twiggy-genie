@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 from pathlib import Path
 
 import pytest
@@ -31,7 +30,8 @@ def facts(
     saved_budget=500,
     extra_budget=None,
 ):
-    from tests.turn_p3_fixtures import dish, facts as p3_facts, line
+    from tests.turn_p3_fixtures import dish
+    from tests.turn_p3_fixtures import facts as p3_facts
 
     return ta.AuthoritativeFacts.model_validate(
         p3_facts(
@@ -320,7 +320,7 @@ def test_saved_budget_handoff_is_inert_account_guarded_and_never_unsafe_chat_set
 
 def test_actions_module_is_pure_and_has_no_network_or_execution_surface():
     allowed = {
-        "__future__", "copy", "typing", "pydantic",
+        "__future__", "copy", "re", "typing", "pydantic",
         "genie.turn_types", "genie.turn_context", "genie.turn_compiler",
     }
     tree = ast.parse((ROOT / "genie" / "turn_actions.py").read_text("utf8"))
