@@ -9,8 +9,6 @@ a provider/network service.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -18,6 +16,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
+import genie.turn_interpreter as ti
 import genie.turn_types as tt
 from genie.turn_context import (
     PENDING_TTL_SECONDS,
@@ -30,12 +29,16 @@ from genie.turn_context import (
     ClarificationQuestionV3,
     ImmutableTurnContext,
     LineCandidate,
+    OperationOrigin,
     PartialFields,
     QuantityQuestionV2,
     ReadOfferV2,
     ResultSetState,
+    SelectedEvidence,
     StrictModel,
     SwapQuestionV2,
+    question_id_for,
+    validate_internal,
 )
 
 ReasonCode = Literal[
@@ -79,6 +82,7 @@ ReasonCode = Literal[
     "stale_pending_scope",
     "stale_pending_generation",
     "stale_pending_cart_revision",
+    "stale_pending_revision",
     "stale_pending_epoch",
     "stale_pending_memory_disabled",
     "stale_result_expired",
@@ -99,6 +103,7 @@ ReasonCode = Literal[
     "unsupported_action",
     "unsupported_compound",
     "unsupported_rating_bound",
+    "unsupported_duration_comparison",
     "memory_disabled",
     "noop",
 ]
@@ -195,8 +200,10 @@ class WouldMutateDecision(StrictModel):
     origin_quantity: int | None = Field(default=None, ge=1, le=100)
     origin_spend: int | None = Field(default=None, ge=0, le=1_000_000)
     source_frame: BrowseState | None = None
+    origin: OperationOrigin | None = None
+    selected_evidence: tuple[SelectedEvidence, ...] = Field(default=(), max_length=32)
 
-    @field_validator("preconditions", mode="before")
+    @field_validator("preconditions", "selected_evidence", mode="before")
     @classmethod
     def _preconditions_tuple(cls, value):
         return tuple(value or ())
@@ -224,6 +231,7 @@ Decision = Annotated[
 class Resolution(StrictModel):
     decision: Decision
     proposed_question: ClarificationQuestionV3 | None = None
+    carried_question: ClarificationQuestionV3 | None = None
     pending_action: Literal["keep", "clear", "consume", "propose"] = "keep"
     proposed_browse: BrowseState | None = None
     browse_action: Literal["keep", "replace", "clear"] = "keep"
@@ -237,6 +245,10 @@ class Resolution(StrictModel):
                 raise ValueError("A proposed question requires pending_action=propose.")
         elif self.proposed_question is not None:
             raise ValueError("Only pending_action=propose may carry a new question.")
+        if self.proposed_question is not None and self.carried_question is not None:
+            raise ValueError("A resolution cannot both propose and carry a question.")
+        if self.carried_question is not None and self.pending_action != "keep":
+            raise ValueError("A carried question requires pending_action=keep.")
         if self.browse_action == "replace":
             if self.proposed_browse is None:
                 raise ValueError("browse_action=replace requires proposed_browse.")
@@ -358,6 +370,7 @@ def _pending_issue_reason(issue) -> ReasonCode:
         "stale_scope": "stale_pending_scope",
         "stale_generation": "stale_pending_generation",
         "stale_cart_revision": "stale_pending_cart_revision",
+        "stale_revision": "stale_pending_revision",
         "stale_epoch": "stale_pending_epoch",
         "disabled_memory": "stale_pending_memory_disabled",
         "invalid": "stale_invalid_state",
@@ -399,30 +412,34 @@ def _prov(field, value, role, ctx: ImmutableTurnContext):
 
 
 def _merge_prov(existing, new):
-    merged = {item.field: item for item in existing}
-    for item in new:
-        merged[item.field] = item
-    return tuple(merged.values())[:12]
+    merged = []
+    seen = set()
+    for item in (*existing, *new):
+        marker = (item.field, item.request_digest)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        merged.append(item)
+    return tuple(merged[:12])
 
 
-def _question_id(ctx: ImmutableTurnContext, kind, requested_field, original_intent, fields):
-    payload = {
-        "actor": ctx.actor,
-        "cart": ctx.cart,
-        "scope": ctx.scope_key,
-        "generation": ctx.generation,
-        "issue_revision": ctx.chat_revision,
-        "cart_revision": ctx.cart_revision,
-        "request": ctx.request_digest,
-        "kind": kind,
-        "requested_field": requested_field,
-        "original_intent": original_intent,
-        "fields": fields.model_dump(mode="json"),
-    }
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf8")
-    ).hexdigest()
-    return "q3_" + digest[:24]
+def _question_id(
+    ctx: ImmutableTurnContext, kind, requested_field, original_intent, fields,
+    *, request_digest=None, issue_revision=None,
+):
+    return question_id_for(
+        actor=ctx.actor,
+        cart=ctx.cart,
+        scope_key=ctx.scope_key,
+        generation=ctx.generation,
+        issue_turn_revision=issue_revision if issue_revision is not None else ctx.chat_revision,
+        cart_revision=ctx.cart_revision,
+        request_digest=request_digest if request_digest is not None else ctx.request_digest,
+        kind=kind,
+        requested_field=requested_field,
+        original_intent=original_intent,
+        fields=fields,
+    )
 
 
 def _history_epoch(ctx: ImmutableTurnContext, override=None):
@@ -453,7 +470,42 @@ def _make_question(
     source_frame=None,
     history_epoch=None,
     attempts: int = 0,
+    origin: ClarificationQuestionV3 | None = None,
 ) -> ClarificationQuestionV3:
+    if origin is not None:
+        return ClarificationQuestionV3(
+            version=3,
+            kind=kind,
+            question_id=_question_id(
+                ctx,
+                kind,
+                requested_field,
+                original_intent,
+                fields,
+                request_digest=origin.request_digest,
+                issue_revision=origin.issue_turn_revision,
+            ),
+            actor=origin.actor,
+            cart=origin.cart,
+            view_scope_hash=origin.view_scope_hash,
+            generation=origin.generation,
+            issue_turn_revision=origin.issue_turn_revision,
+            expected_cart_revision=origin.expected_cart_revision,
+            created_at=origin.created_at,
+            expires_at=origin.expires_at,
+            history_epoch=origin.history_epoch,
+            lineage_revision=ctx.chat_revision,
+            attempts=attempts,
+            original_intent=original_intent,
+            fields=fields,
+            field_evidence=tuple(field_evidence),
+            request_digest=origin.request_digest,
+            requested_field=requested_field,
+            candidates=tuple(candidates),
+            origin_result=origin_result,
+            origin_line=origin_line,
+            source_frame=source_frame if source_frame is not None else origin.source_frame,
+        )
     expires_at = ctx.now + PENDING_TTL_SECONDS
     if origin_result is not None:
         expires_at = min(expires_at, origin_result.expires)
@@ -462,7 +514,19 @@ def _make_question(
     return ClarificationQuestionV3(
         version=3,
         kind=kind,
-        question_id=_question_id(ctx, kind, requested_field, original_intent, fields),
+        question_id=question_id_for(
+            actor=ctx.actor,
+            cart=ctx.cart,
+            scope_key=ctx.scope_key,
+            generation=ctx.generation,
+            issue_turn_revision=ctx.chat_revision,
+            cart_revision=ctx.cart_revision,
+            request_digest=ctx.request_digest,
+            kind=kind,
+            requested_field=requested_field,
+            original_intent=original_intent,
+            fields=fields,
+        ),
         actor=ctx.actor,
         cart=ctx.cart,
         view_scope_hash=ctx.scope_key,
@@ -472,6 +536,7 @@ def _make_question(
         created_at=ctx.now,
         expires_at=expires_at,
         history_epoch=_history_epoch(ctx, history_epoch),
+        lineage_revision=ctx.chat_revision,
         attempts=attempts,
         original_intent=original_intent,
         fields=fields,
@@ -485,18 +550,20 @@ def _make_question(
     )
 
 
-def _card_candidates(ctx: ImmutableTurnContext):
+def _card_candidates(ctx: ImmutableTurnContext, items=None):
     if ctx.result_set is None:
         return None
     by_id = {item.dish_id: item for item in ctx.visible_options}
     candidates = []
-    for index, dish_id in enumerate(ctx.result_set.options, start=1):
-        item = by_id.get(dish_id)
-        if item is None:
+    chosen = list(items) if items is not None else list(ctx.visible_options)
+    for item in chosen:
+        index = int(item.alias[1:])
+        dish_id = ctx.result_set.options[index - 1] if index <= len(ctx.result_set.options) else None
+        if dish_id != item.dish_id or dish_id not in by_id:
             return None
         candidates.append(
             CardCandidate(
-                alias=f"O{index}",
+                alias=item.alias,
                 private_id=dish_id,
                 label=item.label,
                 restaurant=item.restaurant,
@@ -509,7 +576,8 @@ def _card_candidates(ctx: ImmutableTurnContext):
     return tuple(candidates)
 
 
-def _line_candidates(ctx: ImmutableTurnContext):
+def _line_candidates(ctx: ImmutableTurnContext, items=None):
+    chosen = list(items) if items is not None else list(ctx.visible_own_lines)
     return tuple(
         LineCandidate(
             alias=item.alias,
@@ -520,7 +588,7 @@ def _line_candidates(ctx: ImmutableTurnContext):
             quantity=item.quantity,
             line_total=item.line_total,
         )
-        for item in ctx.visible_own_lines
+        for item in chosen
     )
 
 
@@ -562,6 +630,74 @@ def _clear_preconditions():
     )
 
 
+def _selected(slot, evidence, value=None) -> SelectedEvidence:
+    return SelectedEvidence(
+        slot=slot,
+        role=evidence.role,
+        quote=evidence.quote,
+        occurrence=evidence.occurrence or 0,
+        value=value,
+    )
+
+
+def _target_evidence_items(target) -> list[SelectedEvidence]:
+    items = [_selected("target", target.evidence)]
+    kind = target.kind
+    items.append(_selected("target_kind", target.evidence, kind))
+    if kind == "displayed_ordinal":
+        items.append(_selected("target_ordinal", target.evidence, str(target.ordinal)))
+    elif kind == "named_dish":
+        items.append(_selected("target_name", target.evidence, target.name))
+        if target.venue is not None:
+            items.append(_selected("target_venue", target.evidence, target.venue))
+        if target.variant is not None:
+            items.append(_selected("target_variant", target.evidence, target.variant))
+    elif kind == "explicit_code":
+        items.append(_selected("target_code", target.evidence, target.code))
+    elif kind == "current_single_result":
+        items.append(_selected("target_current", target.evidence, "1"))
+    elif kind == "single_own_line":
+        items.append(_selected("line_alias", target.evidence, target.alias))
+    elif kind == "named_own_line":
+        items.append(_selected("line_name", target.evidence, target.name))
+        if target.alias is not None:
+            items.append(_selected("line_alias", target.evidence, target.alias))
+    return items
+
+
+def _act_evidence(act) -> tuple[SelectedEvidence, ...]:
+    items = []
+    if hasattr(act, "action_evidence"):
+        items.append(_selected("action", act.action_evidence, act.kind))
+    if hasattr(act, "target"):
+        items.extend(_target_evidence_items(act.target))
+    if hasattr(act, "count") and act.count is not None:
+        items.append(_selected("quantity", act.count.evidence, str(act.count.value)))
+    if hasattr(act, "delta") and act.delta is not None:
+        items.append(_selected("quantity", act.delta.evidence, str(act.delta.value)))
+    if hasattr(act, "factor") and act.factor is not None:
+        items.append(_selected("factor", act.factor.evidence, str(act.factor.value)))
+    if hasattr(act, "replacement") and act.replacement is not None:
+        for item in _target_evidence_items(act.replacement):
+            items.append(item.model_copy(update={"slot": "replacement_" + item.slot}))
+    if hasattr(act, "amount_evidence") and act.amount_evidence is not None:
+        value = str(act.amount.value) if act.amount is not None else None
+        items.append(_selected("money", act.amount_evidence, value))
+    if (
+        hasattr(act, "scope")
+        and isinstance(act.scope, str)
+        and hasattr(act, "action_evidence")
+    ):
+        items.append(_selected("budget_scope", act.action_evidence, act.scope))
+    if (
+        hasattr(act, "change")
+        and isinstance(act.change, str)
+        and hasattr(act, "action_evidence")
+    ):
+        items.append(_selected("budget_change", act.action_evidence, act.change))
+    return tuple(items)
+
+
 def _would_mutate(
     ctx: ImmutableTurnContext,
     *,
@@ -579,6 +715,7 @@ def _would_mutate(
     blocked_reason=None,
     preconditions=(),
     source: ResultSetState | None = None,
+    selected_evidence=(),
     pending_action="keep",
     retire_result_set=True,
 ) -> Resolution:
@@ -602,6 +739,8 @@ def _would_mutate(
         origin_quantity=source.quantity if source is not None else None,
         origin_spend=source.spend if source is not None else None,
         source_frame=source.frame if source is not None else None,
+        origin=ctx.origin,
+        selected_evidence=tuple(selected_evidence),
     )
     return _resolution(
         decision,
@@ -620,7 +759,10 @@ def _reask(ctx: ImmutableTurnContext, question: ClarificationQuestionV3, *,
             retire_result_set=True,
             clear_focus=True,
         )
-    updated = question.model_copy(update={"attempts": question.attempts + 1})
+    updated = question.model_copy(update={
+        "attempts": question.attempts + 1,
+        "lineage_revision": ctx.chat_revision,
+    })
     return _clarify(
         reason,
         required_field=required_field,
@@ -678,24 +820,19 @@ def _apply_patch_subject(data: dict, patch) -> None:
 
 def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches) -> Resolution | BrowseState:
     data = base.model_dump(mode="json") if base is not None else BrowseState().model_dump(mode="json")
-    if base is not None:
-        if base.money is not None and isinstance(data.get("money"), dict):
-            data["money"]["minimum_inclusive"] = base.money.minimum_inclusive
-            data["money"]["maximum_inclusive"] = base.money.maximum_inclusive
-        for field in ("max_dish_rating", "max_restaurant_rating", "ranking_mode"):
-            value = getattr(base, field)
-            if value is not None:
-                data[field] = value
     provenance = data.setdefault("provenance", {})
+    if not isinstance(provenance, dict):
+        provenance = {}
+        data["provenance"] = provenance
     if patches is None:
         return BrowseState.model_validate(data)
-    if patches.subject is not None:
+    if patches.subject is not None and patches.subject.kind != "keep":
         _apply_patch_subject(data, patches.subject)
-    if patches.cuisine is not None:
+    if patches.cuisine is not None and patches.cuisine.kind != "keep":
         patch = patches.cuisine
         data["cuisine"] = "" if patch.kind == "clear" else patch.value.cuisine
         provenance["cuisine"] = "explicit"
-    if patches.spice is not None:
+    if patches.spice is not None and patches.spice.kind != "keep":
         patch = patches.spice
         if patch.kind == "clear":
             data["spice"] = "any"
@@ -710,7 +847,7 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
         provenance["spice"] = "explicit"
         provenance["min_spice"] = "explicit"
         provenance["max_spice"] = "explicit"
-    if patches.money is not None:
+    if patches.money is not None and patches.money.kind != "keep":
         patch = patches.money
         if patch.kind == "clear":
             data["money"] = None
@@ -728,33 +865,36 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
                 "maximum_inclusive": value.maximum_inclusive,
             }
             data["spend"] = value.maximum if value.scope == "total" else None
-            if value.scope == "remaining":
-                data["add_on"] = True
+            data["add_on"] = value.scope == "remaining"
             provenance["money"] = "explicit"
             provenance["spend"] = "explicit"
-    if patches.quantity is not None:
+    if patches.quantity is not None and patches.quantity.kind != "keep":
         patch = patches.quantity
         data["quantity"] = 1 if patch.kind == "clear" else patch.value.value
         provenance["quantity"] = "explicit"
-    if patches.duration is not None:
+    if patches.duration is not None and patches.duration.kind != "keep":
         patch = patches.duration
         if patch.kind == "clear":
             data["minutes"] = None
+            data["minimum_minutes"] = None
+            data["maximum_minutes"] = None
         elif patch.kind == "set":
             value = patch.value
-            minutes = value.maximum_minutes if value.maximum_minutes is not None else value.minimum_minutes
-            data["minutes"] = minutes
+            data["minimum_minutes"] = value.minimum_minutes
+            data["maximum_minutes"] = value.maximum_minutes
+            data["minutes"] = value.maximum_minutes
         provenance["minutes"] = "explicit"
-    if patches.rating is not None:
+    if patches.rating is not None and patches.rating.kind != "keep":
         patch = patches.rating
         if patch.kind == "clear":
             data["min_dish_rating"] = None
+            data["max_dish_rating"] = None
             data["min_restaurant_rating"] = None
+            data["max_restaurant_rating"] = None
             data["rating_pending"] = None
+            provenance["rating_pending"] = "explicit"
         elif patch.kind == "set":
             value = patch.value
-            if value.minimum is None:
-                return _clarify("unsupported_rating_bound", required_field="subject")
             subject = value.subject
             if subject is None:
                 if base is not None and base.rating_pending in ("dish", "restaurant"):
@@ -762,14 +902,26 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
                 else:
                     subject = "dish"
             if subject == "restaurant":
-                data["min_restaurant_rating"] = float(value.minimum)
+                data["min_restaurant_rating"] = (
+                    float(value.minimum) if value.minimum is not None else None
+                )
+                data["max_restaurant_rating"] = (
+                    float(value.maximum) if value.maximum is not None else None
+                )
                 provenance["min_restaurant_rating"] = "explicit"
+                provenance["max_restaurant_rating"] = "explicit"
             else:
-                data["min_dish_rating"] = float(value.minimum)
+                data["min_dish_rating"] = (
+                    float(value.minimum) if value.minimum is not None else None
+                )
+                data["max_dish_rating"] = (
+                    float(value.maximum) if value.maximum is not None else None
+                )
                 provenance["min_dish_rating"] = "explicit"
+                provenance["max_dish_rating"] = "explicit"
             data["rating_pending"] = None
-        provenance["rating_pending"] = "explicit"
-    if patches.dish_rating is not None:
+            provenance["rating_pending"] = "explicit"
+    if patches.dish_rating is not None and patches.dish_rating.kind != "keep":
         patch = patches.dish_rating
         if patch.kind == "clear":
             data["min_dish_rating"] = None
@@ -779,7 +931,7 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
             data["max_dish_rating"] = patch.value.maximum
         provenance["min_dish_rating"] = "explicit"
         provenance["max_dish_rating"] = "explicit"
-    if patches.restaurant_rating is not None:
+    if patches.restaurant_rating is not None and patches.restaurant_rating.kind != "keep":
         patch = patches.restaurant_rating
         if patch.kind == "clear":
             data["min_restaurant_rating"] = None
@@ -789,7 +941,7 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
             data["max_restaurant_rating"] = patch.value.maximum
         provenance["min_restaurant_rating"] = "explicit"
         provenance["max_restaurant_rating"] = "explicit"
-    if patches.venue is not None:
+    if patches.venue is not None and patches.venue.kind != "keep":
         patch = patches.venue
         if patch.kind == "clear":
             data["restaurant"] = ""
@@ -799,11 +951,11 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
             data["restaurant_id"] = None
             data["excluded_restaurant"] = None
         provenance["restaurant"] = "explicit"
-    if patches.diet is not None:
+    if patches.diet is not None and patches.diet.kind != "keep":
         patch = patches.diet
         data["diet"] = None if patch.kind == "clear" else patch.value.diet
         provenance["diet"] = "explicit"
-    if patches.ranking is not None:
+    if patches.ranking is not None and patches.ranking.kind != "keep":
         patch = patches.ranking
         if patch.kind == "clear":
             data["exclude_cheapest"] = False
@@ -815,6 +967,7 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
             elif patch.value.mode == "cheapest":
                 data["exclude_cheapest"] = False
         provenance["exclude_cheapest"] = "explicit"
+        provenance["ranking"] = "explicit"
     try:
         return BrowseState.model_validate(data)
     except (ValidationError, ValueError, TypeError):
@@ -891,9 +1044,11 @@ def _resolve_refine_act(act, ctx: ImmutableTurnContext) -> Resolution:
 # Target resolution
 
 
-def _card_ambiguous_question(ctx, act, *, original_intent, quantity, reason):
-    candidates = _card_candidates(ctx)
-    if candidates is None or ctx.result_set is None:
+def _card_ambiguous_question(
+    ctx, act, *, original_intent, quantity, reason, items=None,
+):
+    candidates = _card_candidates(ctx, items)
+    if candidates is None or ctx.result_set is None or len(candidates) < 2:
         return _clarify(
             "ambiguous_multiple_cards",
             required_field="card",
@@ -925,8 +1080,10 @@ def _card_ambiguous_question(ctx, act, *, original_intent, quantity, reason):
     )
 
 
-def _line_ambiguous_question(ctx, act, *, original_intent, quantity, reason):
-    candidates = _line_candidates(ctx)
+def _line_ambiguous_question(
+    ctx, act, *, original_intent, quantity, reason, items=None,
+):
+    candidates = _line_candidates(ctx, items)
     if not candidates:
         return _clarify("no_current_lines", required_field="line")
     evidence = [
@@ -936,9 +1093,11 @@ def _line_ambiguous_question(ctx, act, *, original_intent, quantity, reason):
         evidence.append(_prov("quantity", f"quantity={quantity}", "quantity", ctx))
     fields = PartialFields(
         quantity=quantity,
-        quantity_operation=original_intent if original_intent in {
-            "add", "set_total", "increment", "decrement", "multiply", "remove",
-        } else None,
+        quantity_operation=(
+            original_intent if original_intent in {
+                "set_total", "increment", "decrement", "multiply",
+            } else None
+        ),
     )
     question = _make_question(
         ctx,
@@ -959,14 +1118,16 @@ def _line_ambiguous_question(ctx, act, *, original_intent, quantity, reason):
     )
 
 
-def _result_target_from_dish(ctx: ImmutableTurnContext, dish_id: str) -> dict:
+def _result_target_from_dish(ctx: ImmutableTurnContext, dish_id: str) -> dict | None:
     option = next((item for item in ctx.visible_options if item.dish_id == dish_id), None)
+    if option is None:
+        return None
     return {
         "dish_id": dish_id,
         "line_id": None,
-        "label": option.label if option else dish_id,
-        "restaurant": option.restaurant if option else "",
-        "variant": option.variant if option else None,
+        "label": option.label,
+        "restaurant": option.restaurant,
+        "variant": option.variant,
         "source": "result",
     }
 
@@ -976,7 +1137,7 @@ def _line_target(item) -> dict:
         "dish_id": item.dish_id,
         "line_id": item.line_id,
         "label": item.label,
-        "restaurant": "",
+        "restaurant": item.restaurant or "",
         "variant": item.variant,
         "source": "line",
     }
@@ -1006,11 +1167,16 @@ def _resolve_card_target(ctx: ImmutableTurnContext, target, act, *, operation, q
             ))
         return _TargetResult(resolution=_clarify("no_current_result", required_field="card"))
     if kind == "current_single_result":
-        if len(ctx.result_set.options) == 1:
+        if len(ctx.result_set.options) == 1 and len(ctx.visible_options) == 1:
             dish = ctx.result_set.options[0]
             if dish in ctx.retired_dish_ids:
                 return _TargetResult(resolution=_clarify("target_retired", required_field="card"))
-            return _TargetResult(target=_result_target_from_dish(ctx, dish))
+            resolved = _result_target_from_dish(ctx, dish)
+            if resolved is not None:
+                return _TargetResult(target=resolved)
+            return _TargetResult(resolution=_clarify(
+                "card_metadata_unavailable", required_field="card", retire_result_set=True
+            ))
         return _TargetResult(resolution=_card_ambiguous_question(
             ctx, act, original_intent=operation, quantity=quantity,
             reason="ambiguous_multiple_cards",
@@ -1024,7 +1190,12 @@ def _resolve_card_target(ctx: ImmutableTurnContext, target, act, *, operation, q
         dish = ctx.result_set.options[ordinal - 1]
         if dish in ctx.retired_dish_ids:
             return _TargetResult(resolution=_clarify("target_retired", required_field="card"))
-        return _TargetResult(target=_result_target_from_dish(ctx, dish))
+        resolved = _result_target_from_dish(ctx, dish)
+        if resolved is None:
+            return _TargetResult(resolution=_clarify(
+                "card_metadata_unavailable", required_field="card", retire_result_set=True
+            ))
+        return _TargetResult(target=resolved)
     if kind == "named_dish":
         if not ctx.visible_options:
             return _TargetResult(resolution=_clarify(
@@ -1046,16 +1217,47 @@ def _resolve_card_target(ctx: ImmutableTurnContext, target, act, *, operation, q
             dish = matches[0].dish_id
             if dish in ctx.retired_dish_ids:
                 return _TargetResult(resolution=_clarify("target_retired", required_field="card"))
-            return _TargetResult(target=_result_target_from_dish(ctx, dish))
+            resolved = _result_target_from_dish(ctx, dish)
+            if resolved is None:
+                return _TargetResult(resolution=_clarify(
+                    "card_metadata_unavailable", required_field="card", retire_result_set=True
+                ))
+            return _TargetResult(target=resolved)
         if len(matches) > 1:
             return _TargetResult(resolution=_card_ambiguous_question(
                 ctx, act, original_intent=operation, quantity=quantity,
-                reason="ambiguous_multiple_cards",
+                reason="ambiguous_multiple_cards", items=matches,
             ))
         return _TargetResult(resolution=_clarify(
             "no_eligible_card", required_field="card", retire_result_set=True
         ))
     return _TargetResult(resolution=_clarify("target_invalid", required_field="card"))
+
+
+_ORDINALS = {
+    1: ("first", "1st"),
+    2: ("second", "2nd"),
+    3: ("third", "3rd"),
+    4: ("fourth", "4th"),
+    5: ("fifth", "5th"),
+    6: ("sixth", "6th"),
+    7: ("seventh", "7th"),
+    8: ("eighth", "8th"),
+    9: ("ninth", "9th"),
+    10: ("tenth", "10th"),
+}
+
+
+def _alias_grounded(alias: str, text: str) -> bool:
+    haystack = _norm_text(text)
+    if _norm_text(alias) in haystack:
+        return True
+    if alias.startswith("L") and alias[1:].isdigit():
+        index = int(alias[1:])
+        for word in _ORDINALS.get(index, ()):
+            if re.search(rf"\b{re.escape(word)}\b", haystack):
+                return True
+    return False
 
 
 def _line_matches(ctx: ImmutableTurnContext, target):
@@ -1065,6 +1267,8 @@ def _line_matches(ctx: ImmutableTurnContext, target):
     if target.kind in ("named_own_line", "named_dish"):
         name = _norm_text(target.name)
         alias = getattr(target, "alias", None)
+        venue = getattr(target, "venue", None)
+        variant = getattr(target, "variant", None)
         matches = []
         for item in lines:
             if alias is not None and item.alias != alias:
@@ -1074,6 +1278,14 @@ def _line_matches(ctx: ImmutableTurnContext, target):
                 _norm_base(item.label),
                 item.dish_id.casefold(),
             }:
+                continue
+            if venue is not None and (
+                item.restaurant is None or _norm_text(item.restaurant) != _norm_text(venue)
+            ):
+                continue
+            if variant is not None and (
+                item.variant is None or _norm_text(item.variant) != _norm_text(variant)
+            ):
                 continue
             matches.append(item)
         return matches
@@ -1111,7 +1323,7 @@ def _resolve_line_target(ctx: ImmutableTurnContext, target, act, *, operation, q
         return _TargetResult(target=_line_target(matching[0]))
     return _TargetResult(resolution=_line_ambiguous_question(
         ctx, act, original_intent=operation, quantity=quantity,
-        reason="ambiguous_multiple_lines",
+        reason="ambiguous_multiple_lines", items=matching,
     ))
 
 
@@ -1146,6 +1358,9 @@ def _resolve_action(act, ctx: ImmutableTurnContext) -> Resolution:
         right = _resolve_card_target(ctx, act.replacement, act, operation="add", quantity=None)
         if right.resolution is not None:
             return right.resolution
+        source = ctx.result_set if right.target.get("source") == "result" else None
+        if right.target.get("source") == "result" and ctx.result_set is None:
+            return _clarify("no_current_result", required_field="card")
         return _would_mutate(
             ctx,
             operation="swap",
@@ -1153,6 +1368,8 @@ def _resolve_action(act, ctx: ImmutableTurnContext) -> Resolution:
             target_line_id=left.target["line_id"],
             replacement_dish_id=right.target["dish_id"],
             preconditions=_line_preconditions(),
+            source=source,
+            selected_evidence=_act_evidence(act),
         )
     else:
         return _reject("unsupported_action")
@@ -1176,6 +1393,7 @@ def _resolve_action(act, ctx: ImmutableTurnContext) -> Resolution:
         factor=factor,
         preconditions=preconditions,
         source=source,
+        selected_evidence=_act_evidence(act),
     )
 
 
@@ -1355,14 +1573,21 @@ def _answer_which_card(act, ctx: ImmutableTurnContext, question: ClarificationQu
         )
     chosen = matches[0]
     origin = question.origin_result
+    inherited_quantity = (
+        question.fields.quantity
+        if operation == question.original_intent
+        and operation in ("add", "set_total", "increment", "decrement", "multiply")
+        else None
+    )
     return _would_mutate(
         ctx,
         operation=operation,
         target_dish_id=chosen.private_id,
-        quantity=quantity if quantity is not None else question.fields.quantity,
+        quantity=quantity if quantity is not None else inherited_quantity,
         factor=factor,
         preconditions=_card_preconditions(ctx),
         source=origin,
+        selected_evidence=_act_evidence(act),
         pending_action="consume",
     )
 
@@ -1406,14 +1631,21 @@ def _answer_which_line(act, ctx: ImmutableTurnContext, question: ClarificationQu
     if len(matches) > 1:
         return _reask(ctx, question, reason="ambiguous_multiple_lines", required_field="line")
     chosen = matches[0]
+    inherited_quantity = (
+        question.fields.quantity
+        if operation == question.original_intent
+        and operation in ("add", "set_total", "increment", "decrement", "multiply")
+        else None
+    )
     return _would_mutate(
         ctx,
         operation=operation,
         target_dish_id=chosen.dish_id,
         target_line_id=chosen.private_id,
-        quantity=quantity if quantity is not None else question.fields.quantity,
+        quantity=quantity if quantity is not None else inherited_quantity,
         factor=factor,
         preconditions=_line_preconditions(),
+        selected_evidence=_act_evidence(act),
         pending_action="consume",
     )
 
@@ -1472,6 +1704,7 @@ def _answer_budget_pending(act, ctx: ImmutableTurnContext, question: Clarificati
                 field_evidence=evidence,
                 source_frame=question.source_frame or ctx.browse_context,
                 history_epoch=question.history_epoch,
+                origin=question,
             )
             return _clarify(
                 "budget_amount_missing",
@@ -1487,6 +1720,7 @@ def _answer_budget_pending(act, ctx: ImmutableTurnContext, question: Clarificati
             budget_change=change or "set",
             budget_amount=amount,
             preconditions=_budget_preconditions(),
+            selected_evidence=_act_evidence(act),
             pending_action="consume",
         )
     # which_budget_amount
@@ -1514,6 +1748,7 @@ def _answer_budget_pending(act, ctx: ImmutableTurnContext, question: Clarificati
         budget_change=change,
         budget_amount=act.amount.value,
         preconditions=_budget_preconditions(),
+        selected_evidence=_act_evidence(act),
         pending_action="consume",
     )
 
@@ -1530,18 +1765,25 @@ def _answer_quantity_pending(act, ctx: ImmutableTurnContext, question: Clarifica
         return result.resolution
     chosen = result.target
     source = ctx.result_set if chosen["source"] == "result" else None
+    inherited_quantity = (
+        question.fields.quantity
+        if act.kind == question.original_intent
+        and act.kind in ("add", "set_total", "increment", "decrement", "multiply")
+        else None
+    )
     return _would_mutate(
         ctx,
         operation=act.kind,
         target_dish_id=chosen["dish_id"],
         target_line_id=chosen["line_id"],
-        quantity=quantity if quantity is not None else question.fields.quantity,
+        quantity=quantity if quantity is not None else inherited_quantity,
         factor=factor,
         preconditions=(
             _card_preconditions(ctx) if chosen["source"] == "result"
             else _line_preconditions()
         ),
         source=source,
+        selected_evidence=_act_evidence(act),
         pending_action="consume",
     )
 
@@ -1552,15 +1794,27 @@ def _answer_quantity_pending(act, ctx: ImmutableTurnContext, question: Clarifica
 
 def resolve_state(proposal, context, original_evidence) -> Resolution:
     """Resolve one proposal against an immutable context without any effects."""
-    if not isinstance(proposal, tt.ProposedTurnV1):
+    if type(proposal) is not tt.ProposedTurnV1:
         return _reject("invalid_proposal")
+    validated_proposal, failure = ti._revalidate_proposal_instance(proposal)
+    if failure is not None or validated_proposal is None:
+        return _reject("invalid_proposal")
+    proposal = validated_proposal
     if not isinstance(context, ImmutableTurnContext):
+        return _reject("invalid_context")
+    try:
+        context = validate_internal(ImmutableTurnContext, context)
+    except Exception:  # noqa: BLE001 - malformed context fails closed
         return _reject("invalid_context")
     if (
         type(original_evidence) is not str
         or not original_evidence.strip()
         or len(original_evidence) > tt.MAX_UTTERANCE_CHARS
     ):
+        return _reject("invalid_evidence")
+    try:
+        original_evidence.encode("utf8")
+    except UnicodeEncodeError:
         return _reject("invalid_evidence")
     if not _verify_evidence(proposal, original_evidence):
         return _reject("evidence_not_grounded")
@@ -1593,12 +1847,22 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
             )
         )
         pending_action = "clear" if sensitive or context.pending_issue else "keep"
-        return _ack(
+        result = _ack(
             "greeting" if kind == "greeting" else "acknowledge",
             "greeting" if kind == "greeting" else "acknowledged",
             pending_action=pending_action,
             retire_result_set=True,
         )
+        if (
+            pending_action == "keep"
+            and isinstance(context.pending, ClarificationQuestionV3)
+        ):
+            result = result.model_copy(update={
+                "carried_question": context.pending.model_copy(update={
+                    "lineage_revision": context.chat_revision,
+                })
+            })
+        return result
 
     if kind in ("browse", "refine"):
         if context.pending_issue is not None:
@@ -1614,10 +1878,7 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
         return result
 
     if kind == "read_history":
-        if (
-            act.scope in ("usual", "last", "favorite")
-            and not context.memory_enabled
-        ):
+        if not context.memory_enabled:
             return _clarify(
                 "memory_disabled",
                 pending_action="clear" if context.pending_issue else "keep",
@@ -1726,6 +1987,7 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
             budget_change=change or "set",
             budget_amount=amount,
             preconditions=_budget_preconditions(),
+            selected_evidence=_act_evidence(act),
             pending_action=pending_action,
         )
 
@@ -1761,12 +2023,28 @@ def resolve_state(proposal, context, original_evidence) -> Resolution:
         )
 
     if kind in ("add", "set_total", "increment", "decrement", "multiply", "remove", "swap"):
+        target = getattr(act, "target", None)
+        if (
+            target is not None
+            and target.kind == "single_own_line"
+            and len(context.visible_own_lines) > 1
+            and not _alias_grounded(target.alias, original_evidence)
+        ):
+            return _clarify(
+                "ambiguous_multiple_lines",
+                required_field="line",
+                pending_action="keep",
+            )
         if isinstance(context.pending, ClarificationQuestionV3):
-            if context.pending.kind == "which_card" and kind != "swap":
+            same_intent = context.pending.original_intent == kind
+            if same_intent and context.pending.kind == "which_card" and kind != "swap":
                 return _answer_which_card(act, context, context.pending)
-            if context.pending.kind == "which_owned_line" and kind != "swap":
+            if same_intent and context.pending.kind == "which_owned_line" and kind != "swap":
                 return _answer_which_line(act, context, context.pending)
-            if context.pending.kind in ("which_quantity", "which_quantity_operation"):
+            if context.pending.kind in ("which_quantity", "which_quantity_operation") and (
+                context.pending.original_intent == kind
+                or context.pending.kind == "which_quantity_operation"
+            ):
                 return _answer_quantity_pending(act, context, context.pending)
         result = _resolve_action(act, context)
         if (
