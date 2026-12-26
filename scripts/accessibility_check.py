@@ -87,10 +87,10 @@ def check_accessibility(browser, url):
 
     def budget_name(page):
         opener = page.locator("aside.cart").get_by_role(
-            "button", name="Edit order budget", exact=True
+            "button", name="View order budget", exact=True
         )
         open_with_keyboard(opener)
-        expect(page.locator("dialog[open]")).to_be_visible()
+        expect(page.get_by_role("dialog", name="Order budget")).to_be_visible()
         page.keyboard.press("Escape")
         expect_closed(page, opener)
 
@@ -123,9 +123,9 @@ def check_accessibility(browser, url):
         cart = page.get_by_role("button", name="Open cart", exact=True)
         open_with_keyboard(cart)
         page.locator("dialog[open]").get_by_role(
-            "button", name="Edit order budget", exact=True
+            "button", name="View order budget", exact=True
         ).click()
-        expect(page.get_by_role("dialog", name="Your preferences")).to_be_visible()
+        expect(page.get_by_role("dialog", name="Order budget")).to_be_visible()
         page.get_by_role("button", name="Close", exact=True).click()
         expect_closed(page, cart)
 

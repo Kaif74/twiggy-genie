@@ -115,6 +115,8 @@ class Basket(Result):
     items: list[Item] = []
     total: int | None = None
     budget: int | None = None
+    order_limit: int | None = None
+    owner_saved_budget: int | None = None
     revision: int | None = None
     group: bool = False
     closed: bool = False

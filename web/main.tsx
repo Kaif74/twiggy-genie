@@ -74,6 +74,8 @@ type Line = {
 type Basket = {
   items: Line[];
   budget: number;
+  order_limit?: number | null;
+  owner_saved_budget?: number | null;
   total: number;
   eta_minutes: number;
   revision: number;
@@ -84,6 +86,17 @@ type Basket = {
   blockers: string[];
   members: string[];
   closed: boolean;
+};
+type BudgetRead = {
+  owner: string;
+  cartId: string;
+  status: "loading" | "ready" | "unavailable";
+  basket?: Basket;
+};
+type ProfileRead = {
+  owner: string;
+  status: "loading" | "ready" | "unavailable";
+  profile?: User;
 };
 type Order = {
   order_id: string;
@@ -300,7 +313,9 @@ function ProfileEditor({
   auth?: boolean;
 }) {
   const [profile, set] = useState<Profile>(user.profile);
-  const [name, setName] = useState(user.demo ? "" : user.name);
+  // A guest may save a real display name without signing up. Only the
+  // registration form should start with an empty name for a guest.
+  const [name, setName] = useState(auth && user.demo ? "" : user.name);
   const [signup, sign] = useState(true);
   const [prefs, update] = useState(user.preferences);
   const [error, fail] = useState("");
@@ -396,7 +411,7 @@ function ProfileEditor({
               </select>
             </label>
             <label>
-              Budget (₹)
+              Saved budget (₹)
               <input
                 min={0}
                 max={1000000}
@@ -409,6 +424,10 @@ function ProfileEditor({
               />
             </label>
           </div>
+          <small>
+            Saved budget is your usual spending preference. Changing it does not
+            remove an explicit order cap.
+          </small>
           <label>
             Delivery address
             <input
@@ -548,10 +567,87 @@ function ProfileEditor({
     </form>
   );
 }
+function BudgetDetails({
+  cart,
+  canPrepare,
+  hasDraft,
+  prepare,
+  preferences,
+  refresh,
+}: {
+  cart: Basket;
+  canPrepare: boolean;
+  hasDraft: boolean;
+  prepare: () => void;
+  preferences: React.MouseEventHandler<HTMLButtonElement>;
+  refresh: () => void;
+}) {
+  const capKnown = cart.order_limit !== undefined;
+  const canManage = cart.host && !cart.closed;
+  return (
+    <div className="form">
+      <p>
+        <b>Current effective limit: ₹{cart.budget}</b>
+        <br />
+        ₹{cart.total} spent
+      </p>
+      <p>
+        <b>Explicit order cap:</b>{" "}
+        {!capKnown
+          ? "Unavailable. Reopen the cart to refresh."
+          : cart.order_limit === null
+            ? "Not set"
+            : "₹" + cart.order_limit}
+      </p>
+      {canManage ? (
+        <>
+          <p>
+            <b>Your saved budget: ₹{cart.owner_saved_budget}</b>
+            <br />
+            Your saved budget is your usual spending preference, while an
+            explicit order cap applies to this cart. The effective limit is
+            the lower of that cap and your saved budget (or an already-approved
+            one-time allowance). Changing the saved budget cannot override
+            an explicit cap.
+          </p>
+          <p className="fine">
+            To change this cart's cap deliberately, prepare the limit command
+            below, enter the amount (0–999999) and send it in chat. This does not change
+            your saved budget. Review the cart again before confirming.
+          </p>
+          <button
+            className="primary"
+            disabled={!capKnown || !canPrepare || hasDraft}
+            onClick={prepare}
+          >
+            Prepare order-limit change in chat
+          </button>
+          {hasDraft && (
+            <small>Finish or clear your current chat draft first.</small>
+          )}
+          <small>Nothing changes until you review and send the command.</small>
+        </>
+      ) : (
+        <p>
+          {cart.closed
+            ? "This cart is closed."
+            : "Only the group host can change the group order limit. Your saved budget does not change the group's limit."}
+        </p>
+      )}
+      <small>Checked when opened. Refresh to check for changes from another tab.</small>
+      <button type="button" onClick={refresh}>Refresh budget</button>
+      <button type="button" onClick={preferences}>
+        Edit my saved budget in Preferences
+      </button>
+    </div>
+  );
+}
 function App() {
   const joiningGroup = useRef(false);
   const [user, U] = useState<User>(),
     [cart, C] = useState<Basket>(),
+    [budgetView, setBudgetView] = useState<BudgetRead>(),
+    [profileView, setProfileView] = useState<ProfileRead>(),
     [orders, O] = useState<Order[]>([]),
     [historyState, historyStatus] = useState<
       "loading" | "ready" | "unavailable"
@@ -607,7 +703,9 @@ function App() {
   );
   const error = (e: unknown) => E(e instanceof Error ? e.message : String(e));
   const orderRead = useRef(0),
-    cartRead = useRef(0);
+    cartRead = useRef(0),
+    budgetRead = useRef(0),
+    profileRead = useRef(0);
   const activeModal = useRef(modal);
   activeModal.current = modal;
   const recoveryAccount = useRef<string | null>(null);
@@ -615,7 +713,35 @@ function App() {
     sending = useRef(false);
   const view = useRef({ user: user?.id, group });
   view.current = { user: user?.id, group };
+  const preparedBudget = useRef<{ owner: string; cartId: string; prefix: string } | null>(null);
   const recoveryPending = recovery === "checking" || recovery === "unavailable";
+
+  // A prepared limit command is bound to the view that requested it. A
+  // customer can edit the amount, but must not carry that command into a
+  // different account or personal/group cart. Ordinary drafts are untouched.
+  useLayoutEffect(() => {
+    const draft = preparedBudget.current;
+    if (draft && (draft.owner !== user?.id || draft.cartId !== (group || user?.id))) {
+      preparedBudget.current = null;
+      I("");
+      E("The prepared order-limit command was cleared because your cart changed.");
+    }
+  }, [user?.id, group]);
+
+  function preparedBudgetReady(text: string) {
+    const draft = preparedBudget.current;
+    if (!draft) return true;
+    const amount = text.slice(draft.prefix.length).trim();
+    return text.startsWith(draft.prefix) && /^\d{1,6}$/.test(amount);
+  }
+  function editDraft(text: string) {
+    const draft = preparedBudget.current;
+    if (draft && !text.startsWith(draft.prefix) && text !== draft.prefix.trimEnd()) {
+      // Replacing the command with unrelated text restores an ordinary draft.
+      preparedBudget.current = null;
+    }
+    I(text);
+  }
 
   async function readHistory() {
     const read = ++orderRead.current;
@@ -677,6 +803,67 @@ function App() {
       })
       .catch(error);
   }
+  function refreshProfile() {
+    const owner = view.current.user;
+    if (!owner || accountTransitioning) return;
+    const read = ++profileRead.current;
+    setProfileView({ owner, status: "loading" });
+    const current = () => read === profileRead.current &&
+      view.current.user === owner && activeModal.current === "profile" &&
+      !accountTransitioning;
+    api("me")
+      .then((profile: User) => {
+        if (!current()) return;
+        if (profile?.id !== owner || !profile.profile || typeof profile.name !== "string")
+          throw Error("Current preferences unavailable.");
+        setProfileView({ owner, status: "ready", profile });
+        U(profile);
+      })
+      .catch(() => {
+        if (current()) setProfileView({ owner, status: "unavailable" });
+      });
+  }
+  function refreshBudget() {
+    const owner = view.current.user;
+    const selected = view.current.group;
+    const cartId = selected || owner;
+    if (!owner || !cartId || accountTransitioning) return;
+    const read = ++budgetRead.current;
+    const version = ++cartRead.current;
+    setBudgetView({ owner, cartId, status: "loading" });
+    const current = () => read === budgetRead.current &&
+      view.current.user === owner && view.current.group === selected &&
+      activeModal.current === "budget" && !accountTransitioning;
+    api("cart" + (selected ? "?cart_id=" + encodeURIComponent(selected) : ""))
+      .then((basket: Basket) => {
+        if (!current()) return;
+        if (
+          basket?.cart_id !== cartId || !Array.isArray(basket.items) ||
+          typeof basket.revision !== "number" || typeof basket.budget !== "number" ||
+          typeof basket.total !== "number" || typeof basket.host !== "boolean" ||
+          (basket.order_limit !== null && typeof basket.order_limit !== "number") ||
+          (basket.host && typeof basket.owner_saved_budget !== "number")
+        ) throw Error("Current budget unavailable.");
+        setBudgetView({ owner, cartId, status: "ready", basket });
+        if (version === cartRead.current) {
+          // A delayed HTTP response cannot overwrite a newer group event.
+          C((previous) => previous?.cart_id === cartId &&
+            previous.revision > basket.revision ? previous : basket);
+        }
+      })
+      .catch(() => {
+        if (current()) setBudgetView({ owner, cartId, status: "unavailable" });
+      });
+  }
+  // Repeat the read if a newer cart revision arrives while the details are
+  // open. Do not display either an older snapshot or another cart as current.
+  useEffect(() => {
+    if (
+      modal === "budget" && budgetView?.status === "ready" && budgetView.basket &&
+      cart?.cart_id === budgetView.cartId && cart.revision > budgetView.basket.revision
+    ) refreshBudget();
+  }, [modal, cart?.cart_id, cart?.revision, budgetView]);
+
   // A lost receipt is not evidence of a failed checkout. Never replay the
   // mutation: invalidate older reads and reconcile the actual account state.
   async function reconcileInterruptedTurn(owner: string) {
@@ -898,6 +1085,15 @@ function App() {
   }, [err]);
   async function send(text = input) {
     if (!text.trim() || busy || !user || accountTransitioning) return;
+    const draft = preparedBudget.current;
+    if (draft && (draft.owner !== user.id || draft.cartId !== (group || user.id))) {
+      preparedBudget.current = null;
+      I("");
+      E("The prepared order-limit command belonged to another cart. Prepare it again here.");
+      return;
+    }
+    if (text === input && !preparedBudgetReady(text)) return;
+    preparedBudget.current = null;
     I("");
     if (
       sending.current ||
@@ -1015,7 +1211,7 @@ function App() {
     rec.current = api;
     api.lang = "en-IN";
     api.onresult = (e: any) => {
-      I(e.results[0][0].transcript);
+      editDraft(e.results[0][0].transcript);
       textbox.current?.focus();
     };
     api.onerror = () => {
@@ -1124,6 +1320,12 @@ function App() {
     );
   }
   const profile = user?.profile;
+  const freshBudget = budgetView?.status === "ready" &&
+    budgetView.owner === user?.id && budgetView.cartId === (group || user?.id) &&
+    (cart?.cart_id !== budgetView.cartId ||
+      cart.revision <= (budgetView.basket?.revision ?? -1))
+    ? budgetView.basket
+    : undefined;
   const open =
     (id: string): React.MouseEventHandler<HTMLButtonElement> =>
     (event) => {
@@ -1131,6 +1333,8 @@ function App() {
       E("");
       setGroupNotice("");
       show(id);
+      if (id === "budget") refreshBudget();
+      if (id === "profile") refreshProfile();
     };
   const side = (
     <>
@@ -1161,6 +1365,7 @@ function App() {
           setTimeout(() => textbox.current?.focus(), 60);
           show("");
           M([]);
+          preparedBudget.current = null;
           I("");
         }}
       >
@@ -1314,7 +1519,12 @@ function App() {
       <div className="budget" hidden={recoveryPending}>
         <div className="flex justify-between">
           <b>Order budget</b>
-          <button aria-label="Edit order budget" onClick={open("profile")}>
+          <button
+            aria-label="View order budget"
+            title="View order budget"
+            disabled={!cart || cart.cart_id !== (group || user?.id)}
+            onClick={open("budget")}
+          >
             <SlidersHorizontal size={16} />
           </button>
         </div>
@@ -1532,7 +1742,9 @@ function App() {
                 No {profile.allergens.map(pretty).join(", ")}
               </button>
             )}
-            <button onClick={open("profile")}>₹{profile?.budget} budget</button>
+            <button onClick={open("profile")}>
+              ₹{profile?.budget} saved budget
+            </button>
           </div>
           <form
             className="composer"
@@ -1546,7 +1758,7 @@ function App() {
               aria-label="Message Genie"
               maxLength={800}
               value={input}
-              onChange={(e) => I(e.target.value)}
+              onChange={(e) => editDraft(e.target.value)}
               disabled={busy || !!recovery}
               placeholder={
                 listen
@@ -1582,7 +1794,7 @@ function App() {
             <button
               aria-label="Send"
               className="send"
-              disabled={!input.trim() || busy || !!recovery || !user}
+              disabled={!input.trim() || !preparedBudgetReady(input) || busy || !!recovery || !user}
             >
               <ArrowUp />
             </button>
@@ -1612,6 +1824,7 @@ function App() {
               {
                 menu: "Menu",
                 profile: "Your preferences",
+                budget: "Order budget",
                 cart: "Cart",
                 group: "Group order",
                 browse: "Explore menus",
@@ -1624,21 +1837,83 @@ function App() {
         >
           {modal === "menu" && <div className="mobilemenu">{side}</div>}
           {modal === "cart" && basket}
-          {(modal === "profile" || modal === "auth") && (
+          {modal === "budget" && (
+            freshBudget ? (
+              <BudgetDetails
+                cart={freshBudget}
+                canPrepare={!busy && !recovery && !accountTransitioning}
+                hasDraft={!!input.trim()}
+                prepare={() => {
+                  // This is a draft, not an order cap change. The customer
+                  // must review and send the existing explicit host command.
+                  if (
+                    !freshBudget.host || freshBudget.closed || busy || recovery || input.trim() ||
+                    accountTransitioning || freshBudget.cart_id !== (group || user.id) ||
+                    view.current.user !== user.id || view.current.group !== group ||
+                    freshBudget.order_limit === undefined
+                  ) return;
+                  const prefix = freshBudget.group ? "set group limit " : "set limit ";
+                  // Do not copy a possibly stale amount into a new write.
+                  // The customer enters the exact desired cap and sends it.
+                  const command = prefix;
+                  preparedBudget.current = { owner: user.id, cartId: freshBudget.cart_id, prefix };
+                  show("");
+                  I(command);
+                  setTimeout(() => {
+                    if (
+                      view.current.user !== user.id || view.current.group !== group ||
+                      activeModal.current || textbox.current?.value !== command
+                    ) return;
+                    textbox.current.focus();
+                    textbox.current.setSelectionRange(prefix.length, command.length);
+                  }, 60);
+                }}
+                preferences={open("profile")}
+                refresh={refreshBudget}
+              />
+            ) : budgetView?.status === "unavailable" &&
+              budgetView.owner === user.id && budgetView.cartId === (group || user.id) ? (
+              <div className="form">
+                <p role="alert">Current budget unavailable. Retry to see the latest cart limit.</p>
+                <button type="button" onClick={refreshBudget}>Retry budget</button>
+                <button type="button" onClick={open("profile")}>
+                  Edit my saved budget in Preferences
+                </button>
+              </div>
+            ) : (
+              <p role="status">Loading the current cart budget…</p>
+            )
+          )}
+          {modal === "auth" && (
             <ProfileEditor
-              auth={modal === "auth"}
+              auth
               user={user}
-              save={(u) => {
-                if (modal === "auth") {
-                  publishAccountChange();
-                  return;
-                }
-                U(u);
-                show("");
-                M([]);
-                refresh();
-              }}
+              save={() => publishAccountChange()}
             />
+          )}
+          {modal === "profile" && (
+            profileView?.status === "ready" && profileView.owner === user.id && profileView.profile ? (
+              <ProfileEditor
+                user={profileView.profile}
+                save={(u) => {
+                  if (accountTransitioning || u.id !== view.current.user) {
+                    invalidateAccount();
+                    return;
+                  }
+                  U(u);
+                  show("");
+                  M([]);
+                  refresh();
+                }}
+              />
+            ) : profileView?.status === "unavailable" && profileView.owner === user.id ? (
+              <div className="form">
+                <p role="alert">Current preferences unavailable. Retry before making changes.</p>
+                <button type="button" onClick={refreshProfile}>Retry preferences</button>
+              </div>
+            ) : (
+              <p role="status">Loading your current preferences…</p>
+            )
           )}
           {modal === "voice" && (
             <>

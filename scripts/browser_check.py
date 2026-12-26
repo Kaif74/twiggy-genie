@@ -73,6 +73,9 @@ with sync_playwright() as p:
     from account_tab_check import check_account_tabs
 
     check_account_tabs(browser, url.rstrip("/"))
+    from profile_budget_check import check_profile_budget
+
+    check_profile_budget(browser, url)
     for w, h in [(1440, 900), (390, 844)]:
         page = browser.new_page(viewport={"width": w, "height": h})
         errors = []

@@ -186,7 +186,16 @@ def visible(summary, c, u):
 
 def cart(db, u, cart_id=None):
     c = locked(db, u, cart_id)
-    return visible(summarize(db, c, members(db, c), rows(db, c)), c, u)
+    people = members(db, c)
+    summary = visible(summarize(db, c, people, rows(db, c)), c, u)
+    # Read the cap, effective limit and (only for its owner) the saved
+    # preference under the same cart/member snapshot. Group guests must not
+    # see the host's saved profile amount. These live display fields are not
+    # part of the persisted checkout snapshot or approval contract.
+    result = {**summary, "order_limit": c.rules.get("max_total")}
+    if c.owner == u.id:
+        result["owner_saved_budget"] = people[c.owner].profile["budget"]
+    return result
 
 
 MESSAGES = {
@@ -391,6 +400,7 @@ def preview(db, u, cart_id=None):
     )
     return {
         **data["cart"],
+        "order_limit": c.rules.get("max_total"),
         "confirmation_id": raw,
         "expires_at": exp,
         "high_value": data["cart"]["total"] > 2000,
