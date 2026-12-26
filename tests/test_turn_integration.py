@@ -224,7 +224,12 @@ def test_shadow_observer_failures_timeouts_and_bad_input_never_raise_or_leak(mon
 
 
 def test_build_admitted_snapshot_is_bounded_copy_and_never_mutates_memory():
-    memory = {"browse_context": {"query": "dosa"}, "options": ["D0505"]}
+    memory = {
+        "browse_context": {"query": "dosa"},
+        "options": ["D0505"],
+        "private_canary": "secret",
+        "pending": {"version": 2, "budget_approval": "tok-secret"},
+    }
     before = copy.deepcopy(memory)
     snapshot = integ.build_admitted_snapshot(
         actor="u1",
@@ -235,11 +240,17 @@ def test_build_admitted_snapshot_is_bounded_copy_and_never_mutates_memory():
         cart_revision=3,
         now=1000.0,
         memory=memory,
-        request_digest="req-1",
+        request_key="req-1",
+        payload_fingerprint="payload-1",
+        memory_enabled=False,
     )
     assert memory == before
     assert snapshot["actor"] == "u1"
-    assert snapshot["state"] == before
+    assert snapshot["state"] == {"browse_context": {"query": "dosa"}}
+    assert "private_canary" not in str(snapshot)
+    assert "tok-secret" not in str(snapshot)
+    assert snapshot["request_key"] == "req-1"
+    assert snapshot["payload_fingerprint"] == "payload-1"
     assert snapshot["cart_revision"] == 3
     ctx = build_turn_context(snapshot)
     assert ctx.browse_context.query == "dosa"
@@ -321,9 +332,9 @@ async def test_agent_integration_off_has_no_observer_work_and_shadow_preserves_r
 
 def test_integration_purity_and_default_off_flag_absent_from_client_contract():
     allowed = {
-        "__future__", "asyncio", "copy", "hashlib", "os", "threading",
-        "time", "typing", "pydantic", "genie.turn_types",
-        "genie.turn_interpreter", "genie.turn_context",
+        "__future__", "asyncio", "collections", "copy", "hashlib", "os",
+        "queue", "threading", "time", "typing", "pydantic",
+        "genie.turn_types", "genie.turn_interpreter", "genie.turn_context",
         "genie.state_resolver", "genie.turn_compiler", "genie.turn_shadow",
     }
     tree = ast.parse((ROOT / "genie" / "turn_integration.py").read_text("utf8"))

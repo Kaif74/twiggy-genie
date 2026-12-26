@@ -635,12 +635,14 @@ def test_pure_p2_modules_have_no_forbidden_imports_or_production_references(monk
         "dataclasses",
         "hashlib",
         "json",
+        "math",
         "re",
         "typing",
         "unicodedata",
         "pydantic",
         "genie.turn_types",
         "genie.turn_context",
+        "genie.turn_interpreter",
     }
     for name in ("turn_context.py", "state_resolver.py"):
         path = ROOT / "genie" / name
@@ -668,6 +670,7 @@ def test_pure_p2_modules_have_no_forbidden_imports_or_production_references(monk
         "turn_types.py", "turn_interpreter.py", "turn_context.py",
         "state_resolver.py", "turn_compiler.py", "turn_shadow.py",
         "turn_integration.py", "turn_reads.py", "turn_actions.py",
+        "turn_scenarios.py",
     }
     for path in (ROOT / "genie").glob("*.py"):
         if path.name in pure_names:
