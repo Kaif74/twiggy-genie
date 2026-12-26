@@ -1862,9 +1862,19 @@ class Turn:
         if previous_epoch is not None and not self.personalization_current(previous_epoch):
             previous_reply = None
         shadow_snapshot = None
+        shadow_pre_state = None
         if os.getenv("GENIE_TURN_OBSERVER", "legacy").strip().lower() == "shadow":
             try:
                 from . import turn_integration
+                preferences = (
+                    self.user.preferences
+                    if isinstance(getattr(self.user, "preferences", None), dict)
+                    else {}
+                )
+                enabled = preferences.get("enabled") is True
+                shadow_pre_state = {
+                    "cart_revision": getattr(self.admission, "cart_revision", 0),
+                }
                 shadow_snapshot = turn_integration.build_admitted_snapshot(
                     actor=self.user.id,
                     cart=self.admission.cart,
@@ -1874,7 +1884,14 @@ class Turn:
                     cart_revision=getattr(self.admission, "cart_revision", 0),
                     now=d.now(),
                     memory=self.mem,
+                    request_key=self.admission.request,
                     request_digest=self.admission.request,
+                    payload_fingerprint=getattr(self.admission, "payload_fingerprint", ""),
+                    memory_enabled=enabled,
+                    memory_epoch=memory_epoch(preferences) if enabled else None,
+                    policy_version=None,
+                    profile_version=getattr(self.admission, "profile_version", None),
+                    membership_version=None,
                 )
             except Exception:  # noqa: BLE001 - observer errors never alter primary
                 shadow_snapshot = None
@@ -1958,8 +1975,18 @@ class Turn:
         if shadow_snapshot is not None:
             try:
                 from . import turn_integration
+                outcome = turn_integration.materialize_legacy_outcome(
+                    reply=answer,
+                    pre_state=shadow_pre_state,
+                    post_state=shadow_pre_state,
+                    guard_state="ok",
+                    replay_state="ok",
+                    evidence_complete=True,
+                )
+                turn_key = self.admission.request
+                turn_integration.record_legacy_outcome(turn_key, outcome)
                 await turn_integration.observe_shadow_nonblocking(
-                    shadow_snapshot, self.text,
+                    shadow_snapshot, self.text, turn_key=turn_key,
                 )
             except Exception:  # noqa: BLE001 - observer errors never alter primary
                 log.debug("Shadow observer skipped after an error.")
