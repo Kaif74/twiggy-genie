@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 import json
 from pathlib import Path
 
@@ -12,7 +11,6 @@ from pydantic import ValidationError
 
 from genie import turn_shadow as sh
 from genie.turn_compiler import CompileClarify, CompileReject, CompileWouldMutate
-from tests.turn_p3_fixtures import dish, facts, mutate, result_context
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "intent_action" / "p3_p4_scenarios.json"

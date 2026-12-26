@@ -127,7 +127,7 @@
       "category": "shadow_identity",
       "decision": {"kind": "noop", "reason": "legacy_read_route"},
       "legacy": {"kind": "read", "result_count": 2, "mutated": false},
-      "expected": "equivalent_no_write"
+      "expected": "equivalent"
     }
   ]
 }
