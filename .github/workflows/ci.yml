@@ -156,4 +156,4 @@ jobs:
           with psycopg.connect(os.environ["DATABASE_URL"].replace("postgresql+psycopg://", "postgresql://", 1), autocommit=True) as conn:
               conn.execute("CREATE DATABASE twiggy_replay_test")
           PY
-          python -m pytest -q tests/test_chat_replay.py tests/test_api_mcp.py::test_chat_ndjson_stream_tool_trace_replay_and_reset
+          python -m pytest -q tests/test_chat_replay.py tests/test_visible_chat_scope.py tests/test_api_mcp.py::test_chat_ndjson_stream_tool_trace_replay_and_reset

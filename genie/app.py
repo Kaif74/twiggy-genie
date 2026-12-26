@@ -557,16 +557,37 @@ async def events(req: Request, cart_id: str | None = None, order_id: str | None 
     )
 
 
-class Message(Target):
+class ChatTarget(Target):
+    # Client-generated opaque per-mounted-view identifier; not authentication.
+    view_id: str | None = Field(None, min_length=16, max_length=100, pattern=r"^[a-zA-Z0-9_-]+$")
+
+
+class Selection(Strict):
+    dish_id: str = Field(pattern=r"^D[0-9]{4}$")
+    result_set_id: str | None = Field(None, min_length=16, max_length=100)
+    shared: bool = False
+
+
+class Message(ChatTarget):
     text: str = Field(min_length=1, max_length=800)
     request_id: str = Field(min_length=8, max_length=100)
+    selection: Selection | None = None
+
+
+def require_visible_browser_scope(req, body):
+    # Older cached browser bundles predate view IDs. They must refresh rather
+    # than silently use the legacy single conversation across visible tabs.
+    # Programmatic API callers without Fetch Metadata retain that contract.
+    if body.view_id is None and (req.headers.get("sec-fetch-mode") or req.headers.get("sec-fetch-site")):
+        raise d.Problem("CHAT_VIEW_REQUIRED", "Refresh this page to safely continue your conversation.")
 
 
 @app.post("/api/chat/reset")
-def reset(req: Request, body: Target):
+def reset(req: Request, body: ChatTarget):
+    require_visible_browser_scope(req, body)
     with d.transaction() as db:
         u = d.identify(db, token(req), True)
-        replay.reset(db, u, body.cart_id, token(req))
+        replay.reset(db, u, body.cart_id, token(req), body.view_id)
     return {"ok": True}
 
 
@@ -574,15 +595,17 @@ def reset(req: Request, body: Target):
 async def chat(req: Request, body: Message):
     from .agent import stream
 
+    require_visible_browser_scope(req, body)
     u = person(req)
     throttle(("chat", u.id), 30)
-    admission = replay.reserve(token(req), u, body.text, body.request_id, body.cart_id)
+    selection = body.selection.model_dump() if body.selection else None
+    admission = replay.reserve(token(req), u, body.text, body.request_id, body.cart_id, body.view_id, selection)
     if isinstance(admission, d.Problem):
         raise admission
     return StreamingResponse(
         stream(
             app, token(req), u, body.text, body.request_id, body.cart_id,
-            admission=admission,
+            admission=admission, view_id=body.view_id, selection=selection,
         ),
         media_type="application/x-ndjson",
         headers={"X-Accel-Buffering": "no"},

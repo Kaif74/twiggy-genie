@@ -544,16 +544,29 @@ class Turn:
     async def choice(self, state):
         s = self.s
         explicit = re.search(r"d\d{4}", s)
+        selected = self.admission.selection
+        shown = self.mem.get("result_set") or {}
+        visible_options = shown.get("options", [])
         if explicit:
             did = explicit[0].upper()
         else:
             idx = 1 if "second" in s else 2 if "third" in s else 0
-            if len(self.mem.get("options", [])) <= idx:
+            if len(visible_options) <= idx:
                 return result("Which dish would you like?", "clarify")
-            did = self.mem["options"][idx]
+            did = visible_options[idx]
+        # An explicit menu/typed item outside the latest result set never
+        # acquires that unrelated search's editable cap or quantity.
+        from_result = (bool(selected["result_set_id"]) if selected else did in visible_options)
+        if from_result and (
+            shown.get("generation") != self.admission.generation
+            or shown.get("expires", 0) <= d.now()
+            or did not in visible_options
+        ):
+            return result("These options have expired. Ask for fresh suggestions.", "clarify")
+        if not explicit and not from_result:
+            return result("Which dish would you like?", "clarify")
         rules = self.mem.get("rules", {})
-        frame = BrowseFrame.load(self.mem.get("browse_context"))
-        spend = frame.spend if frame else self.mem.get("options_spend")
+        spend = shown.get("spend") if from_result else None
         if spend is not None:
             # Choosing a dish converts the active browse limit into a cart
             # constraint. Commerce still combines it with stored cart rules.
@@ -562,12 +575,12 @@ class Turn:
         args = {
             **self.scope,
             "dish_id": did,
-            "quantity": self.mem.get("quantity", 1),
+            "quantity": shown.get("quantity", 1) if from_result else 1,
             "constraints": rules if self.mem.get("host") else None,
             "shared": s.startswith("shared "),
         }
-        if not explicit and self.mem.get("options_revision") is not None:
-            args["expected_revision"] = self.mem["options_revision"]
+        if from_result:
+            args["expected_revision"] = shown["cart_revision"]
         return await self.edit(args)
 
     async def continue_search(self, request):
@@ -1108,6 +1121,26 @@ class Turn:
                 )
                 if remember:
                     self.mem["reply_context"] = next_context
+        if answer["kind"] == "options" and answer.get("options"):
+            # The result set is an immutable server-side selection reference,
+            # not a checkout authorization or an LLM-generated capability.
+            frame = BrowseFrame.load(self.mem.get("browse_context"))
+            shown = {
+                "id": d.uid(),
+                "options": [dish["id"] for dish in answer["options"]],
+                "generation": self.admission.generation,
+                "origin_revision": self.admission.revision,
+                "cart_revision": self.mem["options_revision"],
+                "quantity": self.mem.get("quantity", 1),
+                "spend": frame.spend if frame else self.mem.get("options_spend"),
+                "frame": frame.model_dump() if frame else {},
+                "expires": d.now() + 300,
+            }
+            self.mem["result_set"] = shown
+            answer["result_set"] = {k: shown[k] for k in ("id", "expires", "cart_revision")}
+        elif self.s not in ("cart", "view cart", "show cart", "show my cart"):
+            for key in ("result_set", "options", "options_revision", "options_spend"):
+                self.mem.pop(key, None)
         return {**answer, "trace": self.trace, "usage": self.usage}
 
 
@@ -1123,9 +1156,11 @@ async def conversation(
     live=False,
     evaluation=False,
     admission=None,
+    view_id=None,
+    selection=None,
 ):
     if admission is None:
-        admission = replay.reserve(raw, user, text, request_id, cart_id)
+        admission = replay.reserve(raw, user, text, request_id, cart_id, view_id, selection)
     if isinstance(admission, d.Problem):
         raise admission
     if isinstance(admission, dict):
@@ -1187,7 +1222,7 @@ async def emit_text(reply, queue):
         await asyncio.sleep(0.018)
 
 
-async def stream(app, raw, user, text, request_id, cart_id, admission=None):
+async def stream(app, raw, user, text, request_id, cart_id, admission=None, view_id=None, selection=None):
     queue = asyncio.Queue()
 
     async def produce():
@@ -1200,10 +1235,10 @@ async def stream(app, raw, user, text, request_id, cart_id, admission=None):
                 cart_id,
                 app=app,
                 notify=queue.put,
-                admission=admission,
+                admission=admission, view_id=view_id, selection=selection,
                 live=bool(os.getenv("GENIE_MODEL") or os.getenv("DEEPSEEK_API_KEY")),
             )
-            replay.delivery(raw, user, request_id, cart_id)
+            replay.delivery(raw, user, request_id, cart_id, view_id)
             await emit_text(reply, queue)
             await queue.put({"done": reply})
         except Exception as e:
@@ -1226,7 +1261,7 @@ async def stream(app, raw, user, text, request_id, cart_id, admission=None):
                 # Graph completion can precede animated text by several
                 # seconds. Do not send old cards after a newer reset/turn.
                 try:
-                    entry.update(replay.delivery(raw, user, request_id, cart_id))
+                    entry.update(replay.delivery(raw, user, request_id, cart_id, view_id))
                 except d.Problem as problem:
                     entry = {"error": str(problem), "code": problem.body["code"]}
             yield json.dumps(entry) + "\n"
