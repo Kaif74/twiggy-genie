@@ -151,7 +151,9 @@ def catalogue(
     diet=None,
     allergens=None,
     max_price=None,
+    min_price=None,
     min_rating=None,
+    min_dish_rating=None,
     max_eta=None,
     min_spice=None,
     max_spice=None,
@@ -164,6 +166,13 @@ def catalogue(
     quantity=1,
     shared=False,
 ):
+    for bound in (min_price, max_price):
+        if bound is not None and (type(bound) is not int or bound < 0):
+            raise ValueError("Price bounds must be nonnegative integer rupees.")
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValueError("Minimum price exceeds maximum price.")
+    if min_dish_rating is not None and (not math.isfinite(min_dish_rating) or not 0 <= min_dish_rating <= 5):
+        raise ValueError("Dish rating must be from 0 to 5.")
     p = user.profile
     policy_rules = {}
     if cart_id is not None:
@@ -221,10 +230,14 @@ def catalogue(
         # A named restaurant can still have an empty filtered menu.
         if cuisine and cuisine.lower() not in r["cuisine"].lower():
             continue
+        if min_dish_rating is not None and d["rating"] < min_dish_rating:
+            continue
         eta = r["travel_minutes"] + d["prep_minutes"]
         if max_eta != None and eta > max_eta:
             continue
-        if max_price != None and d["price"] > max_price:
+        if max_price is not None and d["price"] > max_price:
+            continue
+        if min_price is not None and d["price"] < min_price:
             continue
         if min_spice != None and d["spice_level"] < min_spice:
             continue

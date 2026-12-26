@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from pydantic import Field, TypeAdapter, ValidationError
 
 from . import db as d
+from .browse import BrowseTask
 from .cart_actions import Operation, norm
 from .catalog import Restrictions, Strict
 from .commerce import locked
@@ -70,6 +71,9 @@ class ReadOffer(PendingBase):
     restaurant: str = Field(default="", max_length=80)
     min_spice: int | None = Field(default=None, ge=0, le=5)
     max_spice: int | None = Field(default=None, ge=0, le=5)
+    # Snapshot read-only task constraints when the offer is issued. This is
+    # not an approval and cannot grant or revoke any checkout capability.
+    browse_task: BrowseTask | None = None
 
 
 class LineOption(Strict):

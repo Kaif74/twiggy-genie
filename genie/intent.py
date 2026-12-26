@@ -10,12 +10,19 @@ from typing import Literal
 
 import httpx
 from pydantic import BaseModel, Field
+from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy.exc import SQLAlchemyError
 
 from .cart_actions import negative_action, quantity_like, quantity_operation
 from .catalog import Diet, normalize
 from .db import REST, ROOT
 from .food_declarations import declarations
+from .money import (
+    MoneyRange,
+    neutralize_price_comparators_for_food,
+    parse_browse_quantity,
+    parse_money,
+)
 from .quota import QuotaExceeded, reserve_chat_request
 
 DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
@@ -46,6 +53,9 @@ class Intent(BaseModel):
         ge=0,
         description="Inclusive rupee maximum for the whole order if specified",
     )
+    # Numeric authority is derived only on the server. The provider tool
+    # schema cannot invent a typed range.
+    money: SkipJsonSchema[MoneyRange | None] = None
     minutes: int | None = Field(None, ge=1)
     quantity: int = Field(1, ge=1, le=100)
     spice: Literal["mild", "spicy", "any"] = "any"
@@ -403,7 +413,7 @@ def _allergen_labels(subject):
 
 def requested_allergens(text):
     """Recognise explicit positive ingredient requests, not avoidance phrases."""
-    subject = text.casefold()
+    subject = neutralize_price_comparators_for_food(text).casefold()
     found = set()
     for label, pattern in ALLERGEN_PATTERNS:
         for match in re.finditer(pattern, subject):
@@ -643,7 +653,7 @@ def _legacy_food_restrictions(text):
 
     Keep list punctuation and ignore the named restaurant, not ingredients.
     """
-    subject = text.casefold().replace("’", "'")
+    subject = neutralize_price_comparators_for_food(text).casefold().replace("’", "'")
     # A cart-action opt-out is not an ingredient restriction. Match only
     # a pronoun-only action (optionally "to my cart"), not ingredient names
     # such as "without adding cashews" or "without adding this peanut dish".
@@ -676,6 +686,7 @@ def _legacy_food_restrictions(text):
 
 def food_declaration(text):
     # Strip named restaurants before interpreting ingredient/diet words.
+    text = neutralize_price_comparators_for_food(text)
     _, start, end = _extract_restaurant(text)
     subject = text if start is None else text[:start] + " " + text[end:]
     return declarations(subject, _legacy_food_restrictions)
@@ -766,8 +777,17 @@ def order_constraints(text):
 
 
 def parse(text, ai):
-    raw = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text).replace("₹", "")
+    price = parse_money(text)
+    # Strip only parser-validated monetary clauses before looking for a
+    # venue. In particular "from ₹180 to ₹250" cannot name restaurant 180.
+    has_price_residue = bool(price.money and price.residue and not price.error)
+    venue_text = price.residue if has_price_residue else text
+    raw = re.sub(r"(?<=\d),(?=\d{3}\b)", "", venue_text).replace("₹", "")
     restaurant, start, end = _extract_restaurant(raw)
+    if restaurant and has_price_residue:
+        canonical = next((r["name"] for r in REST.values() if r["name"].casefold() == restaurant.casefold()), None)
+        literal = re.search(re.escape(restaurant), text, re.IGNORECASE)
+        restaurant = canonical or (literal.group() if literal else restaurant)
     # Model-proposed restaurant names are not trustworthy unless grounded in
     # the request, and cannot turn a broad dessert search into Sweet Corner.
     ai.restaurant = restaurant
@@ -794,17 +814,11 @@ def parse(text, ai):
         ai.spice = "spicy"
     if find("mild|less spicy|kam teekha|not spicy|no spicy|not too spicy"):
         ai.spice = "mild"
-    if find(r"\b(kuchh?|meetha|mitha|mithai|nahi|bilkul|andar|teekha|chahiye|karo|kar do|mein|wala|mujhe)\b|[\u0900-\u097f]"):
+    if re.search(r"\b(kuchh?|meetha|mitha|mithai|nahi|bilkul|andar|teekha|chahiye|karo|kar do|mein|wala|mujhe|se kam|se upar|se neeche)\b|[\u0900-\u097f]", text.casefold()):
         ai.language = "hi"
-    if m := find(
-        r"(under|below|less than|within|up to|upto|at most|maximum|max|budget)\s*(?:of\s*)?(?:rs\.?\s*)?(\d+)(?!\d|\s*(?:min|minute))"
-    ):
-        strict = m[1] in ("under", "below", "less than")
-        ai.spend = max(0, int(m[2]) - (1 if strict else 0))
-    elif m := find(r"(\d+)\s*(?:ke andar|se kam|se niche|se neeche)"):
-        ai.spend = max(0, int(m[1]) - 1)
-    elif m := find(r"(\d+)\s*(?:tak|max|budget|or less|or under|or below)\b"):
-        ai.spend = int(m[1])
+    ai.money = price.money
+    # Unit/remaining bounds do not authorize a different whole-order cap.
+    ai.spend = price.money.maximum if price.money and price.money.scope == "total" else None
     if m := find(r"(\d+)\s*(?:mins?|minutes?|minute)\b"):
         ai.minutes = int(m[1])
     if m := find(
@@ -943,6 +957,16 @@ def parse(text, ai):
     elif food.clarify:
         ai.mode = "clarify"
         ai.clarify_message = food.clarify
+    qty = parse_browse_quantity(text)
+    # Invalid explicit count remains a refusal even on order-like requests.
+    if qty.error and ai.mode != "remove":
+        ai.mode = "clarify"
+        ai.clarify_message = qty.error
+    elif ai.mode == "search":
+        ai.quantity = qty.quantity if qty.explicit else 1
+    if price.error:
+        ai.mode = "clarify"
+        ai.clarify_message = price.error
     if not 1 <= ai.quantity <= 100:
         raise ValueError("Choose 1 to 100 items")
     return ai

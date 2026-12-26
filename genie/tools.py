@@ -215,7 +215,9 @@ def search_restaurants(
     veg_only: bool = False,
     diet: Diet | None = None,
     allergens: list[str] | None = None,
-    max_price: int | None = None,
+    max_price: Annotated[int | None, Field(ge=0)] = None,
+    min_price: Annotated[int | None, Field(ge=0)] = None,
+    min_dish_rating: Annotated[float | None, Field(ge=0, le=5, allow_inf_nan=False)] = None,
     min_rating: float | None = None,
     max_eta: int | None = None,
     min_spice: int | None = None,
@@ -229,7 +231,7 @@ def search_restaurants(
     quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
     shared: bool = False,
 ) -> Search:
-    """Search by city, cuisine, dish, rating, dietary needs, price in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only. For cart recommendations include cart_id to enforce current cart policy, delivery location and quantity; shared=True for a shared dish."""
+    """Search by city, cuisine, dish, rating, dietary needs, inclusive unit-price minimum/maximum in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only. For cart recommendations include cart_id to enforce current cart policy, delivery location and quantity; shared=True for a shared dish."""
     return call(Search, catalogue, **locals())
 
 
@@ -240,7 +242,9 @@ def get_menu(
     veg_only: bool = False,
     diet: Diet | None = None,
     allergens: list[str] | None = None,
-    max_price: int | None = None,
+    max_price: Annotated[int | None, Field(ge=0)] = None,
+    min_price: Annotated[int | None, Field(ge=0)] = None,
+    min_dish_rating: Annotated[float | None, Field(ge=0, le=5, allow_inf_nan=False)] = None,
     max_eta: int | None = None,
     min_spice: int | None = None,
     max_spice: int | None = None,
@@ -251,7 +255,7 @@ def get_menu(
     quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
     shared: bool = False,
 ) -> Menu:
-    """List compatible dishes for a restaurant ID, with price, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct. For cart recommendations include cart_id and the latest revision; shared=True for shared dishes."""
+    """List compatible dishes for a restaurant ID, with inclusive unit-price filters in INR, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct. For cart recommendations include cart_id and the latest revision; shared=True for shared dishes."""
     return call(Menu, catalogue, **locals())
 
 

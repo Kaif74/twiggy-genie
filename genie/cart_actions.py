@@ -9,6 +9,8 @@ import re
 from dataclasses import dataclass
 from enum import StrEnum
 
+from .money import money_action_residue, parse_money
+
 
 class GroundingError(ValueError):
     """A complete user-facing clarification for unresolved write authority."""
@@ -104,7 +106,10 @@ def negative_action(text):
 
 def quantity_operation(text):
     """Only complete supported clauses can authorize a set/increment/multiply."""
-    s = subject(text)
+    try:
+        s = subject(money_action_residue(text))
+    except ValueError:
+        return None
     amount = f"({_AMOUNT})"
     if re.fullmatch(_POLITE + r"double it(?: please)?", s):
         return QuantityOperation(Operation.MULTIPLY, "", 2)
@@ -195,6 +200,11 @@ _SUFFIX_CAP = re.compile(
 
 def order_spend(text):
     """Inclusive integer order cap, or conservative clarification if unsupported."""
+    price = parse_money(text)
+    if price.error:
+        raise GroundingError(price.error)
+    if price.money:
+        return price.money.maximum if price.money.scope == "total" else None
     s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", subject(text))
     if re.search(
         r"\b(?:per\s+(?:person|item|dish)|each|paise|lakh|crore|usd|eur|dollars?|euros?|between)\b"
@@ -299,6 +309,10 @@ _SEPARATOR = re.compile(r"\s*(?:(?:[,;]|\band\b|\baur\b|\bbut\b)\s*)*")
 
 def _strip_filters(phrase):
     """Return an exact target only if every trailing filter is understood."""
+    try:
+        phrase = money_action_residue(phrase)
+    except ValueError as error:
+        raise GroundingError(str(error)) from error
     first = _FILTER_START.search(phrase)
     if not first:
         return phrase.strip(" ,.;!?")
@@ -341,7 +355,11 @@ def _validate_single_target_clauses(phrase):
 
 def ground_order(text, dishes, restaurants):
     """Return a bounded ADD/INCREMENT/SET_TOTAL spec or raise safe clarification."""
-    s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", subject(text))
+    try:
+        grounded_text = money_action_residue(text)
+    except ValueError as error:
+        raise GroundingError(str(error)) from error
+    s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", subject(grounded_text))
     command = list(_COMMAND.finditer(s))
     if len(command) > 1:
         raise GroundingError("Please confirm each item and quantity before I change the cart.")
