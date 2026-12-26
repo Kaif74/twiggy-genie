@@ -14,6 +14,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from .duration import parse_duration
+
 MoneyScope = Literal["total", "unit", "remaining"]
 MAX_RUPEES = 1_000_000
 
@@ -159,8 +161,11 @@ _ATTACHED_CUE = re.compile(
 )
 _SYMBOL_CUE = re.compile(r"[<>≤≥]")
 _OTHER_OPERAND = re.compile(
-    rf"\s*(?:{_OTHER_VALUE}(?:\s+(?:and|to)\s+{_OTHER_VALUE})?\s+)?"
+    rf"\s*(?:{_OTHER_VALUE}(?:\s*(?:[-–—]|\b(?:and|to)\b)\s*{_OTHER_VALUE})?\s+)?"
     rf"(?:{_OTHER_UNITS}|eta|delivery time)\b"
+)
+_OTHER_RANGE_AFTER = re.compile(
+    rf"\s*(?:[-–—]|\bto\b)\s*{_OTHER_VALUE}\s*(?:{_OTHER_UNITS})\b"
 )
 
 
@@ -357,6 +362,30 @@ _FOOD_SAFE_CONTEXT = re.compile(
     r"for\s+(?:\d+|two|three|four|(?:this|the|my|our)\s+(?:meal|order|cart|basket))\b|"
     rf"{_FOOD_NEXT_CLAUSE})"
 )
+# Compact delivery units need the same narrow comparator disambiguation.
+# A trailing named ingredient ("5 m of cake", "5 peanuts") is not
+# silently suppressed. A standalone/temporal/non-food continuation or
+# independent new clause cannot be an ingredient name for this comparator.
+_FOOD_COMPACT_TIME = re.compile(
+    r"^[hms](?![\w\u0900-\u097f])\s*(?:$|[.!?;]\s*$|"
+    r"(?:mein|me|mai|में|ke andar|ke under|tak|तक|please|from now)(?![\w\u0900-\u097f])|"
+    r"(?:[,;]|\b(?:and|aur|but|or|ya)\b|या)\s*(?:no|without|avoid|exclude|show|find|under|within|above|below|cap|max|min)\b|"
+    r"(?:under|within|above|below|cap|max|min)\b|"
+    r"(?:near|of|from|away from)\s+(?:my|our|the)\s+(?:location|address|home)\b)"
+)
+# Explicit second numeric role after a compact time operand. Require
+# a complete count/duration/etc unit and a safe clause ending. A food
+# continuation ("2 servings of cashews", "2 peanuts") is still ambiguous
+# food evidence, not a numeric-role exception.
+_FOOD_COMPACT_SECOND_ROLE = re.compile(
+    rf"^[hms](?![\w\u0900-\u097f])\s*"
+    rf"(?:[,;]|\b(?:and|aur|but|or|ya)\b|या|और)\s*"
+    rf"(?:[+-]?\d[\d,._/⁄-]*|{_WORD_NUMBER}(?:[- ]+{_WORD_NUMBER})*)\s*"
+    rf"(?:{_OTHER_UNITS}|[hms])(?![\w\u0900-\u097f])"
+    rf"\s*(?:$|[.!?;]\s*$|(?:mein|me|mai|में|tak|तक|please)(?![\w\u0900-\u097f])|"
+    rf"(?:[,;]|\b(?:and|aur|but|or|ya)\b|या|और)\s*(?:with\s+)?"
+    rf"(?:no|without|avoid|exclude|show|find|under|within|above|below|cap|max|min)\b)"
+)
 _FOOD_BROWSE_BOUNDARY = re.compile(
     rf",\s+(?=(?:desserts?|sweets?|meetha|mithai)\s+"
     rf"(?:at\s+(?:most|least)|under|above|over|below|within|between)\s+"
@@ -390,7 +419,12 @@ def neutralize_price_comparators_for_food(text: str) -> str:
                 or _FOREIGN_RE.search(operand.group())
                 or (unit and _CURRENCY_RE.search(unit.group()))
             )
-            if not explicit_money and not _FOOD_SAFE_CONTEXT.match(rest):
+            if (
+                not explicit_money
+                and not _FOOD_SAFE_CONTEXT.match(rest)
+                and not _FOOD_COMPACT_TIME.match(rest)
+                and not _FOOD_COMPACT_SECOND_ROLE.match(rest)
+            ):
                 other = re.match(rf"(?:{_OTHER_UNITS})\b", rest)
                 if not other:
                     return match.group()
@@ -494,8 +528,16 @@ def _scope(text):
 
 
 def parse_money(text: str) -> MoneyParse:
-    subject = normalize_money_text(text)
-    if _FOREIGN_RE.search(subject):
+    original_subject = normalize_money_text(text)
+    # Classify the entire time clause before parsing any price operand. In
+    # "within 30 to 40 minutes" both numbers and the comparator belong to
+    # ETA. Mask with equal-length spaces so remaining money offsets stay
+    # valid and the original residue can preserve the authored time clause.
+    duration = parse_duration(original_subject)
+    if duration.error:
+        return MoneyParse(error=duration.error)
+    subject = duration.masked()
+    if _FOREIGN_RE.search(original_subject):
         return MoneyParse(
             error="Please use an amount in Indian rupees (INR); I cannot assume a currency conversion."
         )
@@ -512,7 +554,7 @@ def parse_money(text: str) -> MoneyParse:
     spans = []
     lows, highs = [], []
     comparators = []
-    explicit_currency = bool(_CURRENCY_RE.search(subject))
+    explicit_currency = bool(_CURRENCY_RE.search(original_subject))
 
     def available(start, end):
         return not any(
@@ -524,6 +566,7 @@ def parse_money(text: str) -> MoneyParse:
         fragment = match.group()
         return not _CURRENCY_RE.search(fragment) and (
             _TIME_AFTER.match(subject[match.end() :])
+            or _OTHER_RANGE_AFTER.match(subject[match.end() :])
             or (_non_money_before(before) and not _DURATION_BEFORE.search(before))
         )
 
@@ -631,6 +674,18 @@ def parse_money(text: str) -> MoneyParse:
                 return MoneyParse(money=MoneyRange(scope=scope), explicit_scope=True)
             return MoneyParse()
         spans.sort()
+        # An explicit choice between a time limit and a price limit is not
+        # permission to supply both, or silently drop either. The duration
+        # parser has already consumed true suffixes such as "30 min or less".
+        typed_spans = sorted(
+            [(start, end, "money") for start, end in spans]
+            + [(start, end, "time") for start, end in duration.spans]
+        )
+        if any(
+            role != next_role and re.search(r"\b(?:or|ya|या)\b", original_subject[end:next_start])
+            for (_, end, role), (next_start, _, next_role) in pairwise(typed_spans)
+        ):
+            raise ValueError("Do you mean both a price limit and a maximum delivery time?")
         if any(
             re.search(r"\bor\b", subject[end:next_start])
             for (_, end), (next_start, _) in pairwise(spans)
@@ -649,7 +704,7 @@ def parse_money(text: str) -> MoneyParse:
                 "Those price limits do not leave a feasible INR range. Which limit should I change?"
             )
         # Do not treat another malformed currency expression as absent.
-        residue = subject
+        residue = original_subject
         for start, end in reversed(spans):
             residue = residue[:start] + " " + residue[end:]
         if _CURRENCY_RE.search(residue):
@@ -764,9 +819,22 @@ def parse_browse_quantity(text: str) -> BrowseQuantity:
     # a count; a user can independently name the quantity before/after price.
     if parsed.money and parsed.residue:
         s = parsed.residue
+    duration = parse_duration(s)
+    if duration.error:
+        return BrowseQuantity(error=duration.error)
+    s = duration.masked()
+    # Read requests use an exact count. A clearly authored quantity range
+    # cannot be silently collapsed into its first endpoint or interpreted as
+    # a rupee comparison; ask for a single whole count instead.
+    if re.search(
+        rf"(?<!\w){_COUNT}\s*(?:[-–—]|\b(?:to|and)\b)\s*{_COUNT}\s+(?:items?|pieces?|servings?|portions?|people|persons?)\b"
+        rf"|\b(?:for|quantity(?:\s+of)?)\s+{_COUNT}\s*(?:[-–—]|\b(?:to|and)\b)\s*{_COUNT}(?![\w.])",
+        s,
+    ):
+        return BrowseQuantity(explicit=True, error="Which single whole quantity should I use?")
     candidates = []
     patterns = (
-        rf"(?<!\w)(?:for|quantity(?:\s+of)?|(?:show|find|suggest|recommend|get|order|add)(?:\s+(?:me|us))?)\s+(?P<n>{_COUNT})(?![\w.]|,\d)",
+        rf"(?<!\w)(?:for|quantity(?:\s+of)?|do\s+you\s+have|(?:show|find|suggest|recommend|get|order|add)(?:\s+(?:me|us))?)\s+(?P<n>{_COUNT})(?![\w.]|,\d)",
         rf"^\s*(?P<n>{_COUNT})(?![\w.]|,\d)\s+(?!kar\b|se\b|ke\b|tak\b)",
         rf"(?<!\w)(?P<n>{_COUNT})\s+(?:items?|pieces?|servings?|portions?|people|persons?)\b",
     )
@@ -778,6 +846,13 @@ def parse_browse_quantity(text: str) -> BrowseQuantity:
             ):
                 continue
             raw = match["n"]
+            if raw == "do" and re.match(
+                r"\s+(?:you|we|i|they|these|those|not|any|have|know|think|need|want)\b",
+                s[match.end("n"):],
+            ):
+                # The English auxiliary "do you ...?" is not the Hindi
+                # count two. A real "do dessert"/"do logon" remains valid.
+                continue
             if raw in _COUNT_WORDS:
                 value = _COUNT_WORDS[raw]
             elif re.fullmatch(r"\d+", raw):

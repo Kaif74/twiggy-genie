@@ -1,6 +1,5 @@
 """Bounded, read-only search context; not an approval or a cart rule."""
 
-import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -9,6 +8,15 @@ from typing import Literal
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from . import db as d
+from .browse_ranking import (
+    RatingSubject,
+    cheapest_patch,
+    cheapest_topic_residue,
+    rating_patch,
+    rating_question,
+)
+from .duration import parse_duration
+from .history import HistoryGroundingError, history_query
 from .intent import Intent, parse, requested_action
 from .money import (
     MoneyRange,
@@ -17,6 +25,7 @@ from .money import (
     parse_browse_quantity,
     parse_money,
 )
+from .read_topics import explicit_generic, semantic_read_topic
 
 
 class BrowseTask(BaseModel):
@@ -24,6 +33,7 @@ class BrowseTask(BaseModel):
 
     # Keep legacy frame fields/deserialization for existing conversation rows.
     query: str = Field("", max_length=90)
+    topic_status: Literal["resolved", "unavailable", "unresolved"] = "resolved"
     cuisine: str = Field("", max_length=40)
     restaurant: str = Field("", max_length=80)
     spend: int | None = Field(None, ge=0)
@@ -37,6 +47,10 @@ class BrowseTask(BaseModel):
     min_spice: int | None = Field(None, ge=0, le=5)
     max_spice: int | None = Field(None, ge=0, le=5)
     min_dish_rating: float | None = Field(None, ge=0, le=5)
+    min_restaurant_rating: float | None = Field(None, ge=0, le=5)
+    rating_pending: RatingSubject | None = None
+    exclude_cheapest: bool = False
+    excluded_cheapest_price: int | None = Field(None, ge=0)
     diet: Literal["veg", "nonveg", "eggetarian", "jain"] | None = None
     city: str | None = Field(None, max_length=60)
     restaurant_id: str | None = Field(None, max_length=12)
@@ -46,9 +60,9 @@ class BrowseTask(BaseModel):
     exclude_last: bool = False
     venues: list[str] = Field(default_factory=list, max_length=3)
     provenance: dict[
-        Literal["query", "cuisine", "restaurant", "spend", "money", "add_on", "quantity", "spice", "min_spice", "max_spice", "min_dish_rating", "minutes", "diet", "city", "history_mode", "exclude_last", "excluded_restaurant", "excluded_dish"],
+        Literal["query", "cuisine", "restaurant", "spend", "money", "add_on", "quantity", "spice", "min_spice", "max_spice", "min_dish_rating", "min_restaurant_rating", "rating_pending", "exclude_cheapest", "minutes", "diet", "city", "history_mode", "exclude_last", "excluded_restaurant", "excluded_dish"],
         Literal["explicit", "inherited"],
-    ] = Field(default_factory=dict, max_length=19)
+    ] = Field(default_factory=dict, max_length=22)
 
     @model_validator(mode="after")
     def legacy_spice_bounds(self):
@@ -106,7 +120,7 @@ class BrowseTask(BaseModel):
     def model_context(self):
         # Explicit read-only user topic and filters, not history, saved
         # profile, private allergies/health, selection tokens or result IDs.
-        context = self.model_dump(include={"query", "cuisine", "restaurant", "spend", "money", "quantity", "spice", "language", "minutes", "min_spice", "max_spice", "min_dish_rating"})
+        context = self.model_dump(include={"query", "cuisine", "restaurant", "spend", "money", "quantity", "spice", "language", "minutes", "min_spice", "max_spice", "min_dish_rating", "min_restaurant_rating", "exclude_cheapest"})
         # Keep an unresolved explicit venue locally for clarification rather
         # than replaying arbitrary free text (or an accidental address) to
         # the model across turns.
@@ -137,10 +151,23 @@ def _normalise(text):
     return re.sub(r"\binr\b", "rs", text, flags=re.IGNORECASE)
 
 
+_GREETING = re.compile(r"^(?:hi|hello|hey|namaste|नमस्ते)(?:\s+(?:genie|there))?$")
 _ACK = re.compile(
     r"^(?:thank(?:s| you)(?: so much)?|great|nice|cool|good|sounds good|alright|"
     r"ok(?:ay)?|badhiya(?: hai)?|achha|acha|theek hai|thik hai|ठीक है|बहुत बढ़िया|बढ़िया|धन्यवाद)"
     r"(?:\s+(?:thanks|please))?$"
+)
+_ACK_HESITATION = re.compile(
+    r"^(?:h+m+|mm-hmm|uh-huh)(?:(?:\s*[,!.]\s*|\s+)(?:ok(?:ay)?|thanks?))?$"
+)
+_REFERENTIAL_PRICE_PATCH = re.compile(
+    r"^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?"
+    r"(?:raise|lower|increase|decrease|change|adjust)\s+(?:it|that)\s+to$"
+)
+_UNSUPPORTED_RELATIVE_PRICE = re.compile(
+    r"^(?:(?:something|anything|one|an?\s+option)\s+)?"
+    r"(?:(?:a little|a bit|slightly)\s+)?more expensive"
+    r"(?:\s+than\s+(?:the\s+(?:first|second|third|last|previous)\s+one|that|it|those|these))?$"
 )
 _ACK_PREFIX = re.compile(
     r"^(?:badhiya(?: hai)?|achha|acha|theek hai|thik hai|ठीक है|बढ़िया|great|nice|okay|ok|thanks)"
@@ -185,9 +212,6 @@ _VENUE_ACTION_OR_FOOD = re.compile(
     r"soy|sesame|shellfish|cashews?|garlic|onion|budget|remaining|leftover|least|most)\b"
 )
 _CITY_CONTEXT = re.compile(r"\b(?:in|near|around|city(?: of)?|delivery to)\s+")
-_RATING_PATTERN = re.compile(
-    r"\b(?:dish\s+)?rating\s+(?P<comparison>at least|above|over|greater than|minimum|>=|>)\s*(?P<value>\d+(?:\.\d+)?)\b"
-)
 _SPICE_PATTERN = re.compile(
     r"\bspice(?:\s+level)?\s*(?P<comparison>at least|at most|under|below|over|above|exactly|>=|<=|>|<)?\s*(?P<value>\d+)\b"
 )
@@ -215,6 +239,20 @@ def topic_text(text):
             break
         text = stripped
     return text
+
+
+def _trim_validated_read_connectors(subject, original, *, rating=False, delivery=False):
+    """Remove only orphan grammatical connectors left by typed read masks.
+
+    An authored trailing conjunction is incomplete text, not a filter mask.
+    Keep it. Actual topic/ingredient words are never removed here.
+    """
+    if not (rating or delivery) or re.search(r"\b(?:with|and)\s*[,.;!?]*$", original):
+        return subject
+    # "with [rating] and [ETA]" leaves "with and"; each role was independently
+    # validated. A lone ETA clause may leave an "and" but not an authored with.
+    allowed = r"(?:with|and)" if rating else "and"
+    return re.sub(rf"(?:\b{allowed}\b[\s,.;!?]*)+$", "", subject).strip()
 
 
 @dataclass
@@ -292,7 +330,11 @@ def read_topic_subject(text):
             if candidate:
                 rejected = candidate
                 if negation and negation.start():
-                    positive.append(clause[:negation.start()])
+                    prefix = clause[:negation.start()].strip()
+                    # "I don't want biryani. Show any other food" leaves
+                    # only an orphan speaker pronoun, not a positive topic.
+                    if prefix not in {"i", "we", "please", "i just", "we just"}:
+                        positive.append(prefix)
                 continue
         positive.append(clause)
     return " ".join(positive), rejected
@@ -377,23 +419,82 @@ class BrowseResolution:
 def resolve_browse(frame, text, inferred=None):
     """Resolve persisted read context by explicit slots before model output.
 
-    An unknown phrase cannot become a new topic merely because the model
-    guessed one. A contextual refinement cannot promote to a cart action.
+    A model may propose a catalogue-grounded read topic only with positive
+    subject evidence. For filter slots and action authority, explicit user
+    wording remains authoritative.
     """
     source = topic_text(text)
-    if _ACK.fullmatch(source.strip(" .!?,")):
+    if _GREETING.fullmatch(source.strip(" .!?,")):
+        return BrowseResolution(Intent(), frame, "ack", "Hi! What would you like to eat?")
+    if _ACK.fullmatch(source.strip(" .!?,")) or _ACK_HESITATION.fullmatch(source.strip(" .!?,")):
         return BrowseResolution(Intent(), frame, "ack", "You're welcome. Let me know if you'd like to change the options.")
-    price = parse_money(source)
-    quantity = parse_browse_quantity(source)
+    if frame and _UNSUPPORTED_RELATIVE_PRICE.fullmatch(source.strip(" .!?,")):
+        return BrowseResolution(
+            frame.as_intent(), frame, "ambiguous",
+            "What exact price range should I use? I’ll keep your current dish and other filters.",
+        )
+    prior_rating = None
+    if frame:
+        if frame.min_dish_rating is not None and frame.min_restaurant_rating is not None:
+            prior_rating = "unspecified"
+        elif frame.min_restaurant_rating is not None:
+            prior_rating = "restaurant"
+        elif frame.min_dish_rating is not None:
+            prior_rating = "dish"
+    # A complete report of the *previous* no-match is not a second current
+    # budget or subject. Only accept a separate explicitly general read
+    # question; all other multi-clause requests keep their normal parser.
+    echo = re.fullmatch(
+        r"you said (?:no |there (?:is|are) no |you (?:could not|couldn't) find )[^.!?]+[.!?]\s+(.+)",
+        source,
+    )
+    if echo:
+        current = echo[1]
+        current_rating = rating_patch(current, frame.rating_pending if frame else None, prior_rating)
+        current_read = current_rating.residue
+        current_price = parse_money(current_read)
+        current_subject = current_price.residue if current_price.money and current_price.residue else current_read
+        current_subject = cheapest_topic_residue(current_subject)
+        current_duration = parse_duration(current_subject)
+        if current_duration.spans and not current_duration.error:
+            current_subject = current_duration.masked()
+        current_subject = _trim_validated_read_connectors(
+            current_subject, current, rating=current_rating.mentioned and not current_rating.error,
+            delivery=bool(current_duration.spans and not current_duration.error),
+        )
+        if not current_price.error and explicit_generic(current_subject) and requested_action(current) == "search":
+            source = current
+    rating = rating_patch(source, frame.rating_pending if frame else None, prior_rating)
+    read_source = rating.residue
+    exclude_cheapest, ranking_error = cheapest_patch(source)
+    price = parse_money(read_source)
+    quantity = parse_browse_quantity(read_source)
     if frame and price.money and price.money_only and not (price.explicit_comparator or price.explicit_scope):
         return BrowseResolution(Intent(), frame, "ambiguous", "Do you mean under that amount, exactly that amount, or above it?")
     if price.error or quantity.error:
         return BrowseResolution(Intent(), frame, "ambiguous", price.error or quantity.error or "")
-    literal = parse(source, Intent())
-    parsed = parse(source, inferred or Intent())
+    literal = parse(read_source, Intent())
+    parsed = parse(source, inferred.model_copy(deep=True) if inferred is not None else Intent())
     # Validated price clauses such as "from ₹180 to ₹250" are removed
     # before explicit venue recognition; the number is never a restaurant.
-    topic_source = price.residue if price.money and price.residue else source
+    topic_source = price.residue if price.money and price.residue else read_source
+    # Exact comparator phrases are already typed. Do not misread them as
+    # a new unknown food subject while retaining their ranking authority.
+    if exclude_cheapest is not None or ranking_error:
+        topic_source = cheapest_topic_residue(topic_source)
+    # Validated delivery durations are also non-topic text. In particular
+    # "from 30 to 40 minutes" is not a restaurant name or positive dish.
+    topic_duration = parse_duration(topic_source)
+    if topic_duration.spans and not topic_duration.error:
+        topic_source = topic_duration.masked()
+    # A validated rating span may leave only its "with" connector. It is
+    # not a food subject and must not prevent an explicit general read
+    # from retiring an old topic. Do not strip an incomplete real clause
+    # when nothing was recognized as a valid rating.
+    topic_source = _trim_validated_read_connectors(
+        topic_source, source, rating=rating.mentioned and not rating.error,
+        delivery=bool(topic_duration.spans and not topic_duration.error),
+    )
     venue = venue_patch(topic_source, original=text)
     if venue.ambiguous:
         return BrowseResolution(literal, frame, "ambiguous", "Which one restaurant should I look at?")
@@ -404,6 +505,17 @@ def resolve_browse(frame, text, inferred=None):
     explicit_cuisine = positive.cuisine
     explicit_city = _city(source)
     history = _history(source)
+    if history is None:
+        # The established owned-history resolver recognizes additional
+        # explicit phrasing ("what do I usually order", "my fav"). Do not
+        # misclassify these as unknown food just because the old browse
+        # alias list is narrower. Ownership still lives in history.py/agent.
+        try:
+            history_request = history_query(topic_source)
+        except HistoryGroundingError as error:
+            return BrowseResolution(literal, frame, "ambiguous", str(error))
+        if history_request:
+            history = history_request.mode
     exclude_last = True if _EXCLUDE_LAST.search(source) else False if _INCLUDE_LAST.search(source) else None
     reference = bool(_CONTEXT_MARKER.search(source) or _VENUE_REFERENCE.search(source))
     cheaper = bool(_CHEAPER_CONTEXT.search(source))
@@ -416,16 +528,6 @@ def resolve_browse(frame, text, inferred=None):
     explicit_add_on = additional_browse(source)
     explicit_spice = literal.spice != "any" or "any spice" in source
     explicit_diet = literal.diet is not None
-    rating = None
-    if re.search(r"\brating\b", source):
-        rating_match = _RATING_PATTERN.search(source)
-        if not rating_match:
-            return BrowseResolution(literal, frame, "ambiguous", "What minimum dish rating should I use, from 0 to 5?")
-        rating = float(rating_match["value"])
-        if rating_match["comparison"] in ("above", "over", "greater than", ">"):
-            rating = math.nextafter(rating, math.inf)
-        if not 0 <= rating <= 5:
-            return BrowseResolution(literal, frame, "ambiguous", "Choose a dish rating between 0 and 5.")
     numeric_spice = None
     spice_match = _SPICE_PATTERN.search(source)
     if spice_match:
@@ -452,10 +554,52 @@ def resolve_browse(frame, text, inferred=None):
     # Existing cart-action resolver owns explicit edits. Read-only quantity
     # phrases ("for two") and filter/deictic references are not edits.
     action = requested_action(source)
+    if action in ("order", "quantity", "swap", "remove") and (rating.mentioned or exclude_cheapest is not None or ranking_error):
+        return BrowseResolution(literal, frame, "ambiguous", "I can show options using that rating or price preference. Choose the exact dish before changing your cart.")
     if action in ("quantity", "swap", "remove"):
         return BrowseResolution(parsed, None, "action")
-    generic_read = bool(_FRESH_GENERIC_READ.fullmatch(topic_source.strip()))
-    has_current_topic = bool(explicit_query or explicit_cuisine or venue.name or history or generic_read)
+    # Resolve a bounded positive subject independently from numeric/filter
+    # slots. Explicit cart edits and owned-history requests retain their
+    # existing deterministic resolver; the model cannot create either.
+    semantic = None
+    price_reference = bool(
+        frame and frame.spend is not None and price.money and price.explicit_max and not price.explicit_min
+        and _REFERENTIAL_PRICE_PATCH.fullmatch(surface(topic_source))
+        and re.search(r"₹|\b(?:rs|inr|rupees?)\b", source)
+    )
+    if action not in ("quantity", "swap", "remove") and not history and not price_reference:
+        # A venue's name has already been removed by venue_patch. Do the
+        # same for a recognised city so it cannot be mistaken for food.
+        semantic_subject = positive_subject
+        if explicit_city and explicit_city in d.CENTRES:
+            semantic_subject = re.sub(
+                r"(?<!\w)" + re.escape(explicit_city) + r"(?!\w)", " ",
+                semantic_subject, flags=re.IGNORECASE,
+            )
+        semantic = semantic_read_topic(
+            semantic_subject, query=explicit_query, cuisine=explicit_cuisine,
+            inferred=inferred, dishes=d.DISH, restaurants=d.REST,
+            explicit_eta=explicit_eta is not None,
+            explicit_add_on=explicit_add_on,
+        )
+    if semantic and semantic.status != "unresolved" and (semantic.query or semantic.cuisine):
+        explicit_query, explicit_cuisine = semantic.query, semantic.cuisine
+    generic_read = bool(
+        _FRESH_GENERIC_READ.fullmatch(topic_source.strip())
+        or explicit_generic(topic_source)
+        or explicit_generic(positive_subject, excluded=bool(excluded_dish))
+        or (semantic and semantic.generic)
+    )
+    if generic_read:
+        semantic = None
+    # A fresh unknown topic must not inherit an unrelated old one. Store
+    # only an unresolved typed marker, never arbitrary text from a model.
+    unresolved = bool(semantic and semantic.status == "unresolved")
+    has_current_topic = bool(explicit_query or explicit_cuisine or venue.name or history or generic_read or unresolved)
+    if semantic and semantic.status in ("resolved", "unavailable") and action == "order" and not re.search(
+        r"\b(?:add|order|get me)\b", source
+    ):
+        action = "search"
     # "30 min mein chahiye" refines the visible options. It doesn't select one.
     if (
         frame and explicit_eta is not None and not has_current_topic and action == "order"
@@ -466,7 +610,7 @@ def resolve_browse(frame, text, inferred=None):
     filter_patch = (
         explicit_eta is not None or explicit_money is not None or explicit_spice or explicit_diet
         or quantity_explicit or bool(explicit_city) or bool(literal.allergens)
-        or numeric_spice is not None or rating is not None or exclude_last is not None
+        or numeric_spice is not None or rating.mentioned or exclude_cheapest is not None or bool(ranking_error) or exclude_last is not None
         or explicit_add_on
     )
     if action == "order" and (has_current_topic or not frame) and not cheaper and not (
@@ -485,12 +629,11 @@ def resolve_browse(frame, text, inferred=None):
         contextual = (
             not (explicit_query or explicit_cuisine or history)
             or same_query or same_cuisine or subset or venue_reference
-            or (reference and re.search(r"\b(?:instead|only|just|same)\b", source))
             or (history is not None and history == frame.history_mode)
         )
     else:
         contextual = False
-    if generic_read:
+    if generic_read or unresolved:
         contextual = False
     if frame and explicit_add_on and not frame.add_on and not reference:
         contextual = False
@@ -505,11 +648,16 @@ def resolve_browse(frame, text, inferred=None):
     task = frame.model_copy(deep=True) if contextual else BrowseTask()
     provenance = {key: "inherited" for key in task.provenance}
     changes = {}
-    if explicit_query:
+    rejected_only = False
+    if unresolved:
+        changes.update(query="", cuisine="", topic_status="unresolved")
+    elif explicit_query or explicit_cuisine or generic_read:
+        changes["topic_status"] = semantic.status if semantic else "resolved"
+    if explicit_query and not unresolved:
         changes["query"] = explicit_query
         if contextual and task.cuisine and not _belongs_to(explicit_query, task.cuisine):
             changes["cuisine"] = ""
-    if explicit_cuisine:
+    if explicit_cuisine and not unresolved:
         changes["cuisine"] = explicit_cuisine
         if not explicit_query and task.query and not _belongs_to(task.query, explicit_cuisine):
             changes["query"] = ""
@@ -543,12 +691,14 @@ def resolve_browse(frame, text, inferred=None):
         changes["restaurant_id"] = next((rid for rid, r in d.REST.items() if r["name"] == old_name), None)
     if excluded_dish:
         changes["excluded_dish"] = excluded_dish
-        if task.query and surface(task.query) == surface(excluded_dish) and not explicit_query:
+        if task.query and surface(task.query) == surface(excluded_dish) and not explicit_query and not generic_read:
             # The prior dish has been rejected, with no new positive subject.
-            # Retain the rest of the filters but ask for a replacement topic.
+            # Keep the unresolved task and merge *all current* typed filters
+            # before asking. A later ETA/price-only turn cannot re-open the
+            # rejected dish or silently use a stale, wider price ceiling.
             changes["query"] = ""
-            rejected_task = task.model_copy(update=changes)
-            return BrowseResolution(literal, rejected_task, "ambiguous", "Which dish would you like instead?")
+            changes["topic_status"] = "unresolved"
+            rejected_only = True
     if explicit_city is not None:
         changes["city"] = explicit_city
     if history is not None:
@@ -574,8 +724,14 @@ def resolve_browse(frame, text, inferred=None):
     if numeric_spice is not None:
         changes["min_spice"], changes["max_spice"] = numeric_spice
         changes["spice"] = "any"
-    if rating is not None:
-        changes["min_dish_rating"] = rating
+    if rating.mentioned:
+        if rating.error:
+            changes["rating_pending"] = rating.subject
+        else:
+            changes["min_restaurant_rating" if rating.subject == "restaurant" else "min_dish_rating"] = rating.minimum
+            changes["rating_pending"] = None
+    if exclude_cheapest is not None:
+        changes["exclude_cheapest"] = exclude_cheapest
     if explicit_diet:
         changes["diet"] = literal.diet
     if quantity_explicit:
@@ -601,13 +757,21 @@ def resolve_browse(frame, text, inferred=None):
         text.casefold(),
     ) else literal.language
     changes["lowest_total"] = None
+    changes["excluded_cheapest_price"] = None
     changes["venues"] = []
     for key in changes:
-        if key not in {"restaurant_id", "language", "lowest_total", "venues"}:
+        if key not in {"restaurant_id", "language", "lowest_total", "excluded_cheapest_price", "venues", "topic_status"}:
             provenance[key] = "inherited" if key in ("money", "spend") and not price.money and not cheaper and contextual else "explicit"
     changes["provenance"] = provenance
     task = BrowseTask.model_validate({**task.model_dump(), **changes})
+    if task.topic_status == "unresolved":
+        message = "Which dish would you like instead?" if rejected_only else "Which dish or cuisine do you mean? I won't substitute unrelated food."
+        return BrowseResolution(literal, task, "ambiguous", message)
     ai = task.as_intent()
+    if task.rating_pending:
+        return BrowseResolution(ai, task, "ambiguous", rating.error or rating_question(task.rating_pending))
+    if ranking_error:
+        return BrowseResolution(ai, task, "ambiguous", ranking_error)
     # Current spoken ingredient declaration is processed by authoritative
     # policy before this resolver; never inject a model-invented restriction.
     ai.allergens = literal.allergens

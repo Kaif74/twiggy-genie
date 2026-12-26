@@ -76,6 +76,9 @@ with sync_playwright() as p:
     from profile_budget_check import check_profile_budget
 
     check_profile_budget(browser, url)
+    from rating_ranking_check import check_rating_ranking
+
+    check_rating_ranking(browser, url, out)
     for w, h in [(1440, 900), (390, 844)]:
         page = browser.new_page(viewport={"width": w, "height": h})
         errors = []

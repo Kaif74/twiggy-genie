@@ -1,0 +1,283 @@
+"""Ground semantic search subjects without granting action authority.
+
+A model proposal is at most a read topic. Literal filters, cart authority,
+membership and food restrictions are resolved elsewhere. Never treat a
+restaurant description, arbitrary model text or inferred numeric value as
+evidence. The small alias vocabulary is tied to actual catalogue names.
+"""
+import re
+import unicodedata
+from dataclasses import dataclass
+from typing import Literal
+
+
+@dataclass(frozen=True)
+class ReadTopic:
+    query: str = ""
+    cuisine: str = ""
+    status: Literal["resolved", "unavailable", "unresolved"] = "resolved"
+    generic: bool = False
+
+
+def words(text):
+    text = unicodedata.normalize("NFKC", text).casefold().replace("’", "'")
+    return " ".join(re.findall(r"[\w\u0900-\u097f]+", text))
+
+
+def _has(text, pattern):
+    """Affirmative occurrences, independent of the model."""
+    for match in re.finditer(pattern, text, re.IGNORECASE):
+        if not re.search(
+            r"\b(?:no|not|without|avoid|excluding|except|don't want|do not want)\s+"
+            r"(?:(?:any|anything|something|a|an|some|the)\s+)*$",
+            text[:match.start()].replace("’", "'"),
+        ) and not re.match(r"\s+(?:nahi|nahin|nhi|mat|नहीं|नही|मत)\b", text[match.end():]):
+            return True
+    return False
+
+
+# Explicit broad availability is a new task; "more/other/those options" is
+# intentionally absent: it refers to the current task. Money spans have
+# already been removed by the typed price parser before calling this.
+_GENERIC = re.compile(
+    r"(?:(?:please|now|actually|instead|no)\s+)*"
+    r"(?:"
+    r"(?:show|find|suggest|recommend|list)\s+(?:(?:me|us)\s+)?"
+    r"(?:(?:some|any|all|available)\s+)?(?:(?:other|different)\s+)?(?:food|dishes|items|meal options|dinner|lunch|breakfast|something to eat)(?:\s+options?)?"
+    r"(?:\s+(?:that is|that's|which is))?(?:\s+available)?"
+    r"|(?:anything|any food|any dishes|any items|any options|food|dishes|items|options?)\s+available"
+    r"|available\s+(?:food|dishes|items|options?)(?:\s+options?)?"
+    r"|what\s+(?:(?:food|dishes|items|options?)\s+)?(?:s|is|are)\s+available"
+    r"|(?:what|any|some)\s+(?:other|different)\s+(?:food|dishes|items|meal options)"
+    r"|(?:do you have|is there|are there)\s+(?:anything available|any food|any dishes|any items)"
+    r"|(?:sab|saare|sare|all)\s+(?:food\s+)?options?\s*(?:dikhao|batao|show)?"
+    r"|(?:kya|kuchh?|kaunse|kaun sa)\s+(?:kuchh?\s+)?available(?:\s+hai[n]?)?"
+    r"|available\s+(?:kya|kuchh?|hai)"
+    r"|क्या\s+(?:कुछ\s+)?(?:मिल सकता है|उपलब्ध है)"
+    r"|कुछ भी मिल रहा है क्या"
+    r")"
+    r"(?:\s+(?:please|hai|hain))?"
+)
+
+
+_NEGATED_CATEGORY = re.compile(
+    r"\b(?:no|not|avoid|excluding|except|don't want|do not want)\s+"
+    r"(?:(?:any|anything|something|a|an|some|the)\s+)*"
+    r"(?:desserts?|sweet(?: food|s)?|meetha|mithai|chinese|south indian|north indian|street food|seafood|healthy)\b"
+)
+
+
+# These are explicit natural-language subjects, not aliases supplied by the
+# provider. Match compound food descriptions before their generic components
+# (rice cakes / lentil soup are not dessert cakes / arbitrary soup).
+_DIRECT_DESCRIPTIONS = (
+    (r"\b(?:steamed\s+)?rice\s+(?:cakes?|pancakes?)\s+(?:with|and)\s+lentil\s+(?:soup|stew)\b", "Idli Sambar", ""),
+    (r"\b(?:indian\s+)?cottage cheese\s+(?:in|with)\s+(?:a\s+)?tomato\s+(?:sauce|gravy)\b", "Paneer Butter Masala", ""),
+    (r"\b(?:sugar rush|sweet tooth|sugary treats?|sugary snacks?|sugary food)\b", "", "Desserts"),
+    (r"\b(?:chatpata|chatpati|chaat snacks?|savou?ry snacks?|street snacks?)\b|चटपटा|चटपटी", "", "Street Food"),
+    (r"\b(?:chawal|chaawal|chaval)\b|चावल", "rice", ""),
+)
+
+# Specific aliases must be checked before broad drinks. Unsupported topics
+# remain typed in the conversation rather than becoming a blank generic read.
+_CATALOG_SUBJECTS = (
+    (r"\b(?:tea|chai|chaye)\b|चाय", "tea"),
+    (r"\b(?:coffee|kofi)\b|कॉफी", "coffee"),
+    (r"\b(?:juice|jus)\b|जूस|रस\b", "juice"),
+    (r"\b(?:lassi)\b|लस्सी", "lassi"),
+    (r"\b(?:milk\s*shakes?|smoothies?|lemonade|soft drinks?|cold drinks?|soda water)\b|शेक|नींबू पानी", "beverage"),
+    (r"\b(?:beverages?|drinks?|something to drink|something to sip|quench (?:my|our) thirst|peene ko|pine ko|peene ke liye|pine ke liye|peene wala)\b|पीने\s+(?:को|के लिए|वाला)", "beverage"),
+    (r"\bsoups?\b|सूप", "soup"),
+    (r"\b(?:cakes?|pastries?)\b|केक", "cake"),
+    (r"\b(?:rice)\b", "rice"),
+)
+
+# Model-only semantic proposals require independent descriptive evidence. A
+# more flexible model can resolve variations of a known dish description, but
+# cannot introduce an unrelated food or guess a restaurant. These patterns are
+# evidence predicates, not prompts or untrusted catalogue content.
+_MODEL_DESCRIPTIONS = (
+    (r"\b(?:rice cakes?|rice pancakes?)\b", r"\b(?:lentil broth|lentil stew|lentil soup|sambar)\b", "Idli Sambar"),
+    (r"\bcumin\b", r"\brice\b", "Jeera Rice"),
+    (r"\b(?:savou?ry crepes?|crispy crepes?|thin rice crepes?)\b", r"\bpotato(?:es)?\b", "Masala Dosa"),
+    (r"\b(?:cottage cheese|curd cheese)\b", r"\b(?:tomato gravy|tomato sauce|tomato curry)\b", "Paneer Butter Masala"),
+    (r"\b(?:puffed bread|fried bread)\b", r"\b(?:chickpea curry|chickpeas)\b", "Chole Bhature"),
+)
+
+# Non-topic residue from an actual typed price/quantity/time/spice/diet/
+# ingredient/rating clause. Unknown residual words aren't permission to return
+# arbitrary food. Keep established broad meal/refinement expressions working.
+_FILLER = frozenset({
+    'a', 'an', 'the', 'me', 'my', 'us', 'our', 'your', 'you',
+    'i', 'it', 'they', 'them', 'this', 'that', 'these', 'those', 'ones',
+    'one', 'some', 'something', 'anything', 'whatever', 'any', 'food', 'dish', 'dishes',
+    'item', 'items', 'option', 'options', 'available', 'availability', 'meal', 'meals', 'dinner',
+    'lunch', 'breakfast', 'snack', 'snacks', 'eating', 'eat', 'show', 'find', 'suggest',
+    'recommend', 'list', 'browse', 'look', 'search', 'tell', 'give', 'see', 'want',
+    'need', 'would', 'like', 'could', 'can', 'will', 'do', 'does', 'did',
+    'have', 'has', 'there', 'here', 'how', 'what', 'which', 'where', 'when',
+    'about', 'for', 'of', 'to', 'from', 'at', 'by', 'in', 'on',
+    'with', 'and', 'or', 'but', 'then', 'please', 'thanks', 'thank', 'actually',
+    'now', 'instead', 'only', 'just', 'same', 'other', 'more', 'another', 'different',
+    'also', 'earlier', 'previous', 'previously', 'shown', 'no', 'not', "don't", 'dont',
+    'never', 'yes', 'okay', 'ok', 'don', 't', 'doesn', 'didn', 'couldn',
+    'won', 'wouldn', 'haven', 'hasn', 'm', 're', 've', 's', 'll',
+    'd', 'under', 'below', 'within', 'over', 'above', 'between', 'exactly', 'before',
+    'after', 'less', 'than', 'greater', 'least', 'most', 'minimum', 'maximum', 'max',
+    'min', 'up', 'down', 'higher', 'lower', 'limit', 'cap', 'budget', 'price',
+    'cost', 'rupee', 'rupees', 'rs', 'inr', '₹', 'per', 'each', 'total',
+    'whole', 'order', 'cart', 'basket', 'remaining', 'arrive', 'arrives', 'arriving', 'delivery',
+    'deliver', 'delivered', 'minutes', 'minute', 'mins', 'hours', 'hour', 'hrs', 'hr',
+    'quick', 'quickly', 'fast', 'soon', 'cheaper', 'cheap', 'expensive', 'affordable', 'really',
+    'very', 'too', 'rating', 'rated', 'star', 'stars', 'level', 'spice', 'spicy',
+    'mild', 'hot', 'light', 'teekha', 'tikha', 'teekhi', 'tikhi', 'veg', 'vegetarian',
+    'nonveg', 'non', 'non-veg', 'eggetarian', 'egg', 'jain', 'healthy', 'allergy', 'allergic',
+    'allergens', 'allergen', 'avoid', 'without', 'excluding', 'peanuts', 'peanut', 'nuts', 'nut',
+    'tree', 'dairy', 'milk', 'free', 'eggs', 'gluten', 'wheat', 'soy', 'shellfish', 'sesame',
+    'cashew', 'cashews', 'onion', 'garlic', 'adding', 'add', 'removing', 'remove', 'change',
+    'changing', 'making', 'make', 'zero', 'small', 'large', 'two', 'three', 'four',
+    'five', 'six', 'seven', 'eight', 'nine', 'ten', 'people', 'persons', 'serving',
+    'servings', 'kuch', 'kuchh', 'kya', 'kaise', 'kab', 'kahan', 'dikhao', 'batao',
+    'btao', 'hai', 'hain', 'ho', 'jaye', 'milega', 'mil', 'sakta', 'jayega',
+    'chahiye', 'mujhe', 'hame', 'hume', 'wala', 'wali', 'aur', 'ab', 'bas',
+    'sirf', 'tak', 'ke', 'andar', 'mein', 'se', 'kam', 'upar', 'uper',
+    'neeche', 'zyada', 'nahi', 'nahin', 'nhi', 'bilkul', 'mat', 'karna', 'karo',
+    'rupaye', 'rupay', 'sasta', 'sasti', 'thoda', 'thodi', 'isse', 'is', 'chalo',
+    'achha', 'acha', 'badhiya', 'ठीक', 'है', 'क्या', 'कुछ', 'दिखाओ', 'बताओ',
+    'मुझे', 'चाहिए', 'में', 'मिनट', 'के', 'अंदर', 'से', 'कम', 'तक',
+    'रुपये', 'और', 'अब', 'सिर्फ', 'नहीं', 'मत', 'मिल', 'सकता', 'मिलेगा',
+    'हो', 'जाये', 'get', 'else',
+})
+
+
+# The typed duration parser has already recognized an ETA. These are
+# grammatical connectors in supported Roman/Indic Hindi delivery phrases,
+# not an inferred food subject or an inferred ETA on their own.
+_ETA_CONNECTORS = frozenset({
+    "bhitar", "bheetar", "aa", "mai", "ya", "pehle", "pahle", "bhi",
+    "aayega", "jaayega", "pahunch", "pahunchega", "tak",
+    "भीतर", "आ", "जाएगा", "आएगा", "या", "पहले", "भी", "पहुंच",
+})
+
+
+def _unknown_residue(subject, *, explicit_eta=False, explicit_add_on=False):
+    # Digits are validated in their own slot parsers. Don't consider a count,
+    # price or rating evidence for a semantic topic.
+    tokens = re.findall(r"[\w\u0900-\u097f]+", words(subject))
+    filler = _FILLER | _ETA_CONNECTORS if explicit_eta else _FILLER
+    if explicit_add_on:
+        filler = filler | {"existing", "current"}
+    return [t for t in tokens if not t.isdecimal() and t not in filler]
+
+
+def _canonical_query(query, dishes):
+    # Canonical pinned named dish (including variants), or supported word
+    # family; no arbitrary free-form model query, restaurant names or IDs.
+    needle = words(query)
+    if not needle:
+        return None
+    for dish in dishes.values():
+        name = dish["name"]
+        base = re.sub(r"\s*\([^)]*\)\s*$", "", name)
+        for candidate in (name, base):
+            if words(candidate) == needle:
+                return candidate
+    if any(f" {needle} " in f" {words(row['name'])} " for row in dishes.values()):
+        return query
+    return None
+
+
+def _catalogue_topic(query, cuisine, dishes, restaurants):
+    if cuisine:
+        actual = next((row["cuisine"] for row in restaurants.values() if words(row["cuisine"]) == words(cuisine)), None)
+        if actual:
+            return ReadTopic(cuisine=actual)
+    elif query:
+        if _canonical_query(query, dishes):
+            return ReadTopic(query=query)
+        return ReadTopic(query=query, status="unavailable")
+    return ReadTopic(status="unresolved")
+
+
+def explicit_generic(subject, *, excluded=False):
+    normalized = words(subject)
+    return bool(
+        _GENERIC.fullmatch(normalized)
+        or (excluded and re.fullmatch(r"(?:do you have|is there|are there)\s+anything(?:\s+please)?", normalized))
+    )
+
+
+def semantic_read_topic(subject, *, query, cuisine, inferred, dishes, restaurants, explicit_eta=False, explicit_add_on=False):
+    """Return a bounded semantic patch, or None for ordinary literal filters.
+
+    The user's positive subject is the evidence. Never accept model mode,
+    quantities, spend, venue, diet, allergens or other filters from here.
+    """
+    subject = unicodedata.normalize("NFKC", subject).casefold().replace("’", "'")
+    for pattern, alias_query, alias_cuisine in _DIRECT_DESCRIPTIONS:
+        if _has(subject, pattern):
+            # An exact literal dish outranks a broad alias, but not its
+            # descriptive component ("rice cakes" is not ordinary rice).
+            if query and _canonical_query(query, dishes):
+                # Exact positive dish evidence is stronger than an alias.
+                return None
+            if cuisine and alias_cuisine and words(cuisine) != words(alias_cuisine):
+                return None
+            return _catalogue_topic(alias_query, alias_cuisine, dishes, restaurants)
+
+    for first, second, canonical in _MODEL_DESCRIPTIONS:
+        if not query and not cuisine and _has(subject, first) and _has(subject, second):
+            if (
+                inferred is not None and inferred.mode == "search"
+                and words(inferred.query) == words(canonical)
+                and _canonical_query(canonical, dishes)
+            ):
+                return ReadTopic(query=canonical)
+            # A partial literal match ("rice" or "soup") is not sufficient
+            # to resolve the full described dish when interpretation fails.
+            return ReadTopic(status="unresolved")
+
+    matches = [(pattern, alias) for pattern, alias in _CATALOG_SUBJECTS if _has(subject, pattern)]
+    if matches:
+        aliases = {alias for _, alias in matches}
+        # A specific beverage is a narrower version of the generic family;
+        # otherwise unrelated subjects should be clarified, not substituted.
+        if "beverage" in aliases and aliases & {"tea", "coffee", "juice", "lassi"}:
+            aliases.remove("beverage")
+        if len(aliases) > 1:
+            return ReadTopic(status="unresolved")
+        alias = next(iter(aliases))
+        if alias in {"beverage", "tea", "coffee", "juice", "lassi"} and re.search(
+            r"\b(?:and|or|aur)\s+(?:some\s+)?(?:food|snacks?|meals?|dishes)\b", subject
+        ):
+            return ReadTopic(status="unresolved")
+        if alias == "rice" and query:
+            # Literal fried rice / biryani etc. takes precedence over a
+            # broad rice family. No model may narrow a broad rice request.
+            return None
+        if alias in {"soup", "cake"}:
+            # A request for soup with noodles isn't a request for dry noodles.
+            if query and alias == "soup" and "noodle" not in words(query) and "noodles" not in words(query):
+                return ReadTopic(status="unresolved")
+        elif query and alias not in {"rice"}:
+            # Dish + beverage is a compound or ambiguous browse subject.
+            return ReadTopic(status="unresolved")
+        return _catalogue_topic(alias, "", dishes, restaurants)
+
+    rejected_categories = [match.group() for match in _NEGATED_CATEGORY.finditer(subject)]
+    if rejected_categories and (
+        (not query and not cuisine)
+        or (cuisine and any(
+            (words(cuisine) in words(phrase))
+            or (cuisine == "Desserts" and re.search(r"\b(?:sweet(?:s| food)?|desserts?|meetha|mithai)\b", phrase))
+            for phrase in rejected_categories
+        ))
+    ):
+        # Explicitly rejected category with no positive replacement, or
+        # contradictory same-category clauses, require clarification.
+        return ReadTopic(status="unresolved")
+    if explicit_generic(subject):
+        return ReadTopic(generic=True)
+    if not query and not cuisine and _unknown_residue(subject, explicit_eta=explicit_eta, explicit_add_on=explicit_add_on):
+        return ReadTopic(status="unresolved")
+    return None
