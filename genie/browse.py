@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from . import db as d
+from .duration import parse_duration
 from .intent import Intent, parse, requested_action
 from .money import (
     MoneyRange,
@@ -394,6 +395,11 @@ def resolve_browse(frame, text, inferred=None):
     # Validated price clauses such as "from ₹180 to ₹250" are removed
     # before explicit venue recognition; the number is never a restaurant.
     topic_source = price.residue if price.money and price.residue else source
+    # Validated delivery durations are also non-topic text. In particular
+    # "from 30 to 40 minutes" is not a restaurant name or positive dish.
+    topic_duration = parse_duration(topic_source)
+    if topic_duration.spans and not topic_duration.error:
+        topic_source = topic_duration.masked()
     venue = venue_patch(topic_source, original=text)
     if venue.ambiguous:
         return BrowseResolution(literal, frame, "ambiguous", "Which one restaurant should I look at?")
