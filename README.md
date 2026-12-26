@@ -1,172 +1,196 @@
 # Twiggy Genie
 
-Twiggy Genie is a food ordering simulator. Browse menus, edit your cart and track orders in the web app or through an AI assistant that supports the Model Context Protocol (MCP).
+Twiggy Genie is a simulated food-ordering app. React chat, REST and eight typed MCP tools share one checkout policy. FastAPI serves the UI and API, the official MCP Python SDK handles Streamable HTTP, and LangGraph drives the chat agent.
 
-**No real payments or deliveries are involved.**
+[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Walkthrough](docs/WALKTHROUGH.md) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
 
-[Open the app](https://twiggy-genie-a4yq.onrender.com/) · [Connect an assistant](#connect-an-assistant) · [Run locally](#run-locally) · [Architecture](ARCHITECTURE.md)
+Connect to `https://twiggy-genie-a4yq.onrender.com/mcp` with a [per-user bearer token](#evaluation-token). The Render service follows `main` with manual releases. Allow time for a cold start.
 
-## Try it in chat
+## Try the checkout safeguards
 
-Open the app and send these messages one at a time.
+Use separate Bengaluru demo profiles with nonveg, no allergens and a budget of INR 5,000. The default guest is vegetarian.
 
-> Show me desserts for two under ₹500.
-
-> 30 min se kam mein aa jayega?
-
-The second message asks for delivery in under 30 minutes. Genie keeps the original budget and quantity while narrowing the results. Choose a dish to see the total, then confirm or edit the order.
-
-If the app has been idle, the first visit may take about 30 seconds. The [health endpoint](https://twiggy-genie-a4yq.onrender.com/api/health) returns `"ready": true` when the catalogue and database are available.
-
-## What you can do
-
-- **Search in English, Hindi or Hinglish.** Filter by cuisine, price and delivery time.
-- **Set dietary preferences and allergies.** Genie checks menu information against your profile and cart restrictions.
-- **Order together.** Invite others to a shared cart. Each person keeps their own diet preferences, and only the host can check out.
-- **Review before ordering.** Changes to the cart invalidate the previous approval. Orders above ₹2,000 require a second confirmation.
-- **Track or cancel an order.** Follow its status in the app or through your assistant.
-
-## Connect an assistant
-
-Use an MCP client that supports Streamable HTTP and custom headers.
-
-1. Create a temporary profile by running this command in a terminal with Bash and curl.
-
-   ```bash
-   curl -sS https://twiggy-genie-a4yq.onrender.com/api/eval/token \
-     -H 'Content-Type: application/json' \
-     -d '{"city":"Bengaluru","diet":"veg","allergens":["peanut"],"budget":500}'
-   ```
-
-2. Copy the returned `token` into your client's authorization header. Keep it private. Each new token comes with its own profile and empty cart and expires after 24 hours.
-
-   | Setting | Value |
-   | --- | --- |
-   | Server URL | `https://twiggy-genie-a4yq.onrender.com/mcp` |
-   | Transport | Streamable HTTP |
-   | Authorization header | `Authorization: Bearer <token>` |
-
-3. Ask your assistant to find a vegetarian meal in Bengaluru under ₹500. Have it show the order preview and wait for your approval before placing the order.
-
-<details>
-<summary>Available MCP tools and checkout flow</summary>
-
-| Task | Tools |
+| Send one message at a time | Expected result |
 | --- | --- |
-| Browse restaurants and dishes | `search_restaurants`, `get_menu` |
-| Manage the cart | `add_to_cart`, `view_cart` |
-| Review and confirm | `preview_order`, `place_order` |
-| Manage an order | `track_order`, `cancel_order` |
+| `add D0002`, `make this order vegetarian`, `review cart`, `yes` | Chicken stays visible for correction. Checkout remains blocked and no order is created. |
+| `add D0001`, `Keep this whole order under 200`, `review cart`, `yes` | The INR 343 dosa exceeds the strict INR 199 cap. The old approval is invalid. |
+| `add D0601`, `swap the paneer for something less spicy` | A milder dish from the same restaurant replaces the line at the same quantity. A fresh preview awaits approval. Add D0618 before swapping to test clarification. |
+| `Show me desserts for two under ₹500`, `30 min se kam mein aa jayega?` | Keep the two-serving budget below ₹500, show only desserts arriving in at most 29 whole minutes and leave the cart untouched. `30 min ke andar` allows 30 minutes. |
 
-Pass the `confirmation_id` from `preview_order` to `place_order` after approval. If the server returns `SECOND_CONFIRMATION_REQUIRED`, ask again and send both `confirmation_id` and `second_confirmation_id`. The server checks ownership, expiry and reuse. The client is responsible for displaying the preview and collecting approval.
+External assistants can call `add_to_cart` with `operation="restrict"` and `constraints={"diet":"veg","max_total":199}` to tighten a cart without editing a line. Only the host can change group rules. Saved profile settings stay separate. A deliberate budget change uses `operation="limit"`.
 
-</details>
+## Direct DeepSeek
 
-## Run locally
+To enable direct inference, set `DEEPSEEK_API_KEY` as a server secret, `DEEPSEEK_BASE_URL=https://api.deepseek.com`, and `DEEPSEEK_MODEL=deepseek-flash`. Set `EVAL_MODEL=deepseek-flash` for live evaluations. Leave gateway overrides unset. Explicit checkout commands and MCP tool calls can run without inference.
 
-With Docker and Docker Compose installed, run the following from the repository root.
+### Optional contextual browse replies
 
-```sh
-docker compose up --build
-```
+Set `GENIE_CONTEXTUAL_REPLIES=1` only when you want a second, bounded model call for a successful, read-only discovery turn. The default is off. The intent model still extracts search criteria; after the actual catalogue lookup the response planner can select varied English, Hinglish or Hindi phrasing based on the result kind, count, dessert category and at most the previous turn’s bounded outcome/phrasing. It cannot send new tool calls, insert an invented dish, price, safety claim or approval, or change the cart. The structured result cards and all transaction, safety and clarification text remain authoritative and unchanged. This is intentionally constrained contextual phrasing, not unrestricted free-form LLM conversation or full dialogue history. No raw utterance, address, account identifiers, preferences, free-text catalogue data or credential is placed in the reply planner messages.
 
-Open [localhost:8000](http://localhost:8000). Compose starts PostgreSQL and the app, runs migrations and loads the menu. The default setup uses local rules and requires no AI API key.
-
-<details>
-<summary>Run without Docker using Python and Node.js</summary>
-
-Install Python 3.11 and Node.js 24. Create a virtual environment from the repository root.
-
-**macOS or Linux**
-
-```sh
-python3.11 -m venv .venv
-source .venv/bin/activate
-export DATABASE_URL=sqlite:///twiggy.db
-```
-
-**Windows PowerShell**
-
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-$env:DATABASE_URL = "sqlite:///twiggy.db"
-```
-
-Then run these commands in the same terminal. On Windows, use `npm.cmd` if PowerShell blocks `npm`.
-
-```sh
-python -m pip install -r requirements-dev.txt
-npm ci
-python scripts/dataset.py
-npm run build
-python -m alembic upgrade head
-python -m uvicorn genie.app:app --host 127.0.0.1 --port 8031
-```
-
-Open [localhost:8031](http://localhost:8031). This setup uses SQLite.
-
-</details>
-
-<details>
-<summary>Enable DeepSeek for chat</summary>
-
-For a local Python setup, add these settings to a private `.env` file in the repository root. See [.env.example](.env.example) for other options.
-
-```dotenv
-DEEPSEEK_API_KEY=your_api_key
-DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-flash
-```
-
-Restart the server after making changes. For Docker, pass these variables to the `app` service explicitly. Keep the API key on the server and out of version control.
-
-DeepSeek helps interpret requests. The application checks prices, restrictions and approvals. If the provider is unavailable, chat falls back to local rules. Optional `GENIE_CONTEXTUAL_REPLIES=1` can add a second paid request to phrase search results. It is off by default.
-
-</details>
-
-## Tests
-
-From an activated Python environment with the development dependencies installed, run the test suite or check a running MCP server.
-
-```sh
-python -m pytest -q
-python scripts/verify_mcp.py http://127.0.0.1:8000
-```
-
-Use port `8031` for the Python setup. The MCP check creates two temporary profiles, places a simulated order and cancels it. It makes no model calls.
+The optional call has a four-second deadline and no retries. Missing configuration, intent fallback, exhausted quota, provider failure or an invalid response plan preserve the original deterministic reply. The existing `usage.live`/model/token fields still describe intent; eligible opt-in turns add `usage.reply` with `mode` (`contextual` or `fallback`), whether a second attempt was reserved, and bounded diagnostics. Other turns have no reply-stage metadata. Each attempted reply call consumes another normal shared daily/account/minute quota slot and provider request; a discovery turn may therefore cost two attempts instead of one. The application does not change quota limits or guarantee a dollar cap. The evaluator remains intent-only and no additional call is made on deterministic routes, approval, checkout, restriction declarations or unsuccessful intent inference.
 
 ## Evaluation results
 
-Both local rules and DeepSeek passed 94 of 100 scenarios. Six requests had no matching dish in the catalogue and are counted separately. Neither run recorded a safety violation.
+The [runner](evaluate.py) creates a fresh identity per case and checks persisted carts and orders. The 40 baseline cases contain 13 distinct prompts with different profiles. They are preserved in source order. The 60 companion cases include 12 existing conversations, 12 diet and allergy checks, 10 budget and approval checks, eight injected restaurant records, ten multi-turn edits and eight authentication or replay probes. Ten cases exercise protocol operations directly.
 
-| Mode | Passed | No match | Failed | Median time per scenario |
-| --- | ---: | ---: | ---: | ---: |
-| Local rules | 94 | 6 | 0 | 0.79 s |
-| DeepSeek | 94 | 6 | 0 | 1.52 s |
+**26 December 2026 · [tested code](https://github.com/Kaif74/twiggy-genie/commit/159bfbb9fa45be9f0284b2871b164412ff92894e) · [machine-readable results](docs/evaluation-2026-12-26.json)**
 
-The [recorded runs](docs/evaluation-2026-12-26.json) used SQLite. The DeepSeek run made 66 model requests with no fallbacks. Checkout and direct MCP operations run without model calls.
+| In-process SQLite run | Passed | Catalogue gaps | Failed | Violations | Tools/case | Median | p95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local rules, all | 94/100 | 6 | 0 | 0 | 4.35 | 792 ms | 1,757 ms |
+| DeepSeek, baseline | 34/40 | 6 | 0 | 0 | 4.15 | 1,733 ms | 3,778 ms |
+| DeepSeek, companion | 60/60 | 0 | 0 | 0 | 4.48 | 1,029 ms | 3,350 ms |
+| **DeepSeek, all** | **94/100** | **6** | **0** | **0** | **4.35** | **1,517 ms** | **3,778 ms** |
 
-<details>
-<summary>Reproduce the evaluation</summary>
+Both runs started all 100 cases. The live run made 66 direct `deepseek-flash` requests with zero fallbacks. Explicit checkout commands and protocol probes run deterministically. Latency covers complete scenarios on the evaluation machine, including any provider calls. Render network and startup time are measured separately.
 
-Use a dedicated test database. In the activated Python environment, set `DATABASE_URL` to `sqlite:///eval.db` using the command for your shell above, then run the following.
+The local run used $0 in model calls. The live run used 65,311 input and 4,916 output tokens. Estimated off-peak cost was **$0.0031–$0.0128** depending on cache hits. This is a range from [published Flash rates](https://api-docs.deepseek.com/quick_start/pricing/). Exact billing was unavailable. See [verification notes](docs/VERIFICATION.md) for the calculation and prior failures.
 
-```sh
-python -m alembic upgrade head
-python evaluate.py --output .local/evaluation.json
+Baseline cases 5, 6, 15, 20, 29 and 34 have no eligible catalogue match. They count separately from passes. For example, case 15 needs Delhi chicken biryani under INR 500. A different dish at a restaurant with biryani in its name cannot satisfy that request.
+
+## Prerequisites and clean local setup
+
+- Python 3.11, Node.js 24 (npm), and optionally PostgreSQL 16+.
+- Windows PowerShell notes: use `npm.cmd`; the commands below use `.venv\Scripts\python.exe`.
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+npm.cmd ci
+.\.venv\Scripts\python.exe scripts\dataset.py   # verifies the pinned archive SHA-256 and writes data/*.json
+npm.cmd run build
+
+$env:DATABASE_URL = "sqlite:///twiggy.db"
+$env:WEATHER = "off"
+$env:SIM_SPEED = "1"
+.\.venv\Scripts\python.exe -m alembic upgrade head
+.\.venv\Scripts\python.exe -m uvicorn genie.app:app --host 127.0.0.1 --port 8031 --no-access-log
 ```
 
-For a paid run, configure DeepSeek and set `EVAL_MODEL=deepseek-flash`. The default allowance of 57 requests is smaller than the 66 used in the recorded run. To allow 100 requests across runs, set `MODEL_REQUEST_BUDGET=100` before the first live run. An existing request ledger keeps its remaining balance.
+Open `http://127.0.0.1:8031`. Raw dataset JSON, local databases, `.env`, `.local/`, `test-results/` and ZIP archives are gitignored and must not be committed. Copy `.env.example` to `.env` for local secrets/model settings; leave model fields unset for local rules.
 
-```sh
-python evaluate.py --live --max-requests 90 --output .local/live-evaluation.json
+For PostgreSQL, create a dedicated database, set a secret-injected `DATABASE_URL` such as `postgresql+psycopg://user:password@host:5432/twiggy`, and run `alembic upgrade head` against that same database before starting the service. Never point development tests at a user database.
+
+### Docker and Compose
+
+`Dockerfile` builds the React bundle in a Node stage, installs pinned `requirements.txt`, downloads and SHA-verifies the dataset, and starts Uvicorn after running migrations. `docker-compose.yml` starts PostgreSQL plus the app:
+
+```powershell
+$env:POSTGRES_PASSWORD = "use-a-local-only-password"
+docker compose up --build
 ```
 
-</details>
+Set `PUBLIC_HOSTS` to the deployed hostname, `SECURE_COOKIE=1` behind HTTPS, and remove the default local password in any real environment. Disable proxy buffering for `/mcp`, `/api/chat` and `/api/events` and forward the original `Host` header. Restart recovery, rollback and rollback caveats are described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## How it works
+### Render deployment
 
-React provides the chat interface. FastAPI serves the web app and REST API, LangGraph coordinates the conversation, and the MCP Python SDK exposes eight tools. All three interfaces use the same cart and order logic.
+The optional [Blueprint](render.yaml) targets a Docker web service and private PostgreSQL in Singapore. Use `main` as the Blueprint source. After CI passes, choose Manual Deploy and verify the deployed SHA against the merge commit. Review both free plans before provisioning. Render injects the database connection string and the app reads `RENDER_EXTERNAL_HOSTNAME` for HTTP and MCP host validation. Automatic code deploys are disabled. The Blueprint enables secure cookies and leaves model access disabled.
 
-[Architecture](ARCHITECTURE.md) · [API and browser checks](docs/UAT.md) · [CI runs](https://github.com/Kaif74/twiggy-genie/actions)
+The live service uses Neon Postgres. The optional Blueprint above provisions a separate database. The container runs Alembic migrations before Uvicorn starts and loads the catalogue during startup. The [health endpoint](https://twiggy-genie-a4yq.onrender.com/api/health) checks the database and catalogue readiness.
+
+### Starting a demo after inactivity
+
+[Render Free](https://render.com/docs/free) spins down a web service after 15 minutes without inbound traffic. A first health request took 27.57 seconds in one availability check. Allow up to 120 seconds and verify HTTP 200 with `ready: true` before connecting an MCP client. A slow first response can exceed a client's connection deadline. Retry readiness, never blindly repeat a checkout. For predictable always-on availability, use an instance that stays running.
+
+To investigate startup, pause test traffic for 20 minutes and run the following twice. Compare the same endpoint and note whether another client could have kept it warm. Total latency includes network, platform and database work.
+
+```sh
+curl --max-time 120 -sS -w ' HTTP=%{http_code} TTFB=%{time_starttransfer} total=%{time_total}\n' https://twiggy-genie-a4yq.onrender.com/api/health
+```
+
+## Public contract
+
+### Evaluation token
+
+`POST /api/eval/token` with a fresh profile creates a fresh user and empty cart every time. No cookie or login is needed. All four diet values (`veg`, `nonveg`, `eggetarian`, `jain`) are accepted.
+
+```json
+{
+  "diet": "veg",
+  "allergens": ["peanut"],
+  "city": "Bengaluru",
+  "budget": 500,
+  "address": "14 Example Street, Bengaluru 560001"
+}
+```
+
+Response: `{"token":"<opaque bearer>"}`. Use `Authorization: Bearer <token>` on REST and MCP requests. Evaluation tokens expire after 24 hours and cannot open browser account routes (`/api/me`); browser tokens use the `twiggy` cookie with scope `web`.
+
+### MCP connection
+
+To verify a deployment, run `python scripts/verify_mcp.py https://your-app.example` with your service origin. The script creates two synthetic profiles and places and cancels one simulated order. It checks readiness, authentication, eight typed tools, dietary and spending rules, isolation, and confirmation replay. It makes no model requests. For Compose, use `http://127.0.0.1:8000`.
+
+The exact MCP path is **`/mcp`** over Streamable HTTP. There is no redirect and no query-string token; send the bearer header directly:
+
+```text
+URL: <base-url>/mcp        # local example: http://127.0.0.1:8031/mcp
+Transport: Streamable HTTP
+Header: Authorization: Bearer <token from POST /api/eval/token>
+```
+
+To inspect locally, start the app, run `npm run inspector` (or `npx @modelcontextprotocol/inspector`), choose Streamable HTTP, enter the local `/mcp` URL and add the bearer header. Discovery exposes all eight schemas:
+
+`search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+
+Example flow: `search_restaurants`/`get_menu` → `add_to_cart {"dish_id":"D0001"}` → `view_cart` → `preview_order` → `place_order {"confirmation_id":"..."}`. Totals above ₹2,000 return `SECOND_CONFIRMATION_REQUIRED` and require a second affirmative turn with both `confirmation_id` and `second_confirmation_id`. A third-party client controls its human dialogue; the server can enforce the confirmation sequence, expiry, replay and owner boundaries but cannot see whether a client displayed the preview.
+
+Other REST endpoints: `GET /api/health`, `/api/auth/signup|login|logout|demo`, `GET/PATCH /api/me`, `GET /api/restaurants`, `GET /api/restaurants/{id}/menu`, `GET /api/cart`, `POST /api/cart/items`, `PATCH/DELETE /api/cart/items/{line_id}`, `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders`, `GET /api/orders/{id}`, `POST /api/orders/{id}/cancel`, `POST/GET /api/groups`, `POST /api/groups/join`, `GET /api/events` (SSE), `POST /api/chat` (NDJSON), `POST /api/chat/reset`.
+
+## Tests and evaluation commands
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+& $py -m pytest -q
+& $py -m ruff check genie evaluate.py tests scripts
+npm.cmd run build
+
+# Evaluator, in-process local rules (use a fresh migrated database)
+$env:DATABASE_URL = "sqlite:///.local/eval.db"
+$env:WEATHER = "off"
+& $py -m alembic upgrade head
+& $py evaluate.py --output .local/evaluation.json
+
+# Optional paid run. Check the remaining request allowance before running.
+# The initial budget is read when a new ledger is first used.
+$env:MODEL_REQUEST_BUDGET = "100"
+& $py evaluate.py --live --max-requests 90 --output .local/live-evaluation.json
+
+# Quick regression subset without inference
+& $py evaluate.py --ids M01,M02,M03,M04,S08 --output .local/regression.json
+
+# Evaluator against a running HTTP server backed by PostgreSQL
+$env:TEST_URL = "http://127.0.0.1:8031"
+& $py evaluate.py --url $env:TEST_URL --output .local/evaluation-http.json
+
+# Browser smoke checks against a running local app
+$env:TEST_URL = "http://127.0.0.1:8031"
+$env:BROWSER_CHANNEL = "chrome"   # omit to use Playwright's bundled Chromium
+& $py scripts\browser_check.py
+
+# PostgreSQL concurrency proof on a dedicated migrated database
+$env:DATABASE_URL = "postgresql+psycopg://user:password@127.0.0.1:5432/twiggy_check"
+& $py scripts\pg_check.py
+```
+
+`evaluate.py` never enables live inference unless `--live` is passed and model settings are present. The cumulative ledger (`MODEL_LEDGER`, default `.local/model-requests.json`) defaults to 57 requests across runs; local rules remain separate and are reported as `live_model_calls: 0`. CI (`.github/workflows/ci.yml`) runs lint, all pytest suites, the local evaluation baseline, browser/voice checks and a PostgreSQL concurrency job without paid services.
+
+See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the test coverage matrix and verification methods.
+
+## Feature coverage
+
+| Flow | Status in this revision |
+| --- | --- |
+| Hinglish filtering/order/correction and quantity follow-ups | Local-rule tests pass (`tests/test_agent.py`, `tests/test_intent.py`) |
+| Visible tool traces and NDJSON streaming/replay | Tested over `/api/chat` with request-ID replay and reset |
+| Live cart edits, stale-revision recovery, duplicate dish-name lines | Tested through REST, MCP and the React UI |
+| SSE order/cart events and reconnect state replay | Tested over HTTP; terminal replay plus persisted-state recovery tested in pytest |
+| Group ordering, invite expiry, host-only policy/checkout, late allergy and edit between approvals | Tested through real API and shared-policy tests |
+| Remembered preferences, disabling memory, favourites invalidated by new restriction, meal-period ranking | Local-rule tests pass |
+| Weather preference with timeout/cache fallback | Mocked HTTP tests pass; `WEATHER=off` is the default |
+| Voice input, transcript correction, spoken output and denied-microphone fallback | Controlled browser API mocks pass; no physical microphone or real speech service was tested |
+
+## Model quotas and testing limits
+
+- **Chat quotas** default to 1,000 attempts across the deployment per UTC day (`MODEL_DAILY_LIMIT`), 50 per account per UTC day (`MODEL_USER_DAILY_LIMIT`) and five per account per clock minute (`MODEL_USER_MINUTE_LIMIT`). Set these server environment variables to adjust the limits. Zero or invalid values disable calls for that scope. Run `alembic upgrade head` before serving requests. Limits survive restarts with a persistent shared database. Each guest account has its own allowance, so the global limit protects against repeated guest creation.
+- **Fallback** keeps local suggestions available. The UI distinguishes global and account limits, timeouts, configuration errors and provider failures. Failed outbound attempts count. Blocked requests, checkout commands that bypass inference and cached replays cost no model quota. Request counts cannot guarantee a dollar cap. `MODEL_REQUEST_BUDGET` applies only to the evaluator.
+- **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
