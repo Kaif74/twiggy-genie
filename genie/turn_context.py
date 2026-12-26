@@ -12,6 +12,7 @@ import copy
 import hashlib
 import json
 import re
+import unicodedata
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -51,7 +52,7 @@ def _safe_text(value: str) -> str:
     if not value.strip():
         raise ValueError("Text must not be blank.")
     for ch in value:
-        if ch == "\x00" or ord(ch) < 32:
+        if ch == "\x00" or unicodedata.category(ch) in {"Cc", "Cs"}:
             raise ValueError("Text contains unsupported control characters.")
     return value
 
@@ -206,8 +207,9 @@ class BrowseState(StrictModel):
     @classmethod
     def _valid_venues(cls, value):
         for item in value:
-            if type(item) is not str or len(item) > 80 or not item.strip():
+            if type(item) is not str or len(item) > 80:
                 raise ValueError("Invalid venue name.")
+            _safe_text(item)
         return value
 
     @field_validator(
@@ -330,27 +332,6 @@ class BrowseState(StrictModel):
             slots.append(("ranking", self._source("ranking", "exclude_cheapest")))
         if self.excluded_cheapest_price is not None:
             slots.append(("excluded_cheapest_price", self._source("excluded_cheapest_price")))
-        legacy = None
-        legacy_values = {
-            "spend": self.spend,
-            "add_on": self.add_on if (self.add_on or any(e.slot == "add_on" for e in self.provenance)) else None,
-            "lowest_total": self.lowest_total,
-            "minutes": self.minutes,
-            "rating_pending": self.rating_pending,
-            "city": self.city,
-            "excluded_dish": self.excluded_dish,
-            "history_mode": self.history_mode,
-            "exclude_last": self.exclude_last if (self.exclude_last or any(e.slot == "exclude_last" for e in self.provenance)) else None,
-            "venues": self.venues,
-            "language": self.language if (self.language != "en" or any(e.slot == "language" for e in self.provenance)) else None,
-            "restaurant_id": self.restaurant_id,
-            "excluded_restaurant": self.excluded_restaurant,
-        }
-        if any(
-            value not in (None, (), False)
-            for value in legacy_values.values()
-        ):
-            legacy = tt.LegacyBrowseResidual(**legacy_values)
         provenance = [
             tt.SlotProvenance(slot=slot, source=source)
             for slot, source in dict(slots).items()
@@ -369,7 +350,7 @@ class BrowseState(StrictModel):
             venue=venue,
             ranking=ranking,
             excluded_cheapest_price=self.excluded_cheapest_price,
-            legacy=legacy,
+            legacy=None,
             provenance=provenance,
         )
 
