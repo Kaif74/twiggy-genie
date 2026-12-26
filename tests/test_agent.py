@@ -291,7 +291,7 @@ async def test_group_guest_cannot_write_policy_or_bypass_host_constraints():
     async with app_mod.app.router.lifespan_context(app_mod.app):
         allergy_block = await turn(guest, guest_id, "add D0010", cart_id=group_id)
         assert allergy_block["kind"] == "blocked"
-        assert allergy_block["text"] == "This item conflicts with an allergy."
+        assert allergy_block["text"] == "This item conflicts with an allergy or ingredient restriction."
         allowed = await turn(guest, guest_id, "add D0005", cart_id=group_id)
         assert allowed["kind"] == "cart"
         policy_write = await turn(guest, guest_id, "set limit 50", cart_id=group_id)

@@ -1,0 +1,355 @@
+"""Owner-scoped, database-backed chat idempotency and execution fencing.
+
+The cart row serializes scope admission, reset, each side effect and completion;
+the conversation/request rows are locked beneath it. No reservation transaction
+spans a model call. Every side effect is fenced and its receipt commits in the
+same transaction. Failed/interrupted requests never execute again, even if
+their final streamed answer was lost. The client must reconcile current state.
+"""
+
+import json
+from contextvars import ContextVar
+from dataclasses import dataclass
+
+from sqlalchemy import func, select, update
+
+from . import commerce as co
+from . import db as d
+
+LEASE_SECONDS = 90
+REPLY_SECONDS = 86400
+# Internal HTTP transport conveys only a random, scoped per-turn capability,
+# never the user-provided client request ID as a write authorization.
+HEADER = "X-Twiggy-Chat-Lease"
+lease_header = ContextVar("chat_lease_header", default="")
+
+
+@dataclass(frozen=True)
+class Admission:
+    owner: str
+    cart: str
+    key: str
+    request: str
+    revision: int
+    generation: int
+    lease: str
+    memory: dict
+
+
+def hash_object(value):
+    return d.digest(json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+
+def request_key(actor, cid, request_id):
+    return hash_object([actor, cid, request_id])
+
+
+def scope_key(actor, cid):
+    # Preserve the existing personal-chat key while canonicalizing explicit
+    # personal ID and absent ID. Scope authorization precedes every lookup.
+    return d.digest(actor + "|" + str(None if cid == actor else cid))
+
+
+def locked_scope(db, user, cart_id):
+    if cart_id == "":
+        raise d.Problem("INVALID", "Specify a valid cart.", 422)
+    return co.locked(db, user, cart_id)
+
+
+def require_token(db, raw, owner):
+    # Serialize a chat's authenticated side effect against logout/revocation.
+    # This runs after locking the cart, not before it. Ordinary external MCP
+    # and REST requests retain their existing authentication contract.
+    token = db.scalar(
+        select(d.Token).where(d.Token.id == d.digest(raw or ""))
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    if not token or token.owner != owner or token.expires <= d.now():
+        raise d.Problem("UNAUTHORIZED", "Sign in again.", 401)
+
+
+def recovery(db, record):
+    committed = db.scalar(
+        select(func.count()).select_from(d.ChatActionReceipt).where(
+            d.ChatActionReceipt.request == record.id
+        )
+    )
+    return d.Problem(
+        "CHAT_RECOVERY_REQUIRED",
+        "This request did not finish. Check your cart or orders before sending a new action.",
+        actions_recorded=committed,
+    )
+
+
+def abandon(db, chat):
+    if chat.active_request:
+        record = db.get(d.ChatRequest, chat.active_request)
+        if record and record.status == "running":
+            record.status = "interrupted"
+            record.lease = None
+    chat.active_request = None
+    chat.busy = 0
+    # The uncommitted graph may have consumed pending approvals or changed
+    # the cart. Discard old transient authority; durable cart policy survives.
+    chat.state = {}
+    chat.last_id = None
+    chat.reply = {}
+
+
+def cached(db, chat, record, c):
+    if record.generation != chat.generation or record.status == "expired":
+        raise d.Problem("CHAT_STALE", "This request belongs to an earlier chat. Review current state.")
+    if record.status == "running":
+        if chat.active_request == record.id and chat.busy > d.now():
+            raise d.Problem("BUSY", "Finish the previous message first.")
+        raise recovery(db, record)
+    if record.status != "done":
+        raise recovery(db, record)
+    if not record.reply_expires or record.reply_expires <= d.now() or record.reply is None:
+        raise d.Problem("CHAT_STALE", "This request's saved reply has expired. Review current state.")
+    # A completed old request must not re-execute or revive hidden choices,
+    # declines, or quotes. If newer state exists, require fresh reconciliation
+    # rather than delivering obsolete cards into a current conversation.
+    if record.revision != chat.revision or record.cart_revision != c.revision:
+        raise d.Problem("CHAT_STALE", "A newer message or cart update exists. Review current state.")
+    kind = record.reply.get("kind")
+    pending = chat.state.get("pending") or {}
+    if kind in ("preview", "second"):
+        args = pending.get("args", {})
+        token = args.get("confirmation_id")
+        quote = db.get(d.Preview, d.digest(token)) if token else None
+        expected = "first" if kind == "preview" else "second"
+        if not quote or quote.stage != expected or quote.expires <= d.now():
+            raise d.Problem("CHAT_STALE", "This preview is no longer current. Review your cart.")
+    if kind == "budget":
+        token = pending.get("args", {}).get("budget_approval")
+        if (
+            not token or c.challenge.get("key") != d.digest(token)
+            or c.challenge.get("until", 0) <= d.now()
+        ):
+            raise d.Problem("CHAT_STALE", "This budget offer is no longer current. Review your cart.")
+    return record.reply
+
+
+def reserve(raw, expected_user, text, request_id, cart_id):
+    # Separate committed expiration cleanup from raising conflict/recovery.
+    # The scope transaction locks cart then chat; creation of either row for
+    # a single actor/cart is serialized by the existing cart row.
+    with d.transaction() as db:
+        user = d.identify(db, raw)
+        if user.id != expected_user.id:
+            raise d.Problem("ACCOUNT_CHANGED", "Your account changed. Refresh this page.")
+        c = locked_scope(db, user, cart_id)
+        require_token(db, raw, user.id)
+        key = scope_key(user.id, c.id)
+        chat = db.get(d.Chat, key)
+        if not chat:
+            chat = d.Chat(id=key, owner=user.id, state={}, busy=0, revision=0, generation=1)
+            db.add(chat)
+            db.flush()
+        if chat.active_request and chat.busy <= d.now():
+            abandon(db, chat)
+        # Reply data is bounded; the identifier/hash tombstone is not erased by
+        # reset or expiry, since an arbitrary old client ID otherwise executes as new.
+        db.execute(
+            update(d.ChatRequest)
+            .where(
+                d.ChatRequest.owner == user.id,
+                d.ChatRequest.cart == c.id,
+                d.ChatRequest.reply_expires <= d.now(),
+            )
+            .values(reply=None, reply_expires=None)
+        )
+        rid = request_key(user.id, c.id, request_id)
+        payload = hash_object([text, c.id])
+        record = db.get(d.ChatRequest, rid)
+        if record:
+            # Return the error out of the transaction so expiry cleanup and
+            # interrupted-state transitions above actually commit.
+            if record.payload_hash not in (payload, "legacy-unavailable"):
+                return d.Problem("REQUEST_ID_CONFLICT", "This request ID was already used with different text.")
+            try:
+                return cached(db, chat, record, c)
+            except d.Problem as exc:
+                return exc
+        if chat.busy > d.now():
+            return d.Problem("BUSY", "Finish the previous message first.")
+        raw_lease = d.uid()
+        # An older completed response can never be replayed into this new
+        # revision, so dispose of its visible text immediately, not just on TTL.
+        db.execute(update(d.ChatRequest).where(
+            d.ChatRequest.owner == user.id, d.ChatRequest.cart == c.id,
+            d.ChatRequest.reply.is_not(None),
+        ).values(reply=None, reply_expires=None))
+        chat.busy = d.now() + LEASE_SECONDS
+        chat.revision += 1
+        chat.active_request = rid
+        db.add(
+            d.ChatRequest(
+                id=rid, owner=user.id, cart=c.id, payload_hash=payload,
+                generation=chat.generation, revision=chat.revision,
+                lease=d.digest(raw_lease), status="running", cart_revision=c.revision,
+            )
+        )
+        return Admission(
+            user.id, c.id, key, rid, chat.revision, chat.generation,
+            raw_lease, dict(chat.state),
+        )
+
+
+def reset(db, user, cart_id, raw):
+    c = locked_scope(db, user, cart_id)
+    require_token(db, raw, user.id)
+    key = scope_key(user.id, c.id)
+    chat = db.get(d.Chat, key)
+    if not chat:
+        return
+    if chat.busy > d.now():
+        raise d.Problem("BUSY", "Wait for the previous reply.")
+    abandon(db, chat)
+    chat.generation += 1
+    chat.revision += 1
+    db.execute(update(d.ChatRequest).where(
+        d.ChatRequest.owner == user.id, d.ChatRequest.cart == c.id,
+        d.ChatRequest.reply.is_not(None),
+    ).values(reply=None, reply_expires=None))
+
+
+def owns(chat, record, raw_lease):
+    return (
+        chat is not None and record is not None
+        and record.status == "running" and record.lease == d.digest(raw_lease)
+        and chat.active_request == record.id
+        and chat.generation == record.generation
+        and chat.revision == record.revision
+        and chat.busy > d.now()
+    )
+
+
+def guard(db, user, raw_lease, fn=None, args=None, *, raw):
+    # Lookup lease to determine its scope, then take the cart lock BEFORE
+    # rereading the request and the current chat. Never trust a header alone.
+    rid, cid = db.execute(
+        select(d.ChatRequest.id, d.ChatRequest.cart).where(
+            d.ChatRequest.lease == d.digest(raw_lease), d.ChatRequest.owner == user.id
+        )
+    ).first() or (None, None)
+    if rid is None:
+        raise d.Problem("CHAT_STALE", "This chat request is no longer active.")
+    c = locked_scope(db, user, cid)
+    require_token(db, raw, user.id)
+    chat = db.get(d.Chat, scope_key(user.id, cid), populate_existing=True)
+    record = db.get(d.ChatRequest, rid, populate_existing=True)
+    if not owns(chat, record, raw_lease) or record.cart_revision != c.revision:
+        raise d.Problem("CHAT_STALE", "This chat request is no longer active.")
+    args = args or {}
+    if fn in (co.change, co.preview, co.cart) and (args.get("cart_id") or user.id) != cid:
+        raise d.Problem("CHAT_STALE", "This chat request belongs to a different cart.")
+    if fn is co.place:
+        quoted_cart = db.scalar(
+            select(d.Preview.cart).where(
+                d.Preview.id == d.digest(args["confirmation_id"]), d.Preview.owner == user.id
+            )
+        )
+        if quoted_cart != c.id:
+            raise d.Problem("CHAT_STALE", "This approval belongs to a different cart.")
+    return record
+
+
+def before_action(db, record, operation, args):
+    # Chat currently authorizes at most one identical action per turn. An
+    # accidental repeated internal call with exactly the same typed payload
+    # is recovery, not another user authorization.
+    payload = hash_object(args)
+    key = hash_object([record.id, operation, payload])
+    if db.get(d.ChatActionReceipt, key):
+        raise recovery(db, record)
+    return key, payload
+
+
+def after_action(db, record, operation, marker, outcome="OK"):
+    key, payload = marker
+    record.cart_revision = db.get(d.Cart, record.cart).revision
+    db.add(
+        d.ChatActionReceipt(
+            id=key, request=record.id, operation=operation,
+            payload_hash=payload, outcome=outcome,
+        )
+    )
+
+
+def scrub(reply):
+    # Visible output only, never raw confirmation/allowance IDs or full
+    # address, bearer, or prompt. Keep None fields for API replay compatibility.
+    if isinstance(reply, dict):
+        forbidden = {
+            "confirmation_id", "second_confirmation_id", "budget_challenge",
+            "token", "address", "password", "authorization",
+        }
+        return {
+            k: (None if k.lower() in forbidden else scrub(v))
+            for k, v in reply.items()
+        }
+    if isinstance(reply, list):
+        return [scrub(v) for v in reply]
+    return reply
+
+
+def complete(admission, memory, reply, raw):
+    with d.transaction() as db:
+        # No model or stream work under this lock. Do not rely on a revision
+        # that could be reused after reset/recreation: check generation AND lease.
+        c = db.scalar(
+            select(d.Cart).where(d.Cart.id == admission.cart).with_for_update()
+        )
+        if not c:
+            return False
+        chat = db.get(d.Chat, admission.key)
+        record = db.get(d.ChatRequest, admission.request)
+        if not owns(chat, record, admission.lease):
+            if chat and chat.active_request == admission.request and record and record.status == "running":
+                abandon(db, chat)
+            return False
+        try:
+            require_token(db, raw, admission.owner)
+        except d.Problem:
+            abandon(db, chat)
+            return False
+        if record.cart_revision != c.revision:
+            abandon(db, chat)
+            return False
+        if reply is None:
+            abandon(db, chat)
+        else:
+            chat.state = memory
+            chat.busy = 0
+            chat.active_request = None
+            # Chat.reply/last_id are legacy columns. The durable ledger is
+            # authoritative and expires visible reply data independently.
+            record.status = "done"
+            record.reply = scrub(reply)
+            record.reply_expires = d.now() + REPLY_SECONDS
+            record.cart_revision = c.revision
+            record.lease = None
+        return True
+
+
+def delivery(raw, expected_user, request_id, cart_id):
+    """Revalidate completion at delivery, not merely at graph finish.
+
+    Independent HTTP streams can still arrive out of order; the browser must
+    ignore old request/scope envelopes. The server never intentionally emits
+    an obsolete final payload after a newer state already committed.
+    """
+    with d.transaction() as db:
+        user = d.identify(db, raw)
+        if user.id != expected_user.id:
+            raise d.Problem("ACCOUNT_CHANGED", "Your account changed. Refresh this page.")
+        c = locked_scope(db, user, cart_id)
+        require_token(db, raw, user.id)
+        chat = db.get(d.Chat, scope_key(user.id, c.id))
+        record = db.get(d.ChatRequest, request_key(user.id, c.id, request_id))
+        if not chat or not record:
+            raise d.Problem("CHAT_STALE", "This request is no longer current. Review current state.")
+        cached(db, chat, record, c)
+        return {"request_id": request_id, "generation": record.generation, "revision": record.revision}
