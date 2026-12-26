@@ -490,6 +490,10 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "dataclasses", "genie.turn_context", "genie.state_resolver",
         },
         "turn_shadow.py": base_allowed | {"genie.turn_compiler"},
+        "turn_scenarios.py": base_allowed | {
+            "random", "genie.turn_context", "genie.state_resolver",
+            "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
+        },
     }
     for name, allowed in allowed_by_module.items():
         tree = ast.parse((ROOT / "genie" / name).read_text("utf8"))

@@ -669,6 +669,7 @@ def test_pure_p2_modules_have_no_forbidden_imports_or_production_references(monk
     pure_names = {
         "turn_types.py", "turn_interpreter.py", "turn_context.py",
         "state_resolver.py", "turn_compiler.py", "turn_shadow.py",
+        "turn_scenarios.py",
     }
     for path in (ROOT / "genie").glob("*.py"):
         if path.name in pure_names:
