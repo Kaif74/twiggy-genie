@@ -166,8 +166,7 @@ def build_admitted_snapshot(
 ):
     """Project a bounded pre-turn snapshot without copying arbitrary memory."""
     key = request_key if request_key is not None else request_digest
-    if not key:
-        raise ValueError("A request key is required.")
+    key = key or ""
     candidate = {
         "actor": actor,
         "cart": cart,
