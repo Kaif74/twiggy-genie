@@ -19,6 +19,7 @@ from . import chat_replay as replay
 from . import db as d
 from . import replies
 from .browse import BrowseFrame, resolve_browse, surface
+from .browse_ranking import cheapest_matches, remove_cheapest
 from .cart_actions import (
     GroundingError,
     Operation,
@@ -880,6 +881,10 @@ class Turn:
             )
             if (lower is not None and dish["price"] < lower) or (upper is not None and dish["price"] > upper):
                 return result("The selected item no longer fits the price and quantity shown. Ask for fresh options.", "blocked")
+            if origin.rating_pending or (origin.exclude_cheapest and (
+                origin.excluded_cheapest_price is None or dish["price"] <= origin.excluded_cheapest_price
+            )):
+                return result("That choice does not fit the rating or price preference shown. Ask for fresh options.", "clarify")
             # Recheck live catalogue availability, actual delivery ETA,
             # dietary policy and exact typed filters from the shown frame.
             menu = await self.tool(
@@ -893,6 +898,8 @@ class Turn:
             )
             if not menu["ok"] or not menu["restaurant"]["is_open"] or did not in {x["id"] for x in menu["dishes"]}:
                 return result(menu.get("message") or "That selected item no longer matches the current filters. Ask for fresh options.", "blocked")
+            if origin.min_restaurant_rating is not None and menu["restaurant"]["rating"] < origin.min_restaurant_rating:
+                return result("That restaurant no longer matches your rating filter. Ask for fresh options.", "blocked")
             if host:
                 rules = combine(rules, {"diet": origin.diet, "max_eta": origin.minutes})
         if spend is not None:
@@ -977,22 +984,35 @@ class Turn:
         }
 
         async def gather(query):
+            floor = None
             if named:
                 restaurants = [
                     r for r in d.REST.values() if r["name"].casefold() == named.casefold()
                 ]
             else:
-                found = await self.tool("search_restaurants", **{**filters, "query": query})
+                search_args = {**filters, "query": query, "min_rating": task.min_restaurant_rating}
+                if task.exclude_cheapest:
+                    search_args["limit"] = 30
+                found = await self.tool("search_restaurants", **search_args)
                 if not found["ok"]:
                     raise d.Problem(found["code"], found["message"])
                 restaurants = found["restaurants"]
+                if task.exclude_cheapest and (
+                    found.get("next_offset") is not None or found.get("count") != len(restaurants)
+                ):
+                    raise ValueError("Narrow the restaurant or price range so I can compare all eligible prices.")
+            restaurants = [x for x in restaurants if x["id"] != task.excluded_restaurant]
+            if task.exclude_cheapest and not named:
+                floor, restaurants = cheapest_matches(restaurants, d.DISH, excluded=task.excluded_dish)
             rows = []
             seen = set()
-            for r in [x for x in restaurants if x["id"] != task.excluded_restaurant][:4]:
+            for r in restaurants[:4]:
                 menu = await self.tool("get_menu", restaurant_id=r["id"], **{**filters, "query": query})
                 if not menu["ok"]:
                     raise d.Problem(menu["code"], menu["message"])
                 if not menu["restaurant"]["is_open"]:
+                    continue
+                if task.min_restaurant_rating is not None and menu["restaurant"]["rating"] < task.min_restaurant_rating:
                     continue
                 for dish in menu["dishes"]:
                     if (lo is not None and dish["price"] < lo) or (hi is not None and dish["price"] > hi):
@@ -1001,33 +1021,54 @@ class Turn:
                         continue
                     if task.excluded_dish and (task.excluded_dish.casefold() == dish["id"].casefold() or all(word in surface(dish["name"]) for word in surface(task.excluded_dish).split())):
                         continue
-                    if dish["name"] in seen:
+                    if task.exclude_cheapest and floor is not None and dish["price"] <= floor:
                         continue
-                    seen.add(dish["name"])
+                    # For one named menu, evaluate its full eligible list before
+                    # removing the lowest-price ties. Don't deduplicate first.
+                    if not (task.exclude_cheapest and named):
+                        if dish["name"] in seen:
+                            continue
+                        seen.add(dish["name"])
                     rows.append({
                         **dish,
                         "restaurant": menu["restaurant"]["name"],
                         "cuisine": menu["restaurant"]["cuisine"],
+                        "restaurant_rating": menu["restaurant"]["rating"],
                     })
-                if len(rows) >= 3:
+                if len(rows) >= 3 and not (task.exclude_cheapest and named):
                     break
-            return rows[:3]
+            if task.exclude_cheapest and named:
+                floor, rows = remove_cheapest(rows)
+                seen = set()
+                distinct = []
+                for row in rows:
+                    if row["name"] not in seen:
+                        seen.add(row["name"])
+                        distinct.append(row)
+                rows = distinct
+            return rows[:3], floor
 
         query = filters["query"]
         try:
-            rows = await gather(query)
-            if not rows and query and request.allow_other_dish:
+            rows, floor = await gather(query)
+            if not rows and query and request.allow_other_dish and not (
+                task.exclude_cheapest or task.min_dish_rating is not None or task.min_restaurant_rating is not None
+            ):
                 query = ""
-                rows = await gather(query)
+                rows, floor = await gather(query)
         except d.Problem as problem:
             self.retire_options()
             return result(str(problem), "blocked")
+        except ValueError as error:
+            self.retire_options()
+            return result(str(error), "clarify")
         previous = self.mem.get("last_search", {})
         frame = task.model_copy(update={
             "query": query, "restaurant": named or "",
             "restaurant_id": next((rid for rid, r in d.REST.items() if r["name"] == named), None),
             "quantity": quantity, "spend": whole_cap,
             "money": money, "add_on": add_on,
+            "excluded_cheapest_price": floor,
             "language": previous.get("language", task.language),
         }).with_results(rows)
         self.mem["browse_context"] = frame.model_dump()
@@ -1054,6 +1095,8 @@ class Turn:
             msg = f"These are possible additions within the remaining ₹{remaining}. Which would you like?"
         else:
             msg = "Yeh options kaise hain?" if frame.language == "hi" else "Here’s what I found. Which would you like?"
+        if frame.exclude_cheapest and floor is not None and not additional:
+            msg = f"I excluded the lowest eligible listed price of ₹{floor} per item. Which of these would you like?"
         return result(msg, "options", options=rows, weather=sky)
 
     async def discover(self, state):
@@ -1534,13 +1577,23 @@ class Turn:
             else:
                 offset = 0
                 while True:
+                    full_comparison = bool(browse_task and browse_task.exclude_cheapest)
                     found = await self.tool("search_restaurants", **filters,
-                                            **({"limit": 30, "offset": offset} if history_request else {}))
+                                            min_rating=browse_task.min_restaurant_rating if browse_task else None,
+                                            **({"limit": 30, "offset": offset} if history_request or full_comparison else {}))
                     if not found["ok"]:
                         return result(found["message"], "blocked")
                     restaurants.extend(found["restaurants"])
                     next_offset = found.get("next_offset")
+                    if full_comparison and not history_request and (
+                        next_offset is not None or found.get("count") != len(restaurants)
+                    ):
+                        return result("Narrow the restaurant or price range so I can compare all eligible prices.", "clarify")
+                    if full_comparison and history_request and next_offset is not None and next_offset <= offset:
+                        return result("I couldn’t compare all eligible prices. Narrow the restaurant or price range.", "clarify")
                     if not history_request or next_offset is None or next_offset <= offset:
+                        if full_comparison and found.get("count") != len(restaurants):
+                            return result("I couldn’t compare all eligible prices. Narrow the restaurant or price range.", "clarify")
                         break
                     offset = next_offset
         if browse_task and browse_task.excluded_restaurant:
@@ -1548,6 +1601,14 @@ class Turn:
         fav = history.tried if history.enabled else frozenset()
         if history_request and not target_id:
             restaurants = [r for r in restaurants if history_eligible.intersection(r.get("matching_dish_ids", []))]
+        comparison_floor = None
+        if browse_task and browse_task.exclude_cheapest and not target_id:
+            allowed = allowed_dishes
+            if history_request:
+                allowed = history_eligible if allowed is None else allowed.intersection(history_eligible)
+            comparison_floor, restaurants = cheapest_matches(
+                restaurants, d.DISH, allowed=allowed, excluded=browse_task.excluded_dish,
+            )
         hour = datetime.now(timezone(timedelta(hours=5.5))).hour
         sky = None
         sky_loaded = bool(history_request and history_request.mode != "untried")
@@ -1583,6 +1644,8 @@ class Turn:
                         "blocked",
                     )
                 continue
+            if browse_task and browse_task.min_restaurant_rating is not None and menu["restaurant"]["rating"] < browse_task.min_restaurant_rating:
+                continue
             if not sky_loaded:
                 sky = await weather(menu["restaurant"]["city"])
                 sky_loaded = True
@@ -1607,6 +1670,8 @@ class Turn:
                     continue
                 if browse_task and browse_task.min_dish_rating is not None and dish["rating"] < browse_task.min_dish_rating:
                     continue
+                if comparison_floor is not None and dish["price"] <= comparison_floor:
+                    continue
                 if browse_task and browse_task.excluded_dish and (browse_task.excluded_dish.casefold() == dish["id"].casefold() or all(
                     token in surface(dish["name"]) for token in surface(browse_task.excluded_dish).split()
                 )):
@@ -1615,12 +1680,17 @@ class Turn:
                     **dish,
                     "restaurant": menu["restaurant"]["name"],
                     "cuisine": menu["restaurant"]["cuisine"],
+                    "restaurant_rating": menu["restaurant"]["rating"],
                 }
                 score, why = rank(entry, history.preferences, fav, hour, sky)
                 within = dish["price"] * ai.quantity <= cart["budget"]
                 choices.append(
                     {**entry, "score": score + (20 if within else 0), "why": why}
                 )
+        if browse_task and browse_task.exclude_cheapest:
+            if target_id:
+                comparison_floor, choices = remove_cheapest(choices)
+            browse_task = browse_task.model_copy(update={"excluded_cheapest_price": comparison_floor})
         if self.personalization_epoch is not None and not self.personalization_current(self.personalization_epoch):
             self.personalization_epoch = None
             self.clear_history_context()
@@ -1658,14 +1728,45 @@ class Turn:
             if add_on:
                 remaining = max(0, cart["budget"] - cart["total"])
                 return result(f"No additional item fits within the remaining ₹{remaining}. Your cart and limit are unchanged.", "no_match")
+            if (
+                ai.mode == "order" and target_order and target_order.operation == Operation.SET_TOTAL
+                and allowed_dishes and not self.cart_id and not cart["items"]
+                and cart.get("order_limit") is not None and ai.quantity > 1
+            ):
+                listed = [d.DISH[did]["price"] for did in allowed_dishes
+                          if d.REST[d.DISH[did]["restaurant_id"]]["city"].casefold() == self.user.profile["city"].casefold()]
+                if listed and min(listed) * ai.quantity > cart["order_limit"]:
+                    lowest = min(listed)
+                    return result(
+                        f"{ai.quantity} of that dish would cost at least ₹{lowest * ai.quantity} "
+                        f"(lowest listed matching price ₹{lowest} each in your city), above your "
+                        f"₹{cart['order_limit']} order limit. Your cart is unchanged.",
+                        "no_match",
+                    )
             self.save_question(ReadOffer(
                 **scope_fields(self.user, cart), purpose="browse", quantity=ai.quantity,
                 browse_spend=ai.spend if is_search else rules.get("max_total"),
-                allow_other_dish=not bool(followup and frame), query=ai.query,
+                allow_other_dish=not bool(followup and frame) and not bool(
+                    browse_task and (browse_task.min_dish_rating is not None or browse_task.min_restaurant_rating is not None or browse_task.exclude_cheapest)
+                ), query=ai.query,
                 cuisine=ai.cuisine, restaurant=ai.restaurant,
                 min_spice=filters.get("min_spice"), max_spice=filters.get("max_spice"),
                 browse_task=task,
             ))
+            if browse_task and (browse_task.min_dish_rating is not None or browse_task.min_restaurant_rating is not None or browse_task.exclude_cheapest):
+                if browse_task.min_dish_rating is not None and browse_task.min_restaurant_rating is not None:
+                    preference = "your minimum dish and restaurant ratings"
+                elif browse_task.min_restaurant_rating is not None:
+                    preference = "your minimum restaurant rating"
+                elif browse_task.min_dish_rating is not None:
+                    preference = "your minimum dish rating"
+                else:
+                    preference = "excluding the lowest-priced choices"
+                return result(
+                    f"No menu item matches all your filters, including {preference}. "
+                    "Would you like to change a filter? Your cart is unchanged.",
+                    "no_match",
+                )
             return result(
                 "I couldn’t find a matching option in your city under these restrictions. "
                 + ("Would you like to change a filter?" if followup and frame else "Would you like another dish?"),
@@ -1725,6 +1826,13 @@ class Turn:
             if ai.language == "hi"
             else "Here’s what I found. Which would you like?"
         )
+        if browse_task and browse_task.exclude_cheapest and comparison_floor is not None:
+            msg = f"I excluded the lowest eligible listed price of ₹{comparison_floor} per item. Which of these would you like?"
+        elif browse_task and (browse_task.min_dish_rating is not None or browse_task.min_restaurant_rating is not None):
+            subject = "dish and restaurant" if browse_task.min_dish_rating is not None and browse_task.min_restaurant_rating is not None else (
+                "restaurant" if browse_task.min_restaurant_rating is not None else "dish"
+            )
+            msg = f"These meet your {subject} rating filter and other search constraints. Which would you like?"
         if history_request:
             if history_request.mode == "last":
                 names = ", ".join(f"{history_quantities[x['id']]} × {x['name']}" for x in selected)

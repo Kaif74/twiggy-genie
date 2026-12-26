@@ -1,6 +1,5 @@
 """Bounded, read-only search context; not an approval or a cart rule."""
 
-import math
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -9,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from . import db as d
+from .browse_ranking import RatingSubject, cheapest_patch, rating_patch, rating_question
 from .intent import Intent, parse, requested_action
 from .money import (
     MoneyRange,
@@ -37,6 +37,10 @@ class BrowseTask(BaseModel):
     min_spice: int | None = Field(None, ge=0, le=5)
     max_spice: int | None = Field(None, ge=0, le=5)
     min_dish_rating: float | None = Field(None, ge=0, le=5)
+    min_restaurant_rating: float | None = Field(None, ge=0, le=5)
+    rating_pending: RatingSubject | None = None
+    exclude_cheapest: bool = False
+    excluded_cheapest_price: int | None = Field(None, ge=0)
     diet: Literal["veg", "nonveg", "eggetarian", "jain"] | None = None
     city: str | None = Field(None, max_length=60)
     restaurant_id: str | None = Field(None, max_length=12)
@@ -46,9 +50,9 @@ class BrowseTask(BaseModel):
     exclude_last: bool = False
     venues: list[str] = Field(default_factory=list, max_length=3)
     provenance: dict[
-        Literal["query", "cuisine", "restaurant", "spend", "money", "add_on", "quantity", "spice", "min_spice", "max_spice", "min_dish_rating", "minutes", "diet", "city", "history_mode", "exclude_last", "excluded_restaurant", "excluded_dish"],
+        Literal["query", "cuisine", "restaurant", "spend", "money", "add_on", "quantity", "spice", "min_spice", "max_spice", "min_dish_rating", "min_restaurant_rating", "rating_pending", "exclude_cheapest", "minutes", "diet", "city", "history_mode", "exclude_last", "excluded_restaurant", "excluded_dish"],
         Literal["explicit", "inherited"],
-    ] = Field(default_factory=dict, max_length=19)
+    ] = Field(default_factory=dict, max_length=22)
 
     @model_validator(mode="after")
     def legacy_spice_bounds(self):
@@ -106,7 +110,7 @@ class BrowseTask(BaseModel):
     def model_context(self):
         # Explicit read-only user topic and filters, not history, saved
         # profile, private allergies/health, selection tokens or result IDs.
-        context = self.model_dump(include={"query", "cuisine", "restaurant", "spend", "money", "quantity", "spice", "language", "minutes", "min_spice", "max_spice", "min_dish_rating"})
+        context = self.model_dump(include={"query", "cuisine", "restaurant", "spend", "money", "quantity", "spice", "language", "minutes", "min_spice", "max_spice", "min_dish_rating", "min_restaurant_rating", "exclude_cheapest"})
         # Keep an unresolved explicit venue locally for clarification rather
         # than replaying arbitrary free text (or an accidental address) to
         # the model across turns.
@@ -185,9 +189,6 @@ _VENUE_ACTION_OR_FOOD = re.compile(
     r"soy|sesame|shellfish|cashews?|garlic|onion|budget|remaining|leftover|least|most)\b"
 )
 _CITY_CONTEXT = re.compile(r"\b(?:in|near|around|city(?: of)?|delivery to)\s+")
-_RATING_PATTERN = re.compile(
-    r"\b(?:dish\s+)?rating\s+(?P<comparison>at least|above|over|greater than|minimum|>=|>)\s*(?P<value>\d+(?:\.\d+)?)\b"
-)
 _SPICE_PATTERN = re.compile(
     r"\bspice(?:\s+level)?\s*(?P<comparison>at least|at most|under|below|over|above|exactly|>=|<=|>|<)?\s*(?P<value>\d+)\b"
 )
@@ -383,17 +384,28 @@ def resolve_browse(frame, text, inferred=None):
     source = topic_text(text)
     if _ACK.fullmatch(source.strip(" .!?,")):
         return BrowseResolution(Intent(), frame, "ack", "You're welcome. Let me know if you'd like to change the options.")
-    price = parse_money(source)
-    quantity = parse_browse_quantity(source)
+    prior_rating = None
+    if frame:
+        if frame.min_dish_rating is not None and frame.min_restaurant_rating is not None:
+            prior_rating = "unspecified"
+        elif frame.min_restaurant_rating is not None:
+            prior_rating = "restaurant"
+        elif frame.min_dish_rating is not None:
+            prior_rating = "dish"
+    rating = rating_patch(source, frame.rating_pending if frame else None, prior_rating)
+    read_source = rating.residue
+    exclude_cheapest, ranking_error = cheapest_patch(source)
+    price = parse_money(read_source)
+    quantity = parse_browse_quantity(read_source)
     if frame and price.money and price.money_only and not (price.explicit_comparator or price.explicit_scope):
         return BrowseResolution(Intent(), frame, "ambiguous", "Do you mean under that amount, exactly that amount, or above it?")
     if price.error or quantity.error:
         return BrowseResolution(Intent(), frame, "ambiguous", price.error or quantity.error or "")
-    literal = parse(source, Intent())
+    literal = parse(read_source, Intent())
     parsed = parse(source, inferred or Intent())
     # Validated price clauses such as "from ₹180 to ₹250" are removed
     # before explicit venue recognition; the number is never a restaurant.
-    topic_source = price.residue if price.money and price.residue else source
+    topic_source = price.residue if price.money and price.residue else read_source
     venue = venue_patch(topic_source, original=text)
     if venue.ambiguous:
         return BrowseResolution(literal, frame, "ambiguous", "Which one restaurant should I look at?")
@@ -416,16 +428,6 @@ def resolve_browse(frame, text, inferred=None):
     explicit_add_on = additional_browse(source)
     explicit_spice = literal.spice != "any" or "any spice" in source
     explicit_diet = literal.diet is not None
-    rating = None
-    if re.search(r"\brating\b", source):
-        rating_match = _RATING_PATTERN.search(source)
-        if not rating_match:
-            return BrowseResolution(literal, frame, "ambiguous", "What minimum dish rating should I use, from 0 to 5?")
-        rating = float(rating_match["value"])
-        if rating_match["comparison"] in ("above", "over", "greater than", ">"):
-            rating = math.nextafter(rating, math.inf)
-        if not 0 <= rating <= 5:
-            return BrowseResolution(literal, frame, "ambiguous", "Choose a dish rating between 0 and 5.")
     numeric_spice = None
     spice_match = _SPICE_PATTERN.search(source)
     if spice_match:
@@ -452,6 +454,8 @@ def resolve_browse(frame, text, inferred=None):
     # Existing cart-action resolver owns explicit edits. Read-only quantity
     # phrases ("for two") and filter/deictic references are not edits.
     action = requested_action(source)
+    if action in ("order", "quantity", "swap", "remove") and (rating.mentioned or exclude_cheapest is not None or ranking_error):
+        return BrowseResolution(literal, frame, "ambiguous", "I can show options using that rating or price preference. Choose the exact dish before changing your cart.")
     if action in ("quantity", "swap", "remove"):
         return BrowseResolution(parsed, None, "action")
     generic_read = bool(_FRESH_GENERIC_READ.fullmatch(topic_source.strip()))
@@ -466,7 +470,7 @@ def resolve_browse(frame, text, inferred=None):
     filter_patch = (
         explicit_eta is not None or explicit_money is not None or explicit_spice or explicit_diet
         or quantity_explicit or bool(explicit_city) or bool(literal.allergens)
-        or numeric_spice is not None or rating is not None or exclude_last is not None
+        or numeric_spice is not None or rating.mentioned or exclude_cheapest is not None or bool(ranking_error) or exclude_last is not None
         or explicit_add_on
     )
     if action == "order" and (has_current_topic or not frame) and not cheaper and not (
@@ -574,8 +578,14 @@ def resolve_browse(frame, text, inferred=None):
     if numeric_spice is not None:
         changes["min_spice"], changes["max_spice"] = numeric_spice
         changes["spice"] = "any"
-    if rating is not None:
-        changes["min_dish_rating"] = rating
+    if rating.mentioned:
+        if rating.error:
+            changes["rating_pending"] = rating.subject
+        else:
+            changes["min_restaurant_rating" if rating.subject == "restaurant" else "min_dish_rating"] = rating.minimum
+            changes["rating_pending"] = None
+    if exclude_cheapest is not None:
+        changes["exclude_cheapest"] = exclude_cheapest
     if explicit_diet:
         changes["diet"] = literal.diet
     if quantity_explicit:
@@ -601,13 +611,18 @@ def resolve_browse(frame, text, inferred=None):
         text.casefold(),
     ) else literal.language
     changes["lowest_total"] = None
+    changes["excluded_cheapest_price"] = None
     changes["venues"] = []
     for key in changes:
-        if key not in {"restaurant_id", "language", "lowest_total", "venues"}:
+        if key not in {"restaurant_id", "language", "lowest_total", "excluded_cheapest_price", "venues"}:
             provenance[key] = "inherited" if key in ("money", "spend") and not price.money and not cheaper and contextual else "explicit"
     changes["provenance"] = provenance
     task = BrowseTask.model_validate({**task.model_dump(), **changes})
     ai = task.as_intent()
+    if task.rating_pending:
+        return BrowseResolution(ai, task, "ambiguous", rating.error or rating_question(task.rating_pending))
+    if ranking_error:
+        return BrowseResolution(ai, task, "ambiguous", ranking_error)
     # Current spoken ingredient declaration is processed by authoritative
     # policy before this resolver; never inject a model-invented restriction.
     ai.allergens = literal.allergens
