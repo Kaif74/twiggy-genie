@@ -27,11 +27,12 @@ from .browse import (
 )
 from .catalog import combine, normalize
 from .commerce import clear_unverified_food_restriction, declare_chat_allergens, status
+from .food_declarations import correction_target
 from .intent import (
     Intent,
     cart_edit_target,
-    declared_food_restrictions,
     explicit_restaurant_choice,
+    food_declaration,
     model_intent,
     order_constraints,
     parse,
@@ -197,29 +198,34 @@ class Turn:
                 "I can’t safely check " + ", ".join(names)
                 + ". The catalogue only has peanut, tree nut, dairy, gluten, egg, shellfish and soy filters. "
                 "I won’t add food or review an order while this is unresolved. "
-                "If the restriction was entered in error, say 'clear unverified restriction'; "
+                "If one was entered in error, say 'clear unverified restriction: ' followed by its exact name; "
                 "otherwise verify ingredients separately.",
                 "clarify",
             )
 
     async def record_food_restrictions(self):
-        known, unknown = declared_food_restrictions(self.text)
-        if not known and not unknown:
-            return None
-        prior_unknown = set(self.mem.get("unverified_restrictions", []))
-        # Write member declarations before discovery even if no compatible meal
-        # is found. Existing approvals must not outlive a new restriction.
-        try:
-            with d.transaction() as db:
-                declare_chat_allergens(
-                    db, self.user, self.cart_id, known,
-                    unresolved=bool(unknown),
-                )
-        except d.Problem as problem:
-            return result(str(problem), "blocked")
-        self.mem["rules"] = combine(self.mem.get("rules", {}), {"allergens": known})
-        if unknown:
-            self.mem["unverified_restrictions"] = sorted(prior_unknown | set(unknown))
+        declaration = food_declaration(self.text)
+        known, unknown = sorted(declaration.allergens), sorted(declaration.unknown)
+        if known or unknown or declaration.diet:
+            prior_unknown = set(self.mem.get("unverified_restrictions", []))
+            # Commit before routing, including when the model or catalogue
+            # cannot interpret/search the rest of this turn.
+            try:
+                with d.transaction() as db:
+                    declare_chat_allergens(
+                        db, self.user, self.cart_id, known,
+                        unresolved=bool(unknown), unknown=unknown, diet=declaration.diet,
+                    )
+            except d.Problem as problem:
+                return result(str(problem), "blocked")
+            self.mem["rules"] = combine(
+                self.mem.get("rules", {}), {"allergens": known, "diet": declaration.diet}
+            )
+            if unknown:
+                self.mem["unverified_restrictions"] = sorted(prior_unknown | set(unknown))
+                return self.restriction_clarification()
+        if declaration.clarify:
+            return result(declaration.clarify, "clarify")
         return None
 
     async def route(self, state):
@@ -229,20 +235,44 @@ class Turn:
         self.swap_answer = None
         self.quantity_followup = self.mem.pop("quantity_followup", None)
         if s in YES or s in NO:
+            # Food declarations are processed before the pending approval
+            # route, even if the affirmative grammar expands in the future.
+            problem = await self.record_food_restrictions()
+            if problem:
+                self.mem.pop("pending", None)
+                self.mem.pop("continuation", None)
+                return problem
             return {"phase": "approval"}
         self.mem.pop("pending", None)
         self.mem.pop("continuation", None)
-        if s == "clear unverified restriction":
-            # This explicit correction is distinct from reset, and cannot
-            # clear known/allergens from cart rules or saved preferences.
+        correction = correction_target(self.text)
+        if s == "clear unverified restriction" or correction:
+            # Scoped correction never relaxes saved or known restrictions and
+            # never retracts another member's declarations.
             try:
                 with d.transaction() as db:
-                    clear_unverified_food_restriction(db, self.user, self.cart_id)
+                    changed, remaining = clear_unverified_food_restriction(
+                        db, self.user, self.cart_id, correction
+                    )
             except d.Problem as problem:
                 return result(str(problem), "blocked")
-            self.mem.pop("unverified_restrictions", None)
+            if remaining:
+                self.mem["unverified_restrictions"] = remaining
+            else:
+                self.mem.pop("unverified_restrictions", None)
+            if not changed:
+                message = (
+                    "Please name the exact unverified restriction that was entered in error."
+                    if remaining else "There is no unverified restriction of yours to clear."
+                )
+                return result(message, "clarify")
+            if remaining:
+                return result(
+                    "I cleared that restriction only. The other unverified restrictions still apply.",
+                    "clarify",
+                )
             return result(
-                "I cleared the unverified restriction from this chat. Known and saved allergens still apply.",
+                "I cleared your unverified restriction. Known and saved restrictions still apply.",
                 "clarify",
             )
         problem = await self.record_food_restrictions()
@@ -1061,6 +1091,7 @@ class Turn:
             # ends the browse context. Existing exact option and approval
             # routing remains independently guarded.
             self.mem.pop("browse_context", None)
+        declaration = food_declaration(self.text)
         if (
             replies.enabled()
             and self.live
@@ -1069,7 +1100,7 @@ class Turn:
             and self.reply_search
             and not self.quantity_followup
             and not self.mem.get("unverified_restrictions")
-            and not any(declared_food_restrictions(self.text))
+            and not (declaration.allergens or declaration.unknown or declaration.diet or declaration.clarify)
         ):
             language = replies.reply_language(
                 self.text, self.mem.get("last_search", {}).get("language"),

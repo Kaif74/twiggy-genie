@@ -58,42 +58,80 @@ def invalidate(db, c):
     )
 
 
-def declare_chat_allergens(db, u, cart_id, allergens, *, unresolved=False):
-    """Keep guest declarations on membership, independent of host policy."""
+def _declaration_rules(db, c, u):
+    member = None if c.owner == u.id else db.get(Member, (c.id, u.id))
+    return member, dict(c.rules if member is None else member.restrictions or {})
+
+
+def _save_declaration_rules(db, c, member, rules):
+    if member is None:
+        c.rules = rules
+    else:
+        member.restrictions = rules
+    c.extra = None
+    invalidate(db, c)
+
+
+def declare_chat_allergens(
+    db, u, cart_id, allergens, *, unresolved=False, unknown=(), diet=None
+):
+    """Write only the caller's declared policy; invalidate earlier authority."""
     c = locked(db, u, cart_id)
     if c.closed:
         raise Problem("CLOSED_CART", "This cart has already been ordered.")
-    member = None if c.owner == u.id else db.get(Member, (c.id, u.id))
-    rules = dict(c.rules if member is None else member.restrictions or {})
-    old = set(rules.get("allergens", []))
-    new = old | set(normalize(allergens))
-    newly_unresolved = unresolved and not rules.get("unverified_food_restriction")
-    if new != old or newly_unresolved:
-        if new != old:
-            rules["allergens"] = sorted(new)
-        if newly_unresolved:
-            rules["unverified_food_restriction"] = True
-        if member is None:
-            c.rules = rules
-        else:
-            member.restrictions = rules
-        invalidate(db, c)
+    member, rules = _declaration_rules(db, c, u)
+    old = dict(rules)
+    new = sorted(set(rules.get("allergens", [])) | set(normalize(allergens)))
+    if new:
+        rules["allergens"] = new
+    if diet:
+        rules["diet"] = combine(rules, {"diet": diet})["diet"]
+    if unresolved or unknown:
+        # A legacy boolean without a name cannot be removed by a named
+        # correction. Retain that unresolved legacy marker separately.
+        names = set(rules.get("unverified_food_names", []))
+        if rules.get("unverified_food_restriction") and not names:
+            names.add("previous unverified restriction")
+        names.update(unknown)
+        if len(names) > 32:
+            # Bound per-cart text metadata without dropping the safety hold.
+            names = set(sorted(names - {"additional unverified restrictions"})[:31])
+            names.add("additional unverified restrictions")
+        if names:
+            rules["unverified_food_names"] = sorted(names)
+        rules["unverified_food_restriction"] = True
+    if rules != old:
+        _save_declaration_rules(db, c, member, rules)
 
 
-def clear_unverified_food_restriction(db, u, cart_id):
-    """Only the declaring member can retract their own unsupported label."""
+def clear_unverified_food_restriction(db, u, cart_id, label=None):
+    """Retract only an exact, caller-owned unsupported declaration.
+
+    The legacy explicit clear command is allowed for a single hold, but
+    not for a multi-label hold without specifying which was entered in error.
+    """
     c = locked(db, u, cart_id)
-    if c.owner != u.id:
-        member = db.get(Member, (c.id, u.id))
-        if (member.restrictions or {}).get("unverified_food_restriction"):
-            member.restrictions = {
-                k: v for k, v in member.restrictions.items()
-                if k != "unverified_food_restriction"
-            }
-            invalidate(db, c)
-    elif c.rules.get("unverified_food_restriction"):
-        c.rules = {k: v for k, v in c.rules.items() if k != "unverified_food_restriction"}
-        invalidate(db, c)
+    if c.closed:
+        raise Problem("CLOSED_CART", "This cart has already been ordered.")
+    member, rules = _declaration_rules(db, c, u)
+    names = set(rules.get("unverified_food_names", []))
+    if not rules.get("unverified_food_restriction"):
+        return False, []
+    if label is None and len(names) > 1:
+        return False, sorted(names)
+    if label is not None and label not in names:
+        return False, sorted(names)
+    if label is None:
+        names.clear()
+    else:
+        names.remove(label)
+    if names:
+        rules["unverified_food_names"] = sorted(names)
+    else:
+        rules.pop("unverified_food_restriction", None)
+        rules.pop("unverified_food_names", None)
+    _save_declaration_rules(db, c, member, rules)
+    return True, sorted(names)
 
 
 def rows(db, c):
@@ -107,10 +145,17 @@ def summarize(db, c, people, items):
     lines = []
     rules = dict(c.rules)
     unresolved = rules.get("unverified_food_restriction")
+    member_diets = {}
     if c.group:
-        for restriction in db.scalars(select(Member.restrictions).where(Member.cart == c.id)):
+        for member_id, restriction in db.execute(
+            select(Member.user, Member.restrictions).where(Member.cart == c.id)
+        ):
             if restriction:
-                rules = combine(rules, restriction)
+                # Allergens affect all dishes; a guest's personal diet only
+                # governs their own private items and food marked shared.
+                rules = combine(rules, {k: v for k, v in restriction.items() if k != "diet"})
+                if restriction.get("diet"):
+                    member_diets[member_id] = restriction["diet"]
                 unresolved = unresolved or restriction.get("unverified_food_restriction")
     issues = ["UNVERIFIED_ALLERGEN"] if unresolved else []
     total = 0
@@ -133,6 +178,9 @@ def summarize(db, c, people, items):
             issues.append(failure)
         person = people[item.contributor]
         if not eligible(d, person.profile["diet"]):
+            issues.append("DIET")
+        relevant_diets = member_diets.values() if item.shared else [member_diets.get(item.contributor)]
+        if not all(eligible(d, diet) for diet in relevant_diets):
             issues.append("DIET")
         amount = item.quantity * d["price"]
         total += amount
@@ -190,9 +238,9 @@ def cart(db, u, cart_id=None):
 
 
 MESSAGES = {
-    "ALLERGEN": "This item conflicts with an allergy.",
+    "ALLERGEN": "This item conflicts with an allergy or ingredient restriction.",
     "UNVERIFIED_ALLERGEN": "This cart has an unverified ingredient restriction. Check ingredients before ordering. "
-    "Only if it was entered in error, say 'clear unverified restriction' in chat.",
+    "Only if it was entered in error, retract that exact unverified restriction in chat.",
     "DIET": "This item conflicts with a dietary restriction.",
     "BUDGET": "This change exceeds the spending limit.",
     "CLOSED": "Restaurant is closed.",
