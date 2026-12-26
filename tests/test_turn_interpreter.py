@@ -475,11 +475,19 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
     adapter = ReplayAdapter({"hello": raw})
     assert isinstance(interpret_turn("hello", None, adapter), tt.ProposedTurnV1)
 
-    allowed = {
+    base_allowed = {
         "__future__", "copy", "hashlib", "json", "math", "re", "typing",
         "unicodedata", "pydantic", "genie.turn_types",
     }
-    for name in ("turn_types.py", "turn_interpreter.py"):
+    allowed_by_module = {
+        "turn_types.py": base_allowed,
+        "turn_interpreter.py": base_allowed,
+        "turn_context.py": base_allowed,
+        "state_resolver.py": base_allowed | {
+            "dataclasses", "genie.turn_context", "genie.turn_interpreter",
+        },
+    }
+    for name, allowed in allowed_by_module.items():
         tree = ast.parse((ROOT / "genie" / name).read_text("utf8"))
         imports = []
         for node in ast.walk(tree):
@@ -494,9 +502,10 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         assert not ({"socket", "httpx", "requests", "urllib", "sqlalchemy",
                      "langgraph", "subprocess"} & set(imports))
 
+    pure_names = set(allowed_by_module)
     for path in (ROOT / "genie").glob("*.py"):
-        if path.name in {"turn_types.py", "turn_interpreter.py"}:
+        if path.name in pure_names:
             continue
         source = path.read_text("utf8")
-        assert "turn_types" not in source
-        assert "turn_interpreter" not in source
+        for module in ("turn_types", "turn_interpreter", "turn_context", "state_resolver"):
+            assert module not in source
