@@ -17,6 +17,14 @@ from sqlalchemy import select
 
 from . import db as d
 from . import replies
+from .browse import (
+    BrowseFrame,
+    ambiguous_cart_reference,
+    has_explicit_topic,
+    refine,
+    refinement_kind,
+    requires_context,
+)
 from .catalog import combine, normalize
 from .commerce import clear_unverified_food_restriction, declare_chat_allergens, status
 from .intent import (
@@ -330,6 +338,7 @@ class Turn:
             )
             if res["ok"]:
                 self.mem.setdefault("rules", {})["max_total"] = limit
+                self.mem.pop("options_spend", None)
                 return result(
                     f"This order’s chat limit is ₹{limit}. Your saved budget is unchanged.",
                     "cart",
@@ -517,11 +526,19 @@ class Turn:
             if len(self.mem.get("options", [])) <= idx:
                 return result("Which dish would you like?", "clarify")
             did = self.mem["options"][idx]
+        rules = self.mem.get("rules", {})
+        frame = BrowseFrame.load(self.mem.get("browse_context"))
+        spend = frame.spend if frame else self.mem.get("options_spend")
+        if spend is not None:
+            # Choosing a dish converts the active browse limit into a cart
+            # constraint. Commerce still combines it with stored cart rules.
+            rules = combine(rules, {"max_total": spend})
+            self.mem["rules"] = rules
         args = {
             **self.scope,
             "dish_id": did,
             "quantity": self.mem.get("quantity", 1),
-            "constraints": self.mem.get("rules") if self.mem.get("host") else None,
+            "constraints": rules if self.mem.get("host") else None,
             "shared": s.startswith("shared "),
         }
         if not explicit and self.mem.get("options_revision") is not None:
@@ -534,6 +551,11 @@ class Turn:
         if limit is not None:
             rules = combine(rules, {"max_total": limit})
             self.mem["rules"] = rules
+        # A no-match browse continuation must use the same effective filters,
+        # even though the browse cap is not a persisted order restriction.
+        browse_spend = request.get("browse_spend")
+        rules = combine(rules, {"max_total": browse_spend})
+        effective_cap = rules.get("max_total")
         quantity = self.mem.get("last_search", {}).get("quantity", 1)
         filters = {
             "query": request.get("query", ""),
@@ -542,7 +564,7 @@ class Turn:
             "diet": rules.get("diet"),
             "allergens": rules.get("allergens"),
             "max_eta": rules.get("max_eta"),
-            "max_price": limit if limit is not None else rules.get("max_total"),
+            "max_price": effective_cap,
             "min_spice": request.get("min_spice"),
             "max_spice": request.get("max_spice"),
         }
@@ -574,7 +596,7 @@ class Turn:
                 if not menu["ok"] or not menu["restaurant"]["is_open"]:
                     continue
                 for dish in menu["dishes"]:
-                    if limit is not None and dish["price"] * quantity > limit:
+                    if effective_cap is not None and dish["price"] * quantity > effective_cap:
                         continue
                     if dish["name"] in seen:
                         continue
@@ -591,11 +613,29 @@ class Turn:
             return rows[:3]
 
         rows = await gather(filters["query"])
-        if not rows and filters["query"]:
-            rows = await gather("")
+        query = filters["query"]
+        # A different dish is allowed only in response to an explicit offer
+        # accepted by the customer. A failed refinement must keep its topic.
+        if not rows and query and (limit is not None or request.get("allow_other_dish")):
+            query = ""
+            rows = await gather(query)
+        previous = self.mem.get("last_search", {})
+        frame = BrowseFrame(
+            query=query,
+            cuisine=request.get("cuisine") or "",
+            restaurant=request.get("restaurant") or "",
+            quantity=quantity,
+            spend=browse_spend if limit is None else effective_cap,
+            spice="spicy" if request.get("min_spice") else "mild" if request.get("max_spice") is not None else "any",
+            language=previous.get("language", "en"),
+            lowest_total=min((dish["price"] * quantity for dish in rows), default=None),
+        )
+        self.mem["browse_context"] = frame.model_dump()
+        self.mem["last_search"] = {**previous, "query": query}
         if not rows:
             self.mem.pop("options", None)
             self.mem.pop("options_revision", None)
+            self.mem.pop("options_spend", None)
             return result(
                 "I still couldn’t find a matching option in your city under these restrictions. Would you like to change a filter?",
                 "no_match",
@@ -607,6 +647,7 @@ class Turn:
             options=[x["id"] for x in rows],
             quantity=quantity,
             options_revision=cart["revision"],
+            options_spend=frame.spend,
         )
         msg = (
             "Yeh options kaise hain?"
@@ -618,35 +659,89 @@ class Turn:
     async def discover(self, state):
         self.mem.pop("options", None)
         self.mem.pop("options_revision", None)
+        self.mem.pop("options_spend", None)
+        frame = BrowseFrame.load(self.mem.pop("browse_context", None))
         if requested_action(self.s) != "remove" and (clarification := self.restriction_clarification()):
             return clarification
         source = self.swap_answer[0]["text"] if self.swap_answer else self.text
+        followup = None if self.swap_answer or self.quantity_followup else refinement_kind(source)
         try:
             if self.swap_answer:
                 ai = Intent.model_validate(self.swap_answer[0]["intent"])
             else:
                 ai = Intent()
                 if self.live:
-                    ai = await model_intent(
-                        self.text, self.usage, user_id=None if self.evaluation else self.user.id
-                    )
-                ai = parse(source, ai)
+                    kwargs = {"user_id": None if self.evaluation else self.user.id}
+                    if followup and frame:
+                        kwargs["browse_context"] = frame.model_dump(exclude={"lowest_total"})
+                    ai = await model_intent(self.text, self.usage, **kwargs)
+                if followup and frame:
+                    # The model sees the bounded context, but a filter-only
+                    # follow-up has a deterministic, read-only interpretation.
+                    # It cannot invent a dish, venue, action or price.
+                    ai = refine(frame, source, followup)
+                    if ai is None:
+                        self.mem["browse_context"] = frame.model_dump()
+                        return result("What price or other filter should I change for these options?", "clarify")
+                elif followup and requires_context(source, followup):
+                    return result("Which dish or cuisine should I look for, and with what filters?", "clarify")
+                else:
+                    ai = parse(source, ai)
+                    if (
+                        ai.mode == "search" and not followup
+                        and requires_context(source, None)
+                        and not has_explicit_topic(source, ai)
+                    ):
+                        # If an unsupported elliptical phrase has no explicit
+                        # new topic, clarify rather than silently rerun a
+                        # broad search and throw away the previous constraints.
+                        if frame:
+                            self.mem["browse_context"] = frame.model_dump()
+                            return result("What price or other filter should I change for these options?", "clarify")
+                        return result("Which dish or cuisine should I look for, and with what filters?", "clarify")
+                    if (
+                        frame and ai.mode == "order" and ambiguous_cart_reference(source)
+                        and not has_explicit_topic(source, ai)
+                    ):
+                        self.mem["browse_context"] = frame.model_dump()
+                        return result("Which dish from these options would you like? You can also change a filter.", "clarify")
+                    if ai.mode == "search" and frame and not followup:
+                        topic = (ai.query, ai.cuisine, ai.restaurant)
+                        old_topic = (frame.query, frame.cuisine, frame.restaurant)
+                        if any(topic) and tuple(x.casefold() for x in topic) == tuple(x.casefold() for x in old_topic):
+                            if ai.spend is None:
+                                ai.spend = frame.spend
+                            if ai.spice == "any" and "any spice" not in self.s:
+                                ai.spice = frame.spice
+            if ai.mode == "order" and ai.restaurant and not explicit_restaurant_choice(self.text, ai.query):
+                # A restaurant-only request is really a browse, so its cap
+                # must not become a persistent cart rule.
+                ai.mode = "search"
+                ai.query = ""
             avoid = normalize(ai.allergens)
         except ValueError:
             return result(
                 "Please clarify the quantity or allergen before I change your cart.",
                 "clarify",
             )
-        rules = combine(
+        is_search = ai.mode == "search"
+        # A browse limit may be revised until the customer explicitly
+        # selects or orders. Explicit order-wide restrictions and safety
+        # constraints remain monotonic, including across new browse topics.
+        action_cap = ai.spend
+        if action_cap is None and frame:
+            action_cap = frame.spend
+        persistent = combine(
             self.mem.get("rules", {}),
             {
                 "diet": ai.diet,
                 "allergens": avoid,
-                "max_total": ai.spend,
+                "max_total": action_cap if ai.mode not in ("search", "clarify") else None,
                 "max_eta": ai.minutes,
             },
         )
-        self.mem["rules"] = rules
+        self.mem["rules"] = persistent
+        rules = combine(persistent, {"max_total": ai.spend}) if is_search else persistent
         if requested_allergens(self.text).intersection(
             set(rules.get("allergens", [])) | set(self.user.profile["allergens"])
         ):
@@ -817,10 +912,6 @@ class Turn:
                     )
                 target_id = target["id"]
                 restaurants = [{"id": target_id}]
-                if ai.mode == "order" and not explicit_restaurant_choice(self.text, ai.query):
-                    # A named restaurant is not a named dish or delegated selection.
-                    ai.mode = "search"
-                    filters["query"] = ""
             else:
                 found = await self.tool(
                     "search_restaurants",
@@ -895,9 +986,13 @@ class Turn:
         if not choices:
             self.mem.pop("options", None)
             self.mem.pop("options_revision", None)
+            if is_search:
+                self.mem["browse_context"] = BrowseFrame.from_intent(ai).model_dump()
             self.mem["continuation"] = {
                 "kind": "search",
                 "limit": None,
+                "browse_spend": ai.spend if is_search else rules.get("max_total"),
+                "allow_other_dish": not bool(followup and frame),
                 "query": ai.query,
                 "cuisine": ai.cuisine,
                 "restaurant": ai.restaurant,
@@ -905,7 +1000,8 @@ class Turn:
                 "max_spice": search.get("max_spice"),
             }
             return result(
-                "I couldn’t find a matching option in your city under these restrictions. Would you like another dish?",
+                "I couldn’t find a matching option in your city under these restrictions. "
+                + ("Would you like to change a filter?" if followup and frame else "Would you like another dish?"),
                 "no_match",
             )
         selected = []
@@ -920,7 +1016,10 @@ class Turn:
             options=[x["id"] for x in selected],
             quantity=ai.quantity,
             options_revision=cart["revision"],
+            options_spend=ai.spend if is_search else None,
         )
+        if is_search:
+            self.mem["browse_context"] = BrowseFrame.from_intent(ai, selected).model_dump()
         pick = selected[0]
         if ai.mode in ("order", "swap"):
             args = {
@@ -953,6 +1052,15 @@ class Turn:
         graph.add_conditional_edges("route", lambda v: v.get("phase", END))
         final = await graph.compile().ainvoke({"result": {}})
         answer = final["result"]
+        if (
+            final.get("phase") != "discover"
+            and answer["kind"] not in ("options", "no_match")
+            and self.s not in ("cart", "view cart", "show cart", "show my cart")
+        ):
+            # A cart action, decline, unrelated command or completed order
+            # ends the browse context. Existing exact option and approval
+            # routing remains independently guarded.
+            self.mem.pop("browse_context", None)
         if (
             replies.enabled()
             and self.live
