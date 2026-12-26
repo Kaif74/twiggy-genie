@@ -10,7 +10,7 @@ from genie.state_resolver import (
     Resolution,
     WouldMutateDecision,
 )
-from tests.turn_p2_fixtures import result_set, snapshot, card
+from tests.turn_p2_fixtures import card, result_set, snapshot
 
 
 def dish(

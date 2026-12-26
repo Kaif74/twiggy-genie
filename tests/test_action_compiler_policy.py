@@ -26,7 +26,7 @@ def compiled(resolution, ctx_snapshot, fact_snapshot):
 
 def test_role_and_group_ownership_constraints_block_other_lines_and_guest_limits():
     ctx = result_context("D0505")
-    other_line = compile_resolution = compiled(
+    other_line = compiled(
         mutate("set_total", target_line_id="line-1", target_dish_id="D0505", quantity=2),
         ctx,
         facts(
