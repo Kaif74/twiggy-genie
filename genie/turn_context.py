@@ -507,10 +507,6 @@ class BrowseState(StrictModel):
             and self.min_spice > self.max_spice
         ):
             raise ValueError("The spice minimum exceeds the maximum.")
-        if self.money is not None and self.money.scope == "remaining" and not self.add_on:
-            raise ValueError("Remaining money scope requires add_on.")
-        if self.money is not None and self.money.scope != "remaining" and self.add_on:
-            raise ValueError("add_on is only valid for remaining money scope.")
         return self
 
     @field_serializer("provenance")
