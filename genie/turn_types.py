@@ -276,6 +276,65 @@ class Clear(StrictModel):
     evidence: Evidence
 
 
+# Each clear branch declares its allowed role in the canonical schema as well
+# as in local Pydantic validation; no separate schema-invisible role table.
+
+class MoneyClearEvidence(_EvidenceBase):
+    role: Literal["money", "correction", "negation", "action"]
+
+
+class ClearMoney(Clear):
+    evidence: MoneyClearEvidence
+
+
+class SubjectClearEvidence(_EvidenceBase):
+    role: Literal["subject", "target", "correction", "negation", "action"]
+
+
+class ClearSubject(Clear):
+    evidence: SubjectClearEvidence
+
+
+class QuantityClearEvidence(_EvidenceBase):
+    role: Literal["quantity", "correction", "negation", "action"]
+
+
+class ClearQuantity(Clear):
+    evidence: QuantityClearEvidence
+
+
+class DurationClearEvidence(_EvidenceBase):
+    role: Literal["time", "correction", "negation", "action"]
+
+
+class ClearDuration(Clear):
+    evidence: DurationClearEvidence
+
+
+class RatingClearEvidence(_EvidenceBase):
+    role: Literal["rating", "correction", "negation", "action"]
+
+
+class ClearRating(Clear):
+    evidence: RatingClearEvidence
+
+
+class RankingClearEvidence(_EvidenceBase):
+    role: Literal["subject", "rating", "scope", "correction", "negation", "action"]
+
+
+class ClearRanking(Clear):
+    evidence: RankingClearEvidence
+
+
+class SpiceClearEvidence(_EvidenceBase):
+    role: Literal["subject", "quantity", "correction", "negation", "action"]
+
+
+class ClearSpice(Clear):
+    evidence: SpiceClearEvidence
+
+
 class MoneyAmount(StrictModel):
     value: int = Field(ge=0, le=MAX_MONEY)
     currency: Literal["INR"] = "INR"
@@ -529,33 +588,18 @@ class SetRestaurantRating(StrictModel):
     evidence: RatingEvidence
 
 
-MoneyPatch = Annotated[Keep | Clear | SetMoney, Field(discriminator="kind")]
-SubjectPatch = Annotated[Keep | Clear | SetSubject, Field(discriminator="kind")]
-QuantityPatch = Annotated[Keep | Clear | SetQuantity, Field(discriminator="kind")]
-DurationPatch = Annotated[Keep | Clear | SetDuration, Field(discriminator="kind")]
-RatingPatch = Annotated[Keep | Clear | SetRating, Field(discriminator="kind")]
-VenuePatch = Annotated[Keep | Clear | SetVenue, Field(discriminator="kind")]
-DietPatch = Annotated[Keep | Clear | SetDiet, Field(discriminator="kind")]
-RankingPatch = Annotated[Keep | Clear | SetRanking, Field(discriminator="kind")]
-CuisinePatch = Annotated[Keep | Clear | SetCuisine, Field(discriminator="kind")]
-SpicePatch = Annotated[Keep | Clear | SetSpice, Field(discriminator="kind")]
-DishRatingPatch = Annotated[Keep | Clear | SetDishRating, Field(discriminator="kind")]
-RestaurantRatingPatch = Annotated[Keep | Clear | SetRestaurantRating, Field(discriminator="kind")]
-
-_CLEAR_ROLES = {
-    "money": {"money", "correction", "negation", "action"},
-    "subject": {"subject", "target", "correction", "negation", "action"},
-    "quantity": {"quantity", "correction", "negation", "action"},
-    "duration": {"time", "correction", "negation", "action"},
-    "rating": {"rating", "correction", "negation", "action"},
-    "venue": {"subject", "target", "correction", "negation", "action"},
-    "diet": {"subject", "target", "correction", "negation", "action"},
-    "ranking": {"subject", "rating", "scope", "correction", "negation", "action"},
-    "cuisine": {"subject", "target", "correction", "negation", "action"},
-    "spice": {"subject", "quantity", "correction", "negation", "action"},
-    "dish_rating": {"rating", "correction", "negation", "action"},
-    "restaurant_rating": {"rating", "correction", "negation", "action"},
-}
+MoneyPatch = Annotated[Keep | ClearMoney | SetMoney, Field(discriminator="kind")]
+SubjectPatch = Annotated[Keep | ClearSubject | SetSubject, Field(discriminator="kind")]
+QuantityPatch = Annotated[Keep | ClearQuantity | SetQuantity, Field(discriminator="kind")]
+DurationPatch = Annotated[Keep | ClearDuration | SetDuration, Field(discriminator="kind")]
+RatingPatch = Annotated[Keep | ClearRating | SetRating, Field(discriminator="kind")]
+VenuePatch = Annotated[Keep | ClearSubject | SetVenue, Field(discriminator="kind")]
+DietPatch = Annotated[Keep | ClearSubject | SetDiet, Field(discriminator="kind")]
+RankingPatch = Annotated[Keep | ClearRanking | SetRanking, Field(discriminator="kind")]
+CuisinePatch = Annotated[Keep | ClearSubject | SetCuisine, Field(discriminator="kind")]
+SpicePatch = Annotated[Keep | ClearSpice | SetSpice, Field(discriminator="kind")]
+DishRatingPatch = Annotated[Keep | ClearRating | SetDishRating, Field(discriminator="kind")]
+RestaurantRatingPatch = Annotated[Keep | ClearRating | SetRestaurantRating, Field(discriminator="kind")]
 
 
 class BrowsePatch(StrictModel):
@@ -572,19 +616,6 @@ class BrowsePatch(StrictModel):
     dish_rating: DishRatingPatch | None = None
     restaurant_rating: RestaurantRatingPatch | None = None
 
-    @model_validator(mode="after")
-    def _clear_evidence_roles(self):
-        for name in type(self).model_fields:
-            patch = getattr(self, name)
-            if (
-                patch is not None
-                and patch.kind == "clear"
-                and patch.evidence.role not in _CLEAR_ROLES[name]
-            ):
-                raise ValueError(
-                    f"The {name} clear evidence role is not allowed."
-                )
-        return self
 
 
 class NamedDishTarget(StrictModel):
@@ -914,8 +945,9 @@ class LegacyBrowseResidual(StrictModel):
     @classmethod
     def _valid_venues(cls, value):
         for item in value:
-            if type(item) is not str or len(item) > 80 or not item.strip():
+            if type(item) is not str or len(item) > 80:
                 raise ValueError("Invalid venue name.")
+            _safe_text(item)
         return value
 
     @field_validator("city", "excluded_dish", "restaurant_id", "excluded_restaurant")

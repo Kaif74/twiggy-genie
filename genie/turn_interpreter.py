@@ -48,7 +48,7 @@ _SAFE_MESSAGES = {
     "non_finite_number": "The proposal JSON contains a non-finite number.",
     "number_too_large": "A numeric value exceeds the supported JSON range.",
     "nesting_too_deep": "The proposal JSON is nested too deeply.",
-    "invalid_encoding": "The proposal bytes are not valid UTF-8.",
+    "invalid_encoding": "The proposal text is not valid UTF-8.",
     "non_object_json": "The proposal JSON must be an object.",
     "oversized_output": "The proposal output exceeds the allowed size.",
     "invalid_proposal": "The proposed turn does not match the frozen contract.",
@@ -132,10 +132,13 @@ class AdapterRequest:
 
 def make_failure(code, *, stage=None, http_status=None):
     """Build a sanitized typed failure; raw error text is never accepted."""
-    if code not in _SAFE_MESSAGES:
+    if type(code) is not str or code not in _SAFE_MESSAGES:
         code = "invalid_response"
     default_stage = _DEFAULT_STAGES[code]
-    safe_stage = stage if stage in set(_DEFAULT_STAGES.values()) else default_stage
+    safe_stage = (
+        stage if type(stage) is str and stage in _DEFAULT_STAGES.values()
+        else default_stage
+    )
     safe_status = None
     if type(http_status) is int and 100 <= http_status <= 599:
         safe_status = http_status
@@ -244,6 +247,12 @@ def _validate_json_compatible(value, *, max_chars, shape_code):
         if total[0] > max_chars:
             raise _StrictJSONError("oversized_output")
 
+    def valid_unicode(text):
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _StrictJSONError("invalid_encoding") from None
+
     def walk(node, depth):
         if type(node) is dict or type(node) is list:
             if depth + 1 > MAX_JSON_DEPTH:
@@ -269,6 +278,7 @@ def _validate_json_compatible(value, *, max_chars, shape_code):
         if type(node) is str:
             if len(node) > max_chars:
                 raise _StrictJSONError("oversized_output")
+            valid_unicode(node)
             add(len(json.dumps(node, ensure_ascii=False)))
             return
         if type(node) is list:
@@ -293,6 +303,7 @@ def _validate_json_compatible(value, *, max_chars, shape_code):
                     raise _StrictJSONError(shape_code)
                 if len(key) > max_chars:
                     raise _StrictJSONError("oversized_output")
+                valid_unicode(key)
                 if not first:
                     add(1)
                 first = False
@@ -311,8 +322,12 @@ def _validate_json_compatible(value, *, max_chars, shape_code):
     return None
 
 
-def _strict_loads(text):
+def _strict_loads(text, *, max_chars, shape_code):
     """Strict JSON parse returning (value, failure-or-None)."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return None, make_failure("invalid_encoding")
     if not text.strip():
         return None, make_failure("empty_output")
 
@@ -369,6 +384,11 @@ def _strict_loads(text):
         return None, make_failure("malformed_json")
     if _json_depth(value) > MAX_JSON_DEPTH:
         return None, make_failure("nesting_too_deep")
+    failure = _validate_json_compatible(
+        value, max_chars=max_chars, shape_code=shape_code,
+    )
+    if failure is not None:
+        return None, failure
     return value, None
 
 
@@ -406,7 +426,9 @@ def decode_proposal_json(raw):
     if isinstance(raw, str):
         if len(raw) > MAX_ARGUMENTS_CHARS:
             return make_failure("oversized_output")
-        value, failure = _strict_loads(raw)
+        value, failure = _strict_loads(
+            raw, max_chars=MAX_ARGUMENTS_CHARS, shape_code="invalid_proposal",
+        )
         if failure is not None:
             return failure
         if not isinstance(value, dict):
@@ -429,7 +451,9 @@ def _decode_envelope(raw):
     if isinstance(raw, str):
         if len(raw) > MAX_OUTPUT_CHARS:
             return None, make_failure("oversized_output")
-        value, failure = _strict_loads(raw)
+        value, failure = _strict_loads(
+            raw, max_chars=MAX_OUTPUT_CHARS, shape_code="invalid_response",
+        )
         if failure is not None:
             return None, failure
         if not isinstance(value, dict):
@@ -498,6 +522,11 @@ def decode_wire_output(raw):
             return make_failure("no_tool_call")
         return make_failure("invalid_response")
 
+    # A legacy function call alongside the new envelope is a second,
+    # unsupported instruction channel, even when its value is empty.
+    if message.get("function_call") is not None:
+        return make_failure("invalid_response")
+
     if "tool_calls" not in message or message.get("tool_calls") is None:
         return make_failure("empty_output")
     tool_calls = message["tool_calls"]
@@ -523,58 +552,56 @@ def decode_wire_output(raw):
     return _decode_arguments(function["arguments"])
 
 
-def _has_unexpected_model_fields(value, seen=None) -> bool:
-    if seen is None:
-        seen = set()
-    if isinstance(value, BaseModel):
-        marker = id(value)
-        if marker in seen:
-            return True
-        seen.add(marker)
-        fields = set(type(value).model_fields)
-        if set(getattr(value, "__dict__", {})) - fields:
-            return True
-        if getattr(value, "__pydantic_extra__", None):
-            return True
-        for name in fields:
-            if _has_unexpected_model_fields(getattr(value, name, None), seen):
-                return True
-        seen.remove(marker)
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(_has_unexpected_model_fields(item, seen) for item in value)
-    if isinstance(value, dict):
-        return any(
-            _has_unexpected_model_fields(key, seen)
-            or _has_unexpected_model_fields(item, seen)
-            for key, item in value.items()
-        )
-    return False
-
-
 def _plain_instance(value):
-    """Convert a Pydantic instance to plain data without trusting/dumping extras."""
-    if isinstance(value, BaseModel):
-        fields = set(type(value).model_fields)
-        data = getattr(value, "__dict__", {})
-        if set(data) - fields:
-            raise ValueError("Unexpected model field.")
-        return {
-            name: _plain_instance(data[name])
-            for name in type(value).model_fields
-            if name in data
-        }
-    if isinstance(value, (list, tuple)):
-        return [_plain_instance(item) for item in value]
-    if isinstance(value, dict):
-        return {key: _plain_instance(item) for key, item in value.items()}
-    return value
+    """Bounded defensive conversion of corrupted typed objects to JSON data.
+
+    Validate before any recursive serializer/deepcopy; every model and
+    container participates in the same depth and active-path cycle fence.
+    Shared acyclic nested values are allowed, but visits are bounded even
+    when a DAG expands to many repeated entries. The regular JSON validator
+    separately enforces serialized size, finite numbers and Unicode.
+    """
+    active = set()
+    remaining = MAX_OUTPUT_CHARS
+
+    def walk(node, depth):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError("Typed object exceeds traversal budget.")
+        model = isinstance(node, BaseModel)
+        container = type(node) in (list, tuple, dict)
+        if not (model or container):
+            if type(node) not in (str, int, float, bool, type(None)):
+                raise ValueError("Unexpected model value.")
+            return node
+        if depth >= MAX_JSON_DEPTH or id(node) in active:
+            raise ValueError("Cyclic or deeply nested typed object.")
+        marker = id(node)
+        active.add(marker)
+        try:
+            if model:
+                data = node.__dict__
+                fields = type(node).model_fields
+                if (type(data) is not dict or len(data) > len(fields)
+                    or set(data) - fields.keys() or node.__pydantic_extra__):
+                    raise ValueError("Unexpected model field.")
+                return {key: walk(data[key], depth + 1) for key in fields if key in data}
+            if len(node) > remaining:
+                raise ValueError("Typed object exceeds traversal budget.")
+            if type(node) is dict:
+                if any(type(key) is not str for key in node):
+                    raise ValueError("Unexpected mapping key.")
+                return {key: walk(item, depth + 1) for key, item in node.items()}
+            return [walk(item, depth + 1) for item in node]
+        finally:
+            active.remove(marker)
+
+    return walk(value, 0)
 
 
 def _revalidate_proposal_instance(proposal):
     if type(proposal) is not tt.ProposedTurnV1:
-        return None, make_failure("invalid_proposal")
-    if _has_unexpected_model_fields(proposal):
         return None, make_failure("invalid_proposal")
     try:
         data = _plain_instance(proposal)
@@ -589,10 +616,12 @@ def _revalidate_proposal_instance(proposal):
 def _revalidate_failure_instance(failure):
     if type(failure) is not tt.InterpretationFailure:
         return None
-    if _has_unexpected_model_fields(failure):
-        return None
     try:
         data = _plain_instance(failure)
+        if _validate_json_compatible(
+            data, max_chars=MAX_OUTPUT_CHARS, shape_code="invalid_response",
+        ) is not None:
+            return None
         return tt.InterpretationFailure.model_validate(data)
     except Exception:  # noqa: BLE001 - malformed failure object fails closed
         return None
@@ -602,19 +631,16 @@ def _validated_context(minimal_context):
     if minimal_context is None:
         return None, None
     if type(minimal_context) is tt.MinimalTurnContext:
-        if _has_unexpected_model_fields(minimal_context):
-            return None, make_failure("invalid_input")
         try:
             data = _plain_instance(minimal_context)
         except Exception:  # noqa: BLE001 - malformed context instance fails closed
             return None, make_failure("invalid_input")
     elif isinstance(minimal_context, tt.MinimalTurnContext):
         return None, make_failure("invalid_input")
-    elif isinstance(minimal_context, dict):
-        try:
-            data = copy.deepcopy(minimal_context)
-        except Exception:  # noqa: BLE001 - hostile mapping fails closed
-            return None, make_failure("invalid_input")
+    elif type(minimal_context) is dict:
+        # Validate raw mappings before copying/constructing models, so an
+        # arbitrary cyclic or overlarge input cannot trigger recursive copy.
+        data = minimal_context
     else:
         return None, make_failure("invalid_input")
     failure = _validate_json_compatible(
@@ -630,6 +656,15 @@ def _validated_context(minimal_context):
         return None, make_failure("invalid_input")
     except Exception:  # noqa: BLE001 - invalid context always fails closed
         return None, make_failure("invalid_input")
+
+
+def _adapter_context(context):
+    """Keep canonical source state server-side; adapters get no legacy residual."""
+    if context is None or context.browse is None or context.browse.legacy is None:
+        return context
+    return context.model_copy(update={
+        "browse": context.browse.model_copy(update={"legacy": None}),
+    })
 
 
 def _iter_evidence(value):
@@ -654,7 +689,11 @@ def verify_turn_evidence(proposal, original_text):
     validated, failure = _revalidate_proposal_instance(proposal)
     if failure is not None:
         return failure
-    if not isinstance(original_text, str):
+    if type(original_text) is not str:
+        return make_failure("evidence_not_grounded")
+    try:
+        original_text.encode("utf-8")
+    except UnicodeEncodeError:
         return make_failure("evidence_not_grounded")
     haystack = _normalize_evidence_text(original_text)
     for item in _iter_evidence(validated):
@@ -677,7 +716,7 @@ def verify_turn_evidence(proposal, original_text):
 
 def interpret_turn(current_text, minimal_context, adapter):
     """Interpret one utterance via exactly one injected adapter call, no retry."""
-    if not isinstance(current_text, str):
+    if type(current_text) is not str:
         return make_failure("invalid_input")
     context, failure = _validated_context(minimal_context)
     if failure is not None:
@@ -696,7 +735,7 @@ def interpret_turn(current_text, minimal_context, adapter):
 
     request = AdapterRequest(
         request_model.current_text,
-        request_model.minimal_context,
+        _adapter_context(request_model.minimal_context),
     )
     try:
         output = adapter.propose(request)

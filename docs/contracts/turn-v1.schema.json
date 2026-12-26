@@ -199,7 +199,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearSubject"
                 },
                 {
                   "$ref": "#/$defs/SetCuisine"
@@ -220,7 +220,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearSubject"
                 },
                 {
                   "$ref": "#/$defs/SetDiet"
@@ -241,7 +241,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearRating"
                 },
                 {
                   "$ref": "#/$defs/SetDishRating"
@@ -262,7 +262,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearDuration"
                 },
                 {
                   "$ref": "#/$defs/SetDuration"
@@ -283,7 +283,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearMoney"
                 },
                 {
                   "$ref": "#/$defs/SetMoney"
@@ -304,7 +304,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearQuantity"
                 },
                 {
                   "$ref": "#/$defs/SetQuantity"
@@ -325,7 +325,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearRanking"
                 },
                 {
                   "$ref": "#/$defs/SetRanking"
@@ -346,7 +346,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearRating"
                 },
                 {
                   "$ref": "#/$defs/SetRating"
@@ -367,7 +367,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearRating"
                 },
                 {
                   "$ref": "#/$defs/SetRestaurantRating"
@@ -388,7 +388,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearSpice"
                 },
                 {
                   "$ref": "#/$defs/SetSpice"
@@ -409,7 +409,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearSubject"
                 },
                 {
                   "$ref": "#/$defs/SetSubject"
@@ -430,7 +430,7 @@
                   "$ref": "#/$defs/Keep"
                 },
                 {
-                  "$ref": "#/$defs/Clear"
+                  "$ref": "#/$defs/ClearSubject"
                 },
                 {
                   "$ref": "#/$defs/SetVenue"
@@ -525,11 +525,28 @@
       ],
       "type": "object"
     },
-    "Clear": {
+    "ClearDuration": {
       "additionalProperties": false,
       "properties": {
         "evidence": {
-          "$ref": "#/$defs/Evidence"
+          "$ref": "#/$defs/DurationClearEvidence"
+        },
+        "kind": {
+          "const": "clear",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ClearMoney": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/MoneyClearEvidence"
         },
         "kind": {
           "const": "clear",
@@ -556,6 +573,91 @@
       "required": [
         "kind",
         "action_evidence"
+      ],
+      "type": "object"
+    },
+    "ClearQuantity": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/QuantityClearEvidence"
+        },
+        "kind": {
+          "const": "clear",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ClearRanking": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/RankingClearEvidence"
+        },
+        "kind": {
+          "const": "clear",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ClearRating": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/RatingClearEvidence"
+        },
+        "kind": {
+          "const": "clear",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ClearSpice": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/SpiceClearEvidence"
+        },
+        "kind": {
+          "const": "clear",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ClearSubject": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/SubjectClearEvidence"
+        },
+        "kind": {
+          "const": "clear",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence"
       ],
       "type": "object"
     },
@@ -731,6 +833,43 @@
       ],
       "type": "object"
     },
+    "DurationClearEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "time",
+            "correction",
+            "negation",
+            "action"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
+      ],
+      "type": "object"
+    },
     "DurationConstraint": {
       "additionalProperties": false,
       "properties": {
@@ -761,50 +900,6 @@
           "default": null
         }
       },
-      "type": "object"
-    },
-    "Evidence": {
-      "additionalProperties": false,
-      "properties": {
-        "occurrence": {
-          "anyOf": [
-            {
-              "maximum": 1000,
-              "minimum": 0,
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "quote": {
-          "maxLength": 160,
-          "minLength": 1,
-          "type": "string"
-        },
-        "role": {
-          "enum": [
-            "action",
-            "subject",
-            "target",
-            "quantity",
-            "money",
-            "time",
-            "rating",
-            "scope",
-            "negation",
-            "ack",
-            "correction"
-          ],
-          "type": "string"
-        }
-      },
-      "required": [
-        "quote",
-        "role"
-      ],
       "type": "object"
     },
     "ExplicitCodeTarget": {
@@ -958,6 +1053,43 @@
       },
       "required": [
         "value"
+      ],
+      "type": "object"
+    },
+    "MoneyClearEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "money",
+            "correction",
+            "negation",
+            "action"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
       ],
       "type": "object"
     },
@@ -1266,6 +1398,43 @@
       ],
       "type": "object"
     },
+    "QuantityClearEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "quantity",
+            "correction",
+            "negation",
+            "action"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
+      ],
+      "type": "object"
+    },
     "QuantityConstraint": {
       "additionalProperties": false,
       "properties": {
@@ -1303,6 +1472,45 @@
         },
         "role": {
           "const": "quantity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
+      ],
+      "type": "object"
+    },
+    "RankingClearEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "subject",
+            "rating",
+            "scope",
+            "correction",
+            "negation",
+            "action"
+          ],
           "type": "string"
         }
       },
@@ -1406,6 +1614,43 @@
           "default": null
         }
       },
+      "type": "object"
+    },
+    "RatingClearEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "rating",
+            "correction",
+            "negation",
+            "action"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
+      ],
       "type": "object"
     },
     "RatingConstraint": {
@@ -2139,6 +2384,44 @@
       ],
       "type": "object"
     },
+    "SpiceClearEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "subject",
+            "quantity",
+            "correction",
+            "negation",
+            "action"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
+      ],
+      "type": "object"
+    },
     "SpiceConstraint": {
       "additionalProperties": false,
       "properties": {
@@ -2212,6 +2495,44 @@
           "enum": [
             "subject",
             "quantity"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
+      ],
+      "type": "object"
+    },
+    "SubjectClearEvidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "subject",
+            "target",
+            "correction",
+            "negation",
+            "action"
           ],
           "type": "string"
         }

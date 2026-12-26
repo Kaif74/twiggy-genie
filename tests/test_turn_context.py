@@ -254,6 +254,55 @@ def test_personalization_epoch_and_disabled_memory_invalidate_derived_context():
     assert current.pending is not None
 
 
+def test_legacy_venues_are_validated_and_residual_state_is_not_provider_visible():
+    for bad in ("Cafe\x00", "Cafe\n", "Cafe\x7f", chr(0xD800)):
+        ctx = build_turn_context(
+            snapshot(
+                state={"browse_context": browse_raw(query="dosa", venues=[bad])}
+            )
+        )
+        assert ctx.browse_context is None
+        assert ctx.browse_issue == "invalid"
+
+    raw = snapshot(
+        state={
+            "browse_context": browse_raw(
+                query="dosa",
+                cuisine="South Indian",
+                topic_status="unavailable",
+                spend=200,
+                minutes=0,
+                city="Delhi",
+                venues=["Synthetic Cafe"],
+                history_mode="usual",
+                exclude_last=True,
+                restaurant_id="RTEST01",
+                min_dish_rating=4.5,
+                min_restaurant_rating=4.2,
+                min_spice=0,
+                max_spice=2,
+                exclude_cheapest=True,
+            )
+        }
+    )
+    ctx = build_turn_context(raw)
+    assert ctx.browse_context is not None
+    assert ctx.browse_context.venues == ("Synthetic Cafe",)
+    assert ctx.browse_context.minutes == 0
+    minimal = ctx.minimal_context()
+    assert minimal.browse is not None
+    assert minimal.browse.legacy is None
+    assert minimal.browse.cuisine == "South Indian"
+    assert minimal.browse.topic_status == "unavailable"
+    assert minimal.browse.dish_rating.minimum == 4.5
+    assert minimal.browse.restaurant_rating.minimum == 4.2
+    assert minimal.browse.spice.maximum == 2
+    assert minimal.browse.ranking.exclude_cheapest is True
+    dumped = minimal.model_dump_json()
+    for residual in ("Synthetic Cafe", "RTEST01", "Delhi", "usual"):
+        assert residual not in dumped
+
+
 def test_invalid_legacy_browse_and_epoch_values_are_dropped_fail_closed():
     invalid = build_turn_context(
         snapshot(
