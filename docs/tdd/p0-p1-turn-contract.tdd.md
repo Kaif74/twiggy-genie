@@ -151,3 +151,23 @@ Implementation changed only pure P0/P1 files and evidence:
 - **Not merged, not deployed, not activated.** Independent semantic (S) and
   integrity/safety (I) approval of the exact successor tree remains required
   before any further phase. P2 draft PR #34 remains untouched on the prior head.
+
+## Narrow second review correction (successor to c3ab024)
+
+The first corrected remote head c3ab024 still had seven independently reproduced
+integrity failures and seven clear-role schema mismatches plus one residual
+venue text guard failure. This revision changes no production routes, state,
+policy, commerce, database, frontend, provider configuration, or deployment.
+
+- Bounded typed-to-plain traversal checks every model and container for cycle and
+  depth, total visits, extras and invalid shapes before revalidation. Shared
+  acyclic references remain valid.
+- Non-string failure code/stage and non-null legacy function_call data fail
+  closed; invalid Unicode in raw and parsed string/key values fails consistently.
+- Clear role restrictions are represented by typed slot-specific schema branches;
+  permitted roles unchanged. New canonical SHA-256: 04e883430340b69c9c8beb815dc3f9449a6d31e69dacde60bc9c2f1f182b2e9e.
+- All residual venue names use the same control-character guard. Canonical server
+  legacy context is retained in the caller; the adapter gets public typed slots,
+  not LegacyBrowseResidual. This is a pure injected boundary, not provider activation.
+- Regression checks are in tests/test_turn_boundary_review.py. Independent
+  re-review and exact corrected full-suite gates are required before merging.

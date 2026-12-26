@@ -2,7 +2,7 @@
   "fixture_version": 1,
   "contract": "twiggy.genie.turn",
   "schema_version": 1,
-  "contract_sha256": "7ef7805163e3e2a2aedbdc0d277df7372cd817fc2dfc0e99febcc290a351fe26",
+  "contract_sha256": "04e883430340b69c9c8beb815dc3f9449a6d31e69dacde60bc9c2f1f182b2e9e",
   "cases": [
     {
       "id": "valid_add_two",
