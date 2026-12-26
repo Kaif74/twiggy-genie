@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import chat_replay as replay
 from .catalog import Diet, Restrictions, catalogue
 from .commerce import NeedsBudget, cart, change, place, preview, track
 from .db import Problem, identify, transaction
@@ -150,17 +151,50 @@ class Receipt(Result):
 
 
 def execute(raw, fn, args, web=False):
+    lease = replay.lease_header.get()
+    mutation = fn in (change, preview, place) or (fn is track and args.get("cancel"))
+
+    def begin(db):
+        u = identify(db, raw, web)
+        if not lease:
+            return u, None, None
+        record = replay.guard(db, u, lease, fn, args, raw=raw)
+        marker = replay.before_action(db, record, fn.__name__, args) if mutation else None
+        return u, record, marker
+
+    def finish(db, record, marker, result):
+        if marker:
+            # The raw capability is returned only to the authorized internal
+            # graph; retain its digest with the same action transaction so a
+            # postcommit lost response cannot orphan approval authority.
+            capability = None
+            if fn is preview and result.get("confirmation_id"):
+                capability = ("checkout", result["confirmation_id"])
+            elif fn is change and result.get("budget_challenge"):
+                capability = ("budget", result["budget_challenge"])
+            elif fn is place and result.get("second_confirmation_id"):
+                # The second-stage token belongs to the original quote row.
+                capability = ("checkout", args["confirmation_id"])
+            if capability:
+                replay.after_action(db, record, fn.__name__, marker, result.get("code") or "OK", capability=capability)
+            else:
+                replay.after_action(db, record, fn.__name__, marker, result.get("code") or "OK")
+        return result
+
     try:
         try:
-            with transaction(fn is not catalogue) as db:
-                u = identify(db, raw, web)
+            with transaction(fn is not catalogue or bool(lease)) as db:
+                u, record, marker = begin(db)
                 result = fn(db, u, **args)
-                return {"ok": True, **result}
+                return finish(db, record, marker, {"ok": True, **result})
         except ValueError as error:
             raise Problem("INVALID", str(error) or "Check the request.", 422) from error
     except NeedsBudget as e:
+        # The tentative cart edit rolled back. Challenge creation must perform
+        # the same generation/lease check and atomic receipt as a successful edit.
         with transaction() as db:
-            return e.record(db, identify(db, raw, web))
+            u, record, marker = begin(db)
+            return finish(db, record, marker, e.record(db, u))
 
 
 def call(cls, fn, **args):
@@ -190,8 +224,12 @@ def search_restaurants(
     offset: Annotated[int, Field(ge=0)] = 0,
     include_closed: bool = False,
     query_scope: Literal["any", "dish"] = "any",
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Field(ge=0, strict=True)] = None,
+    quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
+    shared: bool = False,
 ) -> Search:
-    """Search by city, cuisine, dish, rating, dietary needs, price in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only."""
+    """Search by city, cuisine, dish, rating, dietary needs, price in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only. For cart recommendations include cart_id to enforce current cart policy, delivery location and quantity; shared=True for a shared dish."""
     return call(Search, catalogue, **locals())
 
 
@@ -208,8 +246,12 @@ def get_menu(
     max_spice: int | None = None,
     cuisine: str | None = None,
     query_scope: Literal["any", "dish"] = "any",
+    cart_id: str | None = None,
+    expected_revision: Annotated[int | None, Field(ge=0, strict=True)] = None,
+    quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
+    shared: bool = False,
 ) -> Menu:
-    """List compatible dishes for a restaurant ID, with price, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct."""
+    """List compatible dishes for a restaurant ID, with price, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct. For cart recommendations include cart_id and the latest revision; shared=True for shared dishes."""
     return call(Menu, catalogue, **locals())
 
 

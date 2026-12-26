@@ -62,7 +62,7 @@ def check_menu_labels(page, url):
 
 def check_menu_recovery(page, url):
     _, card = first_menu(page, url)
-    pattern = "**/api/restaurants/*/menu"
+    pattern = re.compile(r"/api/restaurants/[^/?]+/menu(?:\?|$)")
     page.route(pattern, unavailable)
     summary = card.locator("summary")
     summary.click()
@@ -91,7 +91,7 @@ def check_search_recovery(page, url):
     dialog, _ = first_menu(page, url)
     field = dialog.get_by_role("textbox", name="Search dishes or restaurants")
     query = "zzzzsyntheticnomatch"
-    pattern = f"**/api/restaurants?query={query}"
+    pattern = re.compile(r"/api/restaurants\?.*\bquery=" + re.escape(query) + r"(?:&|$)")
     page.route(pattern, unavailable)
     with page.expect_response(
         lambda res: res.url.endswith("query=" + query)
@@ -109,7 +109,7 @@ def check_search_recovery(page, url):
     expect(dialog.locator(".restaurant").first).to_be_visible()
     # An older request's error must not overwrite newer successful results.
     held = []
-    old_pattern = "**/api/restaurants?query=slowobsolete"
+    old_pattern = re.compile(r"/api/restaurants\?.*\bquery=slowobsolete(?:&|$)")
     page.route(old_pattern, lambda route: held.append(route))
     field.fill("slowobsolete")
     for _ in range(100):
@@ -125,7 +125,7 @@ def check_search_recovery(page, url):
     expect(dialog.locator(".restaurant").first).to_be_visible()
     expect(dialog.get_by_text("Search unavailable.", exact=True)).to_have_count(0)
     # A malformed proxy response is unavailable, not an empty successful result.
-    pattern = "**/api/restaurants?query=malformedsynthetic"
+    pattern = re.compile(r"/api/restaurants\?.*\bquery=malformedsynthetic(?:&|$)")
     page.route(pattern, lambda route: route.fulfill(status=200, json={}))
     field.fill("malformedsynthetic")
     expect(dialog.get_by_text("Search unavailable.", exact=True)).to_be_visible()
@@ -202,10 +202,50 @@ def check_startup_retry(page, url):
     open_modal(page, "Explore menus")
 
 
+def check_cart_scoped_menus(page, url):
+    """The browser's direct menu path uses actual persisted cart restrictions."""
+    ready(page, url)
+    field = page.get_by_label("Message Genie")
+    field.fill("without dairy")
+    page.get_by_role("button", name="Send", exact=True).click()
+    expect(field).to_be_enabled(timeout=15000)
+    # The actual cart restriction must be durable even across a new chat.
+    navigation = page.get_by_role("button", name="Navigation", exact=True)
+    if navigation.is_visible():
+        navigation.click()
+        page.get_by_role("dialog").get_by_role("button", name="New chat", exact=True).click()
+    else:
+        page.locator(".sidebar").get_by_role("button", name="New chat", exact=True).click()
+    dialog = open_modal(page, "Explore menus")
+    with page.expect_response(
+        lambda res: "/api/restaurants?" in res.url and res.url.endswith("query=dosa")
+    ) as search:
+        dialog.get_by_role("textbox", name="Search dishes or restaurants").fill("dosa")
+    assert search.value.ok and "cart_id=" in search.value.url
+    assert search.value.json()["restaurants"]
+    expect(dialog.locator(".restaurant").first).to_be_visible()
+    for card in dialog.locator(".restaurant").all()[:2]:
+        with page.expect_response(lambda res: "/menu?" in res.url) as menu:
+            card.locator("summary").click()
+        assert menu.value.ok and "cart_id=" in menu.value.url
+        assert menu.value.json()["dishes"]
+        assert all("dairy" not in x["allergens"] for x in menu.value.json()["dishes"])
+        expect(card.locator(".dish").first).to_be_visible()
+        for dish in card.locator(".dish small").all_text_contents():
+            assert "dairy" not in dish.casefold()
+    # None of these browse paths are allowed to edit or place an order.
+    state = page.evaluate("""async () => ({
+        cart: await (await fetch('/api/cart')).json(),
+        orders: await (await fetch('/api/orders')).json()
+    })""")
+    assert state["cart"]["items"] == [] and state["orders"] == []
+
+
 CASES = (
     check_menu_labels,
     check_menu_recovery,
     check_search_recovery,
+    check_cart_scoped_menus,
     check_group_feedback,
     check_startup_retry,
 )

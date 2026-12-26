@@ -15,6 +15,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import select
 
+from . import chat_replay as replay
 from . import db as d
 from . import replies
 from .browse import (
@@ -25,13 +26,28 @@ from .browse import (
     refinement_kind,
     requires_context,
 )
+from .cart_actions import (
+    GroundingError,
+    Operation,
+    QuantityOperation,
+    category_only_order,
+    choice_reference,
+    ground_order,
+    ground_replacement,
+    line_matches_target,
+    negative_action,
+    order_spend,
+    quantity_like,
+    quantity_operation,
+    restaurant_only_order,
+)
 from .catalog import combine, normalize
 from .commerce import clear_unverified_food_restriction, declare_chat_allergens, status
+from .food_declarations import correction_target
 from .intent import (
     Intent,
     cart_edit_target,
-    declared_food_restrictions,
-    explicit_restaurant_choice,
+    food_declaration,
     model_intent,
     order_constraints,
     parse,
@@ -39,6 +55,23 @@ from .intent import (
     requested_action,
     requested_allergens,
 )
+from .pending import (
+    BudgetQuestion,
+    CartEdit,
+    CheckoutFirst,
+    CheckoutSecond,
+    QuantityQuestion,
+    ReadOffer,
+    SwapQuestion,
+    budget_capability_current,
+    checkout_capability_current,
+    line_options,
+    load_pending,
+    matching_line,
+    revoke_chat_capability,
+    scope_fields,
+)
+from .policy import group_browse_scope
 
 log = logging.getLogger(__name__)
 weather_cache = {}
@@ -148,6 +181,16 @@ NO = {
 }
 
 
+READ_YES = {
+    "yes do it", "yes, do it", "yes, please do it", "haan kardo", "haan kar do",
+    "ha kardo", "ha kar do", "हाँ कर दो", "sure", "go ahead", "okay", "ok", "yes please do it",
+}
+BUDGET_YES = {"yes", "yes please", "haan", "ha", "हाँ", "हां", "raise the limit"}
+READ_ACCEPT = BUDGET_YES - {"raise the limit"} | READ_YES
+DECLINE = NO | {"no, don't do it", "no don't do it", "don't do it", "not now", "mat karo", "no, cancel it", "no cancel it"}
+CART_READ = {"cart", "view cart", "show cart", "show my cart"}
+
+
 class Turn:
     def __init__(
         self,
@@ -160,15 +203,18 @@ class Turn:
         notify,
         live,
         evaluation=False,
+        raw=None,
+        admission=None,
     ):
         self.client, self.user, self.text, self.mem = client, user, text, memory
-        self.s = text.lower().strip(" \n.!?,")
+        self.s = text.casefold().replace("’", "'").strip(" \n.!?,")
         self.cart_id, self.request_id = cart_id, request_id
         self.notify = notify
         self.trace = []
         self.usage = {}
         self.live = live
         self.evaluation = evaluation
+        self.raw, self.admission = raw, admission
         self.reply_search = False
         self.scope = {"cart_id": cart_id} if cart_id else {}
 
@@ -190,6 +236,16 @@ class Turn:
             await self.notify({"tool": row})
         return data
 
+    def direct_write(self, operation, args, callback):
+        """Fence in-process chat writes under the same receipt contract as MCP."""
+        with d.transaction() as db:
+            actor = d.identify(db, self.raw)
+            record = replay.guard(db, actor, self.admission.lease, raw=self.raw)
+            marker = replay.before_action(db, record, operation, args)
+            value = callback(db, actor)
+            replay.after_action(db, record, operation, marker)
+            return value
+
     def restriction_clarification(self):
         names = self.mem.get("unverified_restrictions", [])
         if names:
@@ -197,57 +253,220 @@ class Turn:
                 "I can’t safely check " + ", ".join(names)
                 + ". The catalogue only has peanut, tree nut, dairy, gluten, egg, shellfish and soy filters. "
                 "I won’t add food or review an order while this is unresolved. "
-                "If the restriction was entered in error, say 'clear unverified restriction'; "
+                "If one was entered in error, say 'clear unverified restriction: ' followed by its exact name; "
                 "otherwise verify ingredients separately.",
                 "clarify",
             )
 
     async def record_food_restrictions(self):
-        known, unknown = declared_food_restrictions(self.text)
-        if not known and not unknown:
-            return None
-        prior_unknown = set(self.mem.get("unverified_restrictions", []))
-        # Write member declarations before discovery even if no compatible meal
-        # is found. Existing approvals must not outlive a new restriction.
-        try:
-            with d.transaction() as db:
-                declare_chat_allergens(
-                    db, self.user, self.cart_id, known,
-                    unresolved=bool(unknown),
+        declaration = food_declaration(self.text)
+        known, unknown = sorted(declaration.allergens), sorted(declaration.unknown)
+        if known or unknown or declaration.diet:
+            prior_unknown = set(self.mem.get("unverified_restrictions", []))
+            # Commit the scoped typed declaration through the same replay fence
+            # as every chat-side mutation, with its full literal payload.
+            try:
+                self.direct_write(
+                    "declare_food_restrictions",
+                    {"allergens": known, "unresolved": bool(unknown), "unknown": unknown, "diet": declaration.diet},
+                    lambda db, actor: declare_chat_allergens(
+                        db, actor, self.cart_id, known,
+                        unresolved=bool(unknown), unknown=unknown, diet=declaration.diet,
+                    ),
                 )
-        except d.Problem as problem:
-            return result(str(problem), "blocked")
-        self.mem["rules"] = combine(self.mem.get("rules", {}), {"allergens": known})
-        if unknown:
-            self.mem["unverified_restrictions"] = sorted(prior_unknown | set(unknown))
+            except d.Problem as problem:
+                return result(str(problem), "blocked")
+            self.mem["rules"] = combine(
+                self.mem.get("rules", {}), {"allergens": known, "diet": declaration.diet}
+            )
+            if unknown:
+                self.mem["unverified_restrictions"] = sorted(prior_unknown | set(unknown))
+                return self.restriction_clarification()
+        if declaration.clarify:
+            return result(declaration.clarify, "clarify")
         return None
+
+    def save_question(self, question):
+        self.question = question
+        self.mem["pending"] = question.model_dump(mode="json")
+
+    def retire_dishes(self, dish_ids):
+        old = self.mem.get("retired_dish_ids", [])
+        if not isinstance(old, list):
+            old = []
+        if not isinstance(dish_ids, list):
+            dish_ids = []
+        self.mem["retired_dish_ids"] = list(dict.fromkeys(
+            [x for x in old if isinstance(x, str)] + [x for x in dish_ids if isinstance(x, str)]
+        ))[-100:]
+
+    def retire_options(self):
+        shown = self.mem.pop("result_set", None)
+        if isinstance(shown, dict):
+            self.retire_dishes(shown.get("options", []))
+        self.retire_dishes(self.mem.pop("options", []))
+        self.mem.pop("options_revision", None)
+        self.mem.pop("options_spend", None)
+
+    def revoke_question(self, raw):
+        kind = raw.get("kind") if isinstance(raw, dict) else None
+        if not isinstance(kind, str) or kind not in {
+            "checkout_first", "checkout_second", "preview", "second", "budget_challenge", "budget",
+        }:
+            return
+        try:
+            # Exact capability revocation is itself a chat-side write. Guard
+            # actor, cart, visible generation/lease and receipt atomically.
+            self.direct_write(
+                "revoke_chat_capability", {"pending": raw},
+                lambda db, actor: revoke_chat_capability(db, actor, self.cart_id, raw, chat_scope=self.admission.key),
+            )
+        except d.Problem:
+            pass  # expired/unauthorized workers cannot revoke another turn
+
+    def discard_question(self, *, retire=True, revoke=True):
+        raw = self.mem.pop("pending", None)
+        if retire and isinstance(self.question, (QuantityQuestion, SwapQuestion)):
+            self.retire_dishes([line.dish_id for line in self.question.lines])
+        if revoke:
+            self.revoke_question(raw)
+        self.question = None
+
+    def init_pending(self):
+        self.question = load_pending(
+            self.mem.get("pending"), self.user.id, self.cart_id or self.user.id,
+        )
+        # Old JSON lacked scope, expiry and typed approval purpose. Never
+        # recover its authority. Preserve only fail-closed bare-ID handling.
+        if self.mem.pop("quantity_followup", None) or self.mem.pop("swap_followup", None):
+            self.mem["require_explicit_dish"] = True
+        self.mem.pop("swap_followup", None)
+        self.mem.pop("continuation", None)
+        if not self.question or self.question.expires_at <= d.now():
+            self.discard_question()
+
+    async def current_question_cart(self, question):
+        cart = await self.tool("view_cart", **self.scope)
+        if (
+            not cart["ok"] or cart["closed"]
+            or (cart["cart_id"], cart["revision"]) != (question.cart, question.revision)
+            or question.expires_at <= d.now()
+        ):
+            self.discard_question()
+            self.retire_options()
+            return None
+        return cart
 
     async def route(self, state):
         s = self.s
-        # One-turn line clarification, never an approval and never replayed later.
-        swap = self.mem.pop("swap_followup", None)
         self.swap_answer = None
-        self.quantity_followup = self.mem.pop("quantity_followup", None)
-        if s in YES or s in NO:
+        self.quantity_followup = None
+        self.quantity_line_id = None
+        self.init_pending()
+        if s in DECLINE:
+            self.discard_question()
+            self.retire_options()
+            return result("Okay. I haven’t placed an order. Your cart is still here.", "declined")
+        # A read-only offer can accept conversational affirmatives that are
+        # never valid budget/checkout authorizations.
+        if s in YES or s in READ_YES or s in BUDGET_YES:
+            # Preserve the declaration precondition before any approval.
+            problem = await self.record_food_restrictions()
+            if problem:
+                self.discard_question()
+                self.retire_options()
+                return problem
             return {"phase": "approval"}
-        self.mem.pop("pending", None)
-        self.mem.pop("continuation", None)
-        if s == "clear unverified restriction":
-            # This explicit correction is distinct from reset, and cannot
-            # clear known/allergens from cart rules or saved preferences.
+        if s in CART_READ:
+            if isinstance(self.question, (CheckoutFirst, CheckoutSecond, BudgetQuestion)):
+                self.discard_question()
+            cart = await self.tool("view_cart", **self.scope)
+            if not cart["ok"]:
+                self.discard_question()
+                self.retire_options()
+                return result(cart["message"], "blocked")
+            if self.question and (self.question.cart, self.question.revision) != (
+                cart["cart_id"], cart["revision"]
+            ):
+                self.discard_question()
+            # The displayed cart is now the user's immediate reference.
+            # Keep typed line/read-offer questions, but a prior recommendations
+            # list is no longer implicit authority for "add it"/ordinal picks.
+            self.retire_options()
+            return result(f"Your cart totals ₹{cart['total']}.", "cart", cart=cart)
+        # Explicitly new actions abandon questions. Ambiguous answers to a
+        # line-selection question remain questions, never bare-ID additions.
+        line_question = self.question if isinstance(self.question, (QuantityQuestion, SwapQuestion)) else None
+        if not line_question and self.question:
+            self.discard_question()
+        correction = correction_target(self.text)
+        if s == "clear unverified restriction" or correction:
+            self.discard_question()
+            self.retire_options()
+            # Scoped correction never relaxes saved or known restrictions and
+            # never retracts another member's declarations.
             try:
-                with d.transaction() as db:
-                    clear_unverified_food_restriction(db, self.user, self.cart_id)
+                changed, remaining = self.direct_write(
+                    "clear_unverified_restriction",
+                    {"label": correction},
+                    lambda db, actor: clear_unverified_food_restriction(
+                        db, actor, self.cart_id, correction,
+                    ),
+                )
             except d.Problem as problem:
                 return result(str(problem), "blocked")
-            self.mem.pop("unverified_restrictions", None)
+            if remaining:
+                self.mem["unverified_restrictions"] = remaining
+            else:
+                self.mem.pop("unverified_restrictions", None)
+            if not changed:
+                message = (
+                    "Please name the exact unverified restriction that was entered in error."
+                    if remaining else "There is no unverified restriction of yours to clear."
+                )
+                return result(message, "clarify")
+            if remaining:
+                return result(
+                    "I cleared that restriction only. The other unverified restrictions still apply.",
+                    "clarify",
+                )
             return result(
-                "I cleared the unverified restriction from this chat. Known and saved allergens still apply.",
+                "I cleared your unverified restriction. Known and saved restrictions still apply.",
                 "clarify",
             )
         problem = await self.record_food_restrictions()
         if problem:
+            self.discard_question()
+            self.retire_options()
             return problem
+        if line_question:
+            selected = matching_line(line_question, s)
+            if selected:
+                if not await self.current_question_cart(line_question):
+                    return result("The cart changed. Review it again.", "clarify")
+                self.discard_question(retire=True, revoke=False)
+                if isinstance(line_question, QuantityQuestion):
+                    self.quantity_followup = line_question
+                    self.quantity_line_id = selected.line_id
+                else:
+                    self.swap_answer = (line_question, selected.line_id)
+                return {"phase": "discover"}
+            new_action = re.match(
+                r"^(?:(?:please|actually|now)\s+)*(?:add|order|get me|i want|show|find|search|suggest|"
+                r"something|list|browse|recommend|do you have|is there|what about|kuchh?|dikhao|"
+                r"make|increase|decrease|double|change|set|remove|swap|replace|review|"
+                r"preview|checkout|place order|track|cancel|where is|remember|forget|disable memory)\b"
+                r"|^(?:कुछ|दिखाओ)(?:\s|$)", s,
+            )
+            # An ordinal/deictic answer by itself cannot silently target
+            # an unrelated displayed dish while the cart question is open.
+            if not new_action or (choice_reference(s) and not re.fullmatch(r"(?:add|order|shared) d\d{4}", s)):
+                if not await self.current_question_cart(line_question):
+                    return result("The cart changed. Review it again.", "clarify")
+                return result("Which cart item should I change? Use its exact name or code.", "clarify")
+            self.discard_question()
+        if not choice_reference(s):
+            self.retire_options()
         if s in (
             "review",
             "preview",
@@ -259,9 +478,6 @@ class Turn:
             "review cart",
         ):
             return {"phase": "review"}
-        if s in ("cart", "view cart", "show cart", "show my cart"):
-            cart = await self.tool("view_cart", **self.scope)
-            return result(f"Your cart totals ₹{cart['total']}.", "cart", cart=cart)
         if re.match(r"^(track|where is|cancel)( my| the)?( last)? order", s):
             oid = self.mem.get("order")
             if not oid:
@@ -285,8 +501,11 @@ class Turn:
                 order=receipt,
             )
         if s.startswith(("remember ", "forget ", "disable memory")):
-            with d.transaction() as db:
-                u = db.get(d.User, self.user.id)
+            def save_preferences(db, actor):
+                u = db.scalar(
+                    select(d.User).where(d.User.id == actor.id).with_for_update()
+                    .execution_options(populate_existing=True)
+                )
                 prefs = {**u.preferences}
                 if s.startswith(("forget", "disable")):
                     prefs = {"enabled": False}
@@ -312,9 +531,10 @@ class Turn:
                             )
                         prefs["cuisine"] = match
                 u.preferences = prefs
-            return result(
-                "Preferences updated. You can change these in your profile.", "memory"
-            )
+                return result(
+                    "Preferences updated. You can change these in your profile.", "memory"
+                )
+            return self.direct_write("preferences", {"command": self.text}, save_preferences)
         if m := re.fullmatch(
             r"(?:set|raise|change)(?: my| the)? (?P<group>group )?"
             r"(?:limit|budget)(?: to)? ₹?(?P<limit>\d{1,6})",
@@ -356,78 +576,86 @@ class Turn:
                 reasons = ", ".join(updated["blockers"])
                 return result(f"Checkout blocked ({reasons}). Remove or replace conflicting items.", "blocked", cart=updated)
             return result("Order restrictions saved. Review your cart before ordering.", "cart", cart=updated)
-        if swap:
-            answer = re.sub(r"^(?:the|my)\s+|\s+please$", "", s)
-            matches = [key for key, names in swap["lines"].items() if answer in names]
-            if matches:
-                if len(matches) != 1:
-                    return result("Please specify a unique cart item.", "clarify")
-                self.swap_answer = (swap, matches[0])
-                return {"phase": "discover"}
-            if re.fullmatch(r"d\d{4}", s):
-                return result("That wasn't one of the swap choices.", "clarify")
-        if self.quantity_followup and re.fullmatch(r"d\d{4}", s):
-            # A bare code in a line clarification names that line; it is not add.
-            return {"phase": "discover"}
-        if re.fullmatch(r"(?:add |shared )?d\d{4}", s) or s in (
-            "add it",
-            "add one",
-            "first one",
-            "second one",
-            "third one",
-            "add the first one",
-            "add the second one",
-        ):
+        if choice := choice_reference(s):
+            if (
+                choice.dish_id and re.fullmatch(r"d\d{4}(?: please)?", s)
+                and choice.dish_id not in self.mem.get("options", [])
+                and (self.mem.get("require_explicit_dish")
+                     or choice.dish_id in self.mem.get("retired_dish_ids", []))
+            ):
+                return result("That earlier choice is no longer active. Say add plus the exact dish code to add it.", "clarify")
+            if choice.dish_id and re.match(r"^(?:add|order|shared)\s+d\d{4}", s):
+                self.mem.pop("require_explicit_dish", None)
             return {"phase": "choice"}
         return {"phase": "discover"}
 
     async def approval(self, state):
-        pending = self.mem.pop("pending", {})
-        if self.s in NO:
-            self.mem.pop("continuation", None)
-            return result(
-                "Okay. I haven’t placed an order. Your cart is still here.", "declined"
-            )
+        question = self.question
         if clarification := self.restriction_clarification():
-            self.mem.pop("continuation", None)
+            self.discard_question()
+            self.retire_options()
             return clarification
-        if not pending:
-            continuation = self.mem.pop("continuation", None)
-            if continuation and self.s in YES:
-                return await self.continue_search(continuation)
-            return result(
-                "What would you like me to confirm? Let’s review the cart first.",
-                "clarify",
-            )
-        if pending["kind"] == "budget":
-            return await self.edit(pending["args"])
-        payload = pending["args"]
+        if not question:
+            self.retire_options()
+            return result("What would you like me to confirm? Let’s review the cart first.", "clarify")
+        if isinstance(question, (QuantityQuestion, SwapQuestion)):
+            return result("Which cart item should I change? Use its exact name or code.", "clarify")
+        if isinstance(question, ReadOffer):
+            if self.s not in READ_ACCEPT:
+                self.discard_question()
+                return result("That was only a search offer. Tell me what to look for.", "clarify")
+            if not await self.current_question_cart(question):
+                return result("The cart changed. Review it again.", "clarify")
+            self.discard_question(retire=False, revoke=False)
+            return await self.continue_search(question)
+        allowed = BUDGET_YES if isinstance(question, BudgetQuestion) else YES
+        if self.s not in allowed:
+            self.discard_question()
+            return result("I haven't authorized a budget increase or order. Review the cart and confirm the exact request.", "clarify")
+        if not await self.current_question_cart(question):
+            return result("The cart changed. Review it again.", "clarify")
+        if isinstance(question, (CheckoutFirst, CheckoutSecond)):
+            with d.transaction(False) as db:
+                valid = checkout_capability_current(db, question, chat_scope=self.admission.key)
+            if not valid:
+                self.discard_question()
+                return result("That confirmation is no longer valid. Review this cart again.", "clarify")
+        if isinstance(question, BudgetQuestion):
+            with d.transaction(False) as db:
+                valid = budget_capability_current(db, question, chat_scope=self.admission.key)
+            if not valid:
+                self.discard_question()
+                return result("That budget approval is no longer current. Review this cart again.", "clarify")
+        self.discard_question(retire=False, revoke=False)
+        if isinstance(question, BudgetQuestion):
+            updated = await self.edit(question.args.model_dump(exclude_none=True))
+            self.revoke_question(question.model_dump(mode="json"))
+            return updated
+        payload = {"confirmation_id": question.confirmation_id}
+        if isinstance(question, CheckoutSecond):
+            payload["second_confirmation_id"] = question.second_confirmation_id
         answer = await self.tool("place_order", **payload, request_id=self.request_id)
         if answer.get("second_confirmation_id"):
-            self.mem["pending"] = {
-                "kind": "second",
-                "args": {
-                    **payload,
-                    "second_confirmation_id": answer["second_confirmation_id"],
-                },
-            }
+            self.save_question(CheckoutSecond(
+                actor=question.actor, cart=question.cart, revision=question.revision,
+                expires_at=answer["expires_at"], confirmation_id=question.confirmation_id,
+                second_confirmation_id=answer["second_confirmation_id"], total=answer["total"],
+            ))
             return result(
                 f"This order is over ₹2,000. Confirm once more to place it for ₹{answer['total']}?",
                 "second",
                 total=answer["total"],
             )
         if not answer["ok"]:
+            self.revoke_question(question.model_dump(mode="json"))
             return result(answer["message"], "blocked")
         self.mem.clear()
         self.mem["order"] = answer["order_id"]
-        return result(
-            f"Order placed for ₹{answer['total']}. I’ll show delivery updates here.",
-            "order",
-            order=answer,
-        )
+        return result(f"Order placed for ₹{answer['total']}. I’ll show delivery updates here.", "order", order=answer)
 
     async def review(self, state=None):
-        self.mem.pop("continuation", None)
+        self.discard_question()
+        self.retire_options()
         if clarification := self.restriction_clarification():
             return clarification
         if self.mem.get("rules", {}).get("allergens"):
@@ -439,10 +667,10 @@ class Turn:
         quote = await self.tool("preview_order", **self.scope)
         if not quote["ok"]:
             return result(quote["message"], "blocked")
-        self.mem["pending"] = {
-            "kind": "preview",
-            "args": {"confirmation_id": quote.pop("confirmation_id")},
-        }
+        self.save_question(CheckoutFirst(
+            **{**scope_fields(self.user, quote), "expires_at": quote["expires_at"]},
+            confirmation_id=quote.pop("confirmation_id"), total=quote["total"],
+        ))
         return result(
             f"{quote['restaurant']} · {quote['eta_minutes']} min · {quote['destination'].strip()}. Place this order for ₹{quote['total']}?",
             "preview",
@@ -473,7 +701,7 @@ class Turn:
                 return result("This item conflicts with an allergy.", "blocked")
         data = await self.tool("add_to_cart", **args)
         if data["ok"]:
-            self.mem.pop("continuation", None)
+            self.discard_question()
             if (
                 not data["host"] or not data["items"]
                 or (operation == "remove" and (
@@ -484,11 +712,18 @@ class Turn:
                 return result("I updated the cart.", "cart", cart=data)
             return await self.review()
         if data.get("budget_challenge"):
-            self.mem.pop("continuation", None)
-            self.mem["pending"] = {
-                "kind": "budget",
-                "args": {**args, "budget_approval": data["budget_challenge"]},
-            }
+            self.discard_question()
+            cart = await self.tool("view_cart", **self.scope)
+            if not cart["ok"]:
+                return result(cart["message"], "blocked")
+            edit = CartEdit.model_validate({
+                **args, "budget_approval": data["budget_challenge"],
+                "expected_revision": cart["revision"],
+            })
+            self.save_question(BudgetQuestion(
+                **scope_fields(self.user, cart), args=edit,
+                total=data["proposed_total"], limit=data["limit"],
+            ))
             return result(
                 f"That would cost ₹{data['proposed_total']}, above ₹{data['limit']}. Raise the limit for this order only?",
                 "budget",
@@ -500,91 +735,114 @@ class Turn:
                     f"That would cost ₹{data.get('proposed_total', 'more')}. I kept your cart unchanged.",
                     "blocked",
                 )
+            cart = await self.tool("view_cart", **self.scope)
+            if not cart["ok"]:
+                return result(cart["message"], "blocked")
+            available = max(0, min(limit, cart["budget"]) - cart["total"])
             last = self.mem.get("last_search", {})
-            self.mem["continuation"] = {
-                "kind": "search",
-                "limit": limit,
-                "query": last.get("query", ""),
-                "cuisine": last.get("cuisine", ""),
-                "restaurant": last.get("restaurant", ""),
-                "min_spice": last.get("min_spice"),
-                "max_spice": last.get("max_spice"),
-            }
+            self.save_question(ReadOffer(
+                **scope_fields(self.user, cart), purpose="additional", limit=limit, available=available,
+                quantity=1, allow_other_dish=True, query=last.get("query", ""),
+                cuisine=last.get("cuisine", ""), restaurant=cart["restaurant"] or last.get("restaurant", ""),
+                min_spice=last.get("min_spice"), max_spice=last.get("max_spice"),
+            ))
             return result(
-                f"That would cost ₹{data['proposed_total']}. I kept your cart unchanged. Should I find something within ₹{limit}?",
+                f"That would cost ₹{data['proposed_total']}, above the ₹{limit} limit. I kept your cart unchanged. "
+                f"₹{available} remains for an additional item. Should I look within that amount?",
                 "blocked",
             )
         return result(data["message"], "blocked")
 
     async def choice(self, state):
-        s = self.s
-        explicit = re.search(r"d\d{4}", s)
-        if explicit:
-            did = explicit[0].upper()
+        # Use 2A's typed, user-grounded reference grammar; token validation
+        # from 3A narrows the exact result-set authority, never replaces it.
+        choice = choice_reference(self.s)
+        if choice is None:
+            return result("Which dish would you like?", "clarify")
+        selected = self.admission.selection
+        shown = self.mem.get("result_set") or {}
+        options = shown.get("options", [])
+        if choice.dish_id:
+            did = choice.dish_id
+            if did not in d.DISH:
+                return result("I couldn't find that menu item. Please check its code.", "clarify")
+            from_result = bool(selected["result_set_id"]) if selected else did in options
         else:
-            idx = 1 if "second" in s else 2 if "third" in s else 0
-            if len(self.mem.get("options", [])) <= idx:
+            idx = choice.index
+            if idx is None or not options or idx >= len(options) or (choice.requires_two and len(options) != 2):
                 return result("Which dish would you like?", "clarify")
-            did = self.mem["options"][idx]
+            did, from_result = options[idx], True
+        if from_result and (
+            shown.get("generation") != self.admission.generation
+            or shown.get("expires", 0) <= d.now()
+            or did not in options
+        ):
+            return result("These options have expired. Ask for fresh suggestions.", "clarify")
         rules = self.mem.get("rules", {})
-        frame = BrowseFrame.load(self.mem.get("browse_context"))
-        spend = frame.spend if frame else self.mem.get("options_spend")
+        spend = shown.get("spend") if from_result else None
         if spend is not None:
-            # Choosing a dish converts the active browse limit into a cart
-            # constraint. Commerce still combines it with stored cart rules.
             rules = combine(rules, {"max_total": spend})
             self.mem["rules"] = rules
         args = {
             **self.scope,
             "dish_id": did,
-            "quantity": self.mem.get("quantity", 1),
+            "quantity": shown.get("quantity", 1) if from_result else 1,
             "constraints": rules if self.mem.get("host") else None,
-            "shared": s.startswith("shared "),
+            "shared": choice.shared,
         }
-        if not explicit and self.mem.get("options_revision") is not None:
-            args["expected_revision"] = self.mem["options_revision"]
+        if from_result:
+            args["expected_revision"] = shown["cart_revision"]
+        # Single presentation: retain 2B retired bare-ID safety, and retire
+        # the visible result token together with the actual option IDs.
+        self.retire_options()
         return await self.edit(args)
 
     async def continue_search(self, request):
         rules = self.mem.get("rules", {})
-        limit = request.get("limit")
-        if limit is not None:
-            rules = combine(rules, {"max_total": limit})
-            self.mem["rules"] = rules
-        # A no-match browse continuation must use the same effective filters,
-        # even though the browse cap is not a persisted order restriction.
-        browse_spend = request.get("browse_spend")
+        additional = request.purpose == "additional"
+        # Available remaining money is a price filter, never a new hard
+        # whole-basket limit. Choosing an addition retains the original cap.
+        browse_spend = request.limit if additional else request.browse_spend
         rules = combine(rules, {"max_total": browse_spend})
-        effective_cap = rules.get("max_total")
-        quantity = self.mem.get("last_search", {}).get("quantity", 1)
+        whole_cap = rules.get("max_total")
+        effective_cap = request.available if additional else whole_cap
+        quantity = request.quantity
         filters = {
-            "query": request.get("query", ""),
-            "cuisine": request.get("cuisine") or None,
+            "query": request.query,
+            "cuisine": request.cuisine or None,
             "query_scope": "dish",
             "diet": rules.get("diet"),
             "allergens": rules.get("allergens"),
             "max_eta": rules.get("max_eta"),
             "max_price": effective_cap,
-            "min_spice": request.get("min_spice"),
-            "max_spice": request.get("max_spice"),
+            "min_spice": request.min_spice,
+            "max_spice": request.max_spice,
         }
         cart = await self.tool("view_cart", **self.scope)
         if not cart["ok"]:
             return result(cart["message"], "blocked")
+        if (cart["cart_id"], cart["revision"]) != (request.cart, request.revision):
+            return result("The cart changed. Review it again.", "clarify")
         self.mem["host"] = cart["host"]
+        filters.update(cart_id=cart["cart_id"], expected_revision=cart["revision"], quantity=quantity)
+        if additional:
+            effective_cap = min(request.available, max(0, cart["budget"] - cart["total"]))
+            filters["max_price"] = effective_cap
 
         async def gather(query):
-            if request.get("restaurant"):
+            if request.restaurant:
                 restaurants = [
                     r for r in d.REST.values()
-                    if r["name"].casefold() == request["restaurant"].casefold()
+                    if r["name"].casefold() == request.restaurant.casefold()
                 ]
             else:
                 found = await self.tool(
                     "search_restaurants",
                     **{**filters, "query": query},
                 )
-                restaurants = found.get("restaurants", [])
+                if not found["ok"]:
+                    raise d.Problem(found["code"], found["message"])
+                restaurants = found["restaurants"]
             rows = []
             seen = set()
             for r in restaurants[:4]:
@@ -593,7 +851,9 @@ class Turn:
                     restaurant_id=r["id"],
                     **{**filters, "query": query},
                 )
-                if not menu["ok"] or not menu["restaurant"]["is_open"]:
+                if not menu["ok"]:
+                    raise d.Problem(menu["code"], menu["message"])
+                if not menu["restaurant"]["is_open"]:
                     continue
                 for dish in menu["dishes"]:
                     if effective_cap is not None and dish["price"] * quantity > effective_cap:
@@ -612,21 +872,26 @@ class Turn:
                     break
             return rows[:3]
 
-        rows = await gather(filters["query"])
         query = filters["query"]
-        # A different dish is allowed only in response to an explicit offer
-        # accepted by the customer. A failed refinement must keep its topic.
-        if not rows and query and (limit is not None or request.get("allow_other_dish")):
-            query = ""
+        try:
             rows = await gather(query)
+            # A different dish is allowed only in response to an explicit offer
+            # accepted by the customer. A failed refinement must keep its topic.
+            if not rows and query and request.allow_other_dish:
+                query = ""
+                rows = await gather(query)
+        except d.Problem as problem:
+            for key in ("options", "options_revision", "options_spend"):
+                self.mem.pop(key, None)
+            return result(str(problem), "blocked")
         previous = self.mem.get("last_search", {})
         frame = BrowseFrame(
             query=query,
-            cuisine=request.get("cuisine") or "",
-            restaurant=request.get("restaurant") or "",
+            cuisine=request.cuisine or "",
+            restaurant=request.restaurant or "",
             quantity=quantity,
-            spend=browse_spend if limit is None else effective_cap,
-            spice="spicy" if request.get("min_spice") else "mild" if request.get("max_spice") is not None else "any",
+            spend=whole_cap,
+            spice="spicy" if request.min_spice else "mild" if request.max_spice is not None else "any",
             language=previous.get("language", "en"),
             lowest_total=min((dish["price"] * quantity for dish in rows), default=None),
         )
@@ -636,11 +901,18 @@ class Turn:
             self.mem.pop("options", None)
             self.mem.pop("options_revision", None)
             self.mem.pop("options_spend", None)
-            return result(
-                "I still couldn’t find a matching option in your city under these restrictions. Would you like to change a filter?",
-                "no_match",
+            message = (
+                f"No additional item fits within the remaining ₹{effective_cap}. Your cart and limit are unchanged."
+                if additional
+                else "I still couldn’t find a matching option in your city under these restrictions. Would you like to change a filter?"
             )
-        sky = await weather(self.user.profile["city"])
+            return result(message, "no_match")
+        sky = await weather(d.REST[rows[0]["restaurant_id"]]["city"])
+        latest = await self.tool("view_cart", **self.scope)
+        if not latest["ok"] or latest["closed"] or latest["revision"] != cart["revision"]:
+            for key in ("options", "options_revision", "options_spend"):
+                self.mem.pop(key, None)
+            return result(latest.get("message") or "The cart changed. Review it again.", "blocked")
         for entry in rows:
             entry["why"] = []
         self.mem.update(
@@ -654,23 +926,41 @@ class Turn:
             if self.mem.get("last_search", {}).get("language") == "hi"
             else "Here’s what I found. Which would you like?"
         )
+        if additional:
+            msg = f"These are possible additions within the remaining ₹{effective_cap}. Which would you like?"
         return result(msg, "options", options=rows, weather=sky)
 
     async def discover(self, state):
-        self.mem.pop("options", None)
-        self.mem.pop("options_revision", None)
-        self.mem.pop("options_spend", None)
+        self.retire_options()
         frame = BrowseFrame.load(self.mem.pop("browse_context", None))
         if requested_action(self.s) != "remove" and (clarification := self.restriction_clarification()):
             return clarification
-        source = self.swap_answer[0]["text"] if self.swap_answer else self.text
+        source = self.swap_answer[0].text if self.swap_answer else self.text
+        # Natural-language discovery/selection is currently private by default.
+        # Do not promise a shared-compatible recommendation then lose sharing
+        # scope on a refinement or a later "add it"; the explicit group menu
+        # toggle and exact shared dish ID already have a typed shared flag.
+        if (
+            self.cart_id
+            and requested_action(source) != "remove"
+            and group_browse_scope(source) == "shared_or_uncertain"
+        ):
+            scoped = await self.tool("view_cart", **self.scope)
+            if not scoped["ok"]:
+                return result(scoped["message"], "blocked")
+            if scoped["group"]:
+                return result(
+                    "For shared dishes, open Group order, enable 'Use Add buttons for shared dishes', "
+                    "then Explore menus to see options filtered for the whole group.",
+                    "clarify",
+                )
         followup = None if self.swap_answer or self.quantity_followup else refinement_kind(source)
         try:
             if self.swap_answer:
-                ai = Intent.model_validate(self.swap_answer[0]["intent"])
+                ai = self.swap_answer[0].intent.model_copy(deep=True)
             else:
                 ai = Intent()
-                if self.live:
+                if self.live and not self.quantity_followup:
                     kwargs = {"user_id": None if self.evaluation else self.user.id}
                     if followup and frame:
                         kwargs["browse_context"] = frame.model_dump(exclude={"lowest_total"})
@@ -713,12 +1003,61 @@ class Turn:
                                 ai.spend = frame.spend
                             if ai.spice == "any" and "any spice" not in self.s:
                                 ai.spice = frame.spice
-            if ai.mode == "order" and ai.restaurant and not explicit_restaurant_choice(self.text, ai.query):
-                # A restaurant-only request is really a browse, so its cap
-                # must not become a persistent cart rule.
+            # Only user-grounded, typed parameters may trigger a cart write.
+            # Keep semantic inference for discovery, never for authorization.
+            editing = quantity_operation(source)
+            target_order = None
+            allowed_dishes = None
+            category_browse = False
+            if negative_action(source) and not re.search(r"\b(?:show|find|suggest|list|options)\b", source.casefold()):
+                return result("Okay, I won't change your cart. What would you like instead?", "clarify")
+            if quantity_like(source) and editing is None and requested_action(source) == "quantity":
+                return result("Please specify the item and a whole quantity to change.", "clarify")
+            if ai.mode in ("order", "quantity", "swap", "remove") or editing or self.quantity_followup:
+                # A deterministic interpretation preserves explicit restrictions
+                # while discarding model-invented quantities, limits and targets.
+                ai = parse(source, Intent())
+            if ai.mode == "search" and (not followup or not frame):
+                # Quantities and prices are later consumed by explicit
+                # selection. Never let a model-created quantity/cap turn a
+                # read-only recommendation into a different basket.
+                literal = parse(source, Intent())
+                ai.quantity = literal.quantity
+                if literal.spend is not None:
+                    ai.spend = literal.spend
+                elif frame and (ai.query, ai.cuisine, ai.restaurant) == (
+                    frame.query, frame.cuisine, frame.restaurant
+                ):
+                    ai.spend = frame.spend
+                else:
+                    ai.spend = None
+            if ai.mode == "order":
+                category_browse = category_only_order(source, ai.cuisine)
+            if ai.mode == "order" and (
+                restaurant_only_order(source, ai.restaurant) or category_browse
+            ):
                 ai.mode = "search"
                 ai.query = ""
+                ai.spend = order_spend(source)
+            elif ai.mode == "order":
+                target_order = ground_order(source, d.DISH, d.REST)
+                ai.query = target_order.query
+                ai.restaurant = target_order.restaurant
+                ai.quantity = target_order.quantity
+                ai.spend = target_order.spend
+                allowed_dishes = target_order.dish_ids if not target_order.ranked else None
+                # Rank only variants that match the explicit item; filters
+                # inferred from words in a dish/venue must not erase it.
+            elif ai.mode == "swap":
+                ai.query, allowed_dishes = ground_replacement(source, d.DISH)
+                ai.spend = order_spend(source)
+            elif ai.mode == "quantity":
+                if editing is None and not self.quantity_followup:
+                    return result("Please specify the item and a whole quantity to change.", "clarify")
+                ai.spend = order_spend(source)
             avoid = normalize(ai.allergens)
+        except GroundingError as exc:
+            return result(str(exc), "clarify")
         except ValueError:
             return result(
                 "Please clarify the quantity or allergen before I change your cart.",
@@ -729,8 +1068,6 @@ class Turn:
         # selects or orders. Explicit order-wide restrictions and safety
         # constraints remain monotonic, including across new browse topics.
         action_cap = ai.spend
-        if action_cap is None and frame:
-            action_cap = frame.spend
         persistent = combine(
             self.mem.get("rules", {}),
             {
@@ -763,7 +1100,7 @@ class Turn:
                 "language": ai.language,
             }
         self.mem["last_search"] = search
-        self.reply_search = ai.mode == "search" and not avoid
+        self.reply_search = ai.mode == "search" and not avoid and not category_browse
         if ai.mode == "clarify" and (
             ai.clarify_message or not self.quantity_followup
         ):
@@ -784,27 +1121,23 @@ class Turn:
             name = norm(target)
             return [
                 item for item in cart["items"]
-                if name and name in (norm(item["name"]), norm(item["dish_id"]))
+                if name and line_matches_target(item, target)
             ]
 
         target = cart_edit_target(source, ai.mode)
-        double = bool(re.search(r"\bdouble it\b", self.s))
-        if self.quantity_followup and target is None:
-            answer = re.sub(r"^(?:the|my)\s+", "", self.s)
-            answer = re.sub(r"\s+please$", "", answer)
-            if line_matches(answer):
-                if self.quantity_followup["revision"] != cart["revision"]:
-                    return result("The cart changed. Review it again.", "clarify")
-                ai.mode = "quantity"
-                ai.quantity = self.quantity_followup["quantity"]
-                double = self.quantity_followup.get("double", False)
-                target = answer
-                self.mem["last_search"] = {**previous, "quantity": ai.quantity}
-            elif not re.match(
-                r"^(?:order|add|get me|i want|show|find|search|suggest|something)\b",
-                self.s,
-            ):
-                return result("Which cart item? Use its exact name.", "clarify")
+        double = editing is not None and editing.operation == Operation.MULTIPLY
+        increment = editing is not None and editing.operation == Operation.INCREMENT
+        if self.quantity_followup:
+            pending = self.quantity_followup
+            if (pending.cart, pending.revision) != (cart["cart_id"], cart["revision"]):
+                self.retire_dishes([item.dish_id for item in pending.lines])
+                return result("The cart changed. Review it again.", "clarify")
+            ai.mode = "quantity"
+            ai.quantity = pending.quantity
+            double = pending.operation == Operation.MULTIPLY
+            increment = pending.operation == Operation.INCREMENT
+            target = ""
+            self.mem["last_search"] = {**previous, "quantity": ai.quantity}
         if ai.mode == "clarify":
             return result(
                 ai.clarify_message or "What cuisine or dish are you in the mood for?",
@@ -815,14 +1148,18 @@ class Turn:
                 return result("Which item should I change, and how?", "clarify")
             if self.swap_answer:
                 pending, line_id = self.swap_answer
-                if (pending["cart"], pending["revision"]) != (cart["cart_id"], cart["revision"]):
+                if (pending.cart, pending.revision) != (cart["cart_id"], cart["revision"]):
                     return result("The cart changed. Review it again.", "clarify")
                 selected = [item for item in lines if item["line_id"] == line_id]
+            elif self.quantity_followup:
+                selected = [item for item in lines if item["line_id"] == self.quantity_line_id]
             elif target:
                 selected = line_matches(target)
                 if ai.mode == "swap":
                     selected = [item for item in selected if item["mine"]]
-                    if not selected and (phrase := norm(target)):
+                    if not selected and (phrase := norm(target)) in {
+                        "dosa", "idli", "biryani", "paneer", "paratha", "chicken", "salad"
+                    }:
                         selected = [
                             item for item in lines
                             if f" {phrase} " in f" {norm(item['name'])} "
@@ -832,28 +1169,31 @@ class Turn:
             else:
                 selected = lines
             if len(selected) != 1:
-                if ai.mode == "swap" and len(selected) > 1:
-                    self.mem["swap_followup"] = {
-                        "cart": cart["cart_id"], "revision": cart["revision"],
-                        "intent": ai.model_dump(), "text": source,
-                        "lines": {it["line_id"]: [it["name"].casefold(), it["dish_id"].casefold()] for it in selected},
-                    }
+                if len(selected) > 100:
+                    self.mem["require_explicit_dish"] = True
+                    return result("Please name the exact item and change together; I won't guess.", "clarify")
+                if ai.mode == "swap" and 1 < len(selected) <= 100:
+                    self.save_question(SwapQuestion(
+                        **scope_fields(self.user, cart),
+                        intent=ai, text=source, lines=line_options(selected),
+                    ))
                     options = ", ".join(f"{it['name']} ({it['dish_id']})" for it in selected)
                     return result(f"Which item should I swap? {options}", "clarify")
                 if (
                     not target
                     and ai.mode == "quantity"
                     and quantity_request(self.text) is not None
-                    and len(lines) > 1
+                    and 1 < len(lines) <= 100
                 ):
-                    self.mem["quantity_followup"] = {
-                        "quantity": ai.quantity, "revision": cart["revision"],
-                        "double": double,
-                    }
+                    self.save_question(QuantityQuestion(
+                        **scope_fields(self.user, cart), quantity=ai.quantity,
+                        operation=Operation.MULTIPLY if double else Operation.INCREMENT if increment else Operation.SET_TOTAL,
+                        lines=line_options(lines),
+                    ))
                 return result("Which item should I change?", "clarify")
             line = selected[0]
-            if ai.mode == "quantity" and double:
-                ai.quantity = 2 * line["quantity"]
+            if ai.mode == "quantity" and (double or increment):
+                ai.quantity = 2 * line["quantity"] if double else line["quantity"] + ai.quantity
                 if ai.quantity > 100:
                     return result("Maximum quantity is 100.", "blocked")
                 self.mem["last_search"]["quantity"] = ai.quantity
@@ -868,6 +1208,26 @@ class Turn:
                         "constraints": rules if cart["host"] else None,
                     }
                 )
+        if target_order and target_order.operation in (Operation.INCREMENT, Operation.SET_TOTAL):
+            selected = [item for item in lines if item["dish_id"] in target_order.dish_ids]
+            if len(selected) > 1 or (target_order.operation == Operation.INCREMENT and not selected):
+                return result("Which existing item should I change? Use its exact name or code.", "clarify")
+            if selected:
+                line = selected[0]
+                final = QuantityOperation(target_order.operation, "", target_order.quantity).final_quantity(line["quantity"])
+                if not 1 <= final <= 100:
+                    return result("Maximum quantity is 100.", "blocked")
+                self.mem["last_search"]["quantity"] = final
+                return await self.edit({
+                    **self.scope,
+                    "operation": "set",
+                    "line_id": line["line_id"],
+                    "quantity": final,
+                    "expected_revision": cart["revision"],
+                    "constraints": rules if cart["host"] else None,
+                })
+            # A supported ADD followed by SET_TOTAL contains one final
+            # quantity; when the item isn't present one ADD is the full edit.
         filters = {
             "query": ai.query,
             "cuisine": ai.cuisine or None,
@@ -878,12 +1238,16 @@ class Turn:
             "max_price": rules.get("max_total"),
             "min_spice": 4 if ai.spice == "spicy" else None,
             "max_spice": 2 if ai.spice == "mild" else None,
+            "cart_id": cart["cart_id"],
+            "expected_revision": cart["revision"],
+            "quantity": ai.quantity,
         }
         restaurants = []
         target_id = None
         if ai.mode == "swap":
             old = d.DISH[line["dish_id"]]
             ai.quantity = line["quantity"]
+            filters.update(quantity=ai.quantity, shared=line["shared"])
             if "less spicy" in source.casefold():
                 if old["spice_level"] <= 0:
                     return result("No milder swap available. Your item is unchanged.", "no_match")
@@ -905,11 +1269,6 @@ class Turn:
                         f"I couldn’t find a restaurant named {ai.restaurant}. Could you check the name or tell me a dish?",
                         "clarify",
                     )
-                if not target["is_open"]:
-                    return result(
-                        f"{target['name']} is closed right now. Should I look for another option?",
-                        "blocked",
-                    )
                 target_id = target["id"]
                 restaurants = [{"id": target_id}]
             else:
@@ -917,6 +1276,8 @@ class Turn:
                     "search_restaurants",
                     **filters,
                 )
+                if not found["ok"]:
+                    return result(found["message"], "blocked")
                 restaurants = found["restaurants"]
         fav = set()
         if self.user.preferences.get("enabled", True):
@@ -938,7 +1299,8 @@ class Turn:
                 "I don’t have a previous favourite yet. What should we try?", "clarify"
             )
         hour = datetime.now(timezone(timedelta(hours=5.5))).hour
-        sky = await weather(self.user.profile["city"])
+        sky = None
+        sky_loaded = False
         choices = []
         restaurants.sort(
             key=lambda r: (
@@ -953,9 +1315,21 @@ class Turn:
                 restaurant_id=r["id"],
                 **filters,
             )
-            if not menu["ok"] or not menu["restaurant"]["is_open"]:
+            if not menu["ok"]:
+                return result(menu["message"], "blocked")
+            if not menu["restaurant"]["is_open"]:
+                if target_id:
+                    return result(
+                        f"{menu['restaurant']['name']} is closed right now. Should I look for another option?",
+                        "blocked",
+                    )
                 continue
+            if not sky_loaded:
+                sky = await weather(menu["restaurant"]["city"])
+                sky_loaded = True
             for dish in menu["dishes"]:
+                if allowed_dishes is not None and dish["id"] not in allowed_dishes:
+                    continue
                 if ai.mode == "swap":
                     if dish["id"] == line["dish_id"]:
                         continue
@@ -988,17 +1362,13 @@ class Turn:
             self.mem.pop("options_revision", None)
             if is_search:
                 self.mem["browse_context"] = BrowseFrame.from_intent(ai).model_dump()
-            self.mem["continuation"] = {
-                "kind": "search",
-                "limit": None,
-                "browse_spend": ai.spend if is_search else rules.get("max_total"),
-                "allow_other_dish": not bool(followup and frame),
-                "query": ai.query,
-                "cuisine": ai.cuisine,
-                "restaurant": ai.restaurant,
-                "min_spice": search.get("min_spice"),
-                "max_spice": search.get("max_spice"),
-            }
+            self.save_question(ReadOffer(
+                **scope_fields(self.user, cart), purpose="browse", quantity=ai.quantity,
+                browse_spend=ai.spend if is_search else rules.get("max_total"),
+                allow_other_dish=not bool(followup and frame), query=ai.query,
+                cuisine=ai.cuisine, restaurant=ai.restaurant,
+                min_spice=search.get("min_spice"), max_spice=search.get("max_spice"),
+            ))
             return result(
                 "I couldn’t find a matching option in your city under these restrictions. "
                 + ("Would you like to change a filter?" if followup and frame else "Would you like another dish?"),
@@ -1012,13 +1382,19 @@ class Turn:
                 selected.append(x)
             if len(selected) == 3:
                 break
-        self.mem.update(
-            options=[x["id"] for x in selected],
-            quantity=ai.quantity,
-            options_revision=cart["revision"],
-            options_spend=ai.spend if is_search else None,
-        )
+        latest = await self.tool("view_cart", **self.scope)
+        if not latest["ok"] or latest["closed"] or latest["revision"] != cart["revision"]:
+            return result(latest.get("message") or "The cart changed. Review it again.", "blocked")
         if is_search:
+            # Only rows actually presented to the user can authorize an
+            # ordinal/deictic selection. An order preview hides other ranked
+            # candidates and must not make those selectable on a later turn.
+            self.mem.update(
+                options=[x["id"] for x in selected],
+                quantity=ai.quantity,
+                options_revision=cart["revision"],
+                options_spend=ai.spend,
+            )
             self.mem["browse_context"] = BrowseFrame.from_intent(ai, selected).model_dump()
         pick = selected[0]
         if ai.mode in ("order", "swap"):
@@ -1061,6 +1437,7 @@ class Turn:
             # ends the browse context. Existing exact option and approval
             # routing remains independently guarded.
             self.mem.pop("browse_context", None)
+        declaration = food_declaration(self.text)
         if (
             replies.enabled()
             and self.live
@@ -1069,7 +1446,7 @@ class Turn:
             and self.reply_search
             and not self.quantity_followup
             and not self.mem.get("unverified_restrictions")
-            and not any(declared_food_restrictions(self.text))
+            and not (declaration.allergens or declaration.unknown or declaration.diet or declaration.clarify)
         ):
             language = replies.reply_language(
                 self.text, self.mem.get("last_search", {}).get("language"),
@@ -1083,6 +1460,25 @@ class Turn:
                 )
                 if remember:
                     self.mem["reply_context"] = next_context
+        if answer["kind"] == "options" and answer.get("options"):
+            # The result set is an immutable server-side selection reference,
+            # not a checkout authorization or an LLM-generated capability.
+            frame = BrowseFrame.load(self.mem.get("browse_context"))
+            shown = {
+                "id": d.uid(),
+                "options": [dish["id"] for dish in answer["options"]],
+                "generation": self.admission.generation,
+                "origin_revision": self.admission.revision,
+                "cart_revision": self.mem["options_revision"],
+                "quantity": self.mem.get("quantity", 1),
+                "spend": self.mem.get("options_spend"),
+                "frame": frame.model_dump() if frame else {},
+                "expires": d.now() + 300,
+            }
+            self.mem["result_set"] = shown
+            answer["result_set"] = {k: shown[k] for k in ("id", "expires", "cart_revision")}
+        else:
+            self.retire_options()
         return {**answer, "trace": self.trace, "usage": self.usage}
 
 
@@ -1097,28 +1493,28 @@ async def conversation(
     notify=None,
     live=False,
     evaluation=False,
+    admission=None,
+    view_id=None,
+    selection=None,
 ):
-    key = d.digest(user.id + "|" + str(cart_id))
-    with d.transaction() as db:
-        db.scalar(select(d.User).where(d.User.id == user.id).with_for_update())
-        chat = db.get(d.Chat, key)
-        if not chat:
-            chat = d.Chat(id=key, owner=user.id, state={}, busy=0, revision=0)
-            db.add(chat)
-        if chat.last_id == request_id:
-            return chat.reply
-        if chat.busy > d.now():
-            raise d.Problem("BUSY", "Finish the previous message first.")
-        chat.busy = d.now() + 90
-        chat.revision += 1
-        revision = chat.revision
-        memory = dict(chat.state)
-    reply = None
+    if admission is None:
+        admission = replay.reserve(raw, user, text, request_id, cart_id, view_id, selection)
+    if isinstance(admission, d.Problem):
+        raise admission
+    if isinstance(admission, dict):
+        return admission
+    # Alias the personal cart exactly as the original agent expects, but the
+    # ledger, generation and server-side fence use its canonical identifier.
+    cart_id = None if admission.cart == user.id else admission.cart
+    memory = admission.memory
     try:
         async with (
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app) if app else None,
-                headers={"Authorization": "Bearer " + raw},
+                headers={
+                    "Authorization": "Bearer " + raw,
+                    replay.HEADER: admission.lease,
+                },
                 timeout=25,
             ) as http,
             streamable_http_client(base + "/mcp", http_client=http) as (
@@ -1139,21 +1535,32 @@ async def conversation(
                 notify,
                 live,
                 evaluation,
+                raw=raw,
+                admission=admission,
             )
             reply = await turn.run()
-        return reply
-    finally:
-        with d.transaction() as db:
-            chat = db.scalar(select(d.Chat).where(d.Chat.id == key).with_for_update())
-            if revision == chat.revision:
-                chat.busy = 0
-                if reply:
-                    chat.state = memory
-                    chat.last_id = request_id
-                    chat.reply = reply
+    except BaseException as exc:
+        # CancelledError intentionally included. A hard process death is
+        # recovered from the durable reservation/receipts at lease expiry.
+        settled = replay.complete(admission, memory, None, raw)
+        if not settled and isinstance(exc, Exception):
+            # The SDK may wrap a domain error in an ExceptionGroup. The
+            # durable fence, rather than the wrapper's shape, determines
+            # whether this is a superseded request or ordinary recovery.
+            raise d.Problem("CHAT_STALE", "This chat request is no longer active. Review current state.") from exc
+        raise
+    if not replay.complete(admission, memory, reply, raw):
+        raise d.Problem("CHAT_STALE", "This chat request is no longer active. Review current state.")
+    return reply
 
 
-async def stream(app, raw, user, text, request_id, cart_id):
+async def emit_text(reply, queue):
+    for word in reply["text"].split(" "):
+        await queue.put({"delta": word + " "})
+        await asyncio.sleep(0.018)
+
+
+async def stream(app, raw, user, text, request_id, cart_id, admission=None, view_id=None, selection=None):
     queue = asyncio.Queue()
 
     async def produce():
@@ -1166,11 +1573,11 @@ async def stream(app, raw, user, text, request_id, cart_id):
                 cart_id,
                 app=app,
                 notify=queue.put,
+                admission=admission, view_id=view_id, selection=selection,
                 live=bool(os.getenv("GENIE_MODEL") or os.getenv("DEEPSEEK_API_KEY")),
             )
-            for word in reply["text"].split(" "):
-                await queue.put({"delta": word + " "})
-                await asyncio.sleep(0.018)
+            replay.delivery(raw, user, request_id, cart_id, view_id)
+            await emit_text(reply, queue)
             await queue.put({"done": reply})
         except Exception as e:
             log.exception("Chat request failed")
@@ -1178,7 +1585,8 @@ async def stream(app, raw, user, text, request_id, cart_id):
                 {
                     "error": str(e)
                     if isinstance(e, d.Problem)
-                    else "I couldn’t finish. Check your cart before retrying."
+                    else "I couldn’t finish. Check your cart before retrying.",
+                    "code": e.body["code"] if isinstance(e, d.Problem) else "CHAT_RECOVERY_REQUIRED",
                 }
             )
         finally:
@@ -1187,7 +1595,22 @@ async def stream(app, raw, user, text, request_id, cart_id):
     task = asyncio.create_task(produce())
     try:
         while (entry := await queue.get()) is not None:
+            if "done" in entry:
+                # Graph completion can precede animated text by several
+                # seconds. Do not send old cards after a newer reset/turn.
+                try:
+                    entry.update(replay.delivery(raw, user, request_id, cart_id, view_id))
+                except d.Problem as problem:
+                    entry = {"error": str(problem), "code": problem.body["code"]}
             yield json.dumps(entry) + "\n"
     finally:
         if not task.done():
             task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            if isinstance(admission, replay.Admission):
+                # If the stream was cancelled before produce entered
+                # conversation(), clear only that exact reservation.
+                replay.complete(admission, admission.memory, None, raw)

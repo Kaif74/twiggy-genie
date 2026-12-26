@@ -204,8 +204,13 @@ async def test_budget_challenge_is_one_order_and_fixed_chat_cap_survives_edit():
         assert stored.rules["max_total"] == 500
         assert order_count(capped_id) == 0
         offered = await turn(capped, capped_id, "yes")
-        assert offered["kind"] == "options" and offered["options"]
-        assert all(dish["price"] * 2 <= 500 for dish in offered["options"])
+        # The original basket already costs ₹343. The old recommendation
+        # used the entire ₹500 as a new allowance, not the ₹157 remainder,
+        # and could suggest another restaurant. The pinned restaurant has
+        # no additional dish at ₹157 or less; report no match truthfully.
+        assert offered["kind"] == "no_match" and "157" in offered["text"]
+        assert quantities(capped) == (343, {"D0001": 1})
+        assert cart_for(capped_id).rules["max_total"] == 500
         assert order_count(capped_id) == 0
 
 
@@ -291,7 +296,7 @@ async def test_group_guest_cannot_write_policy_or_bypass_host_constraints():
     async with app_mod.app.router.lifespan_context(app_mod.app):
         allergy_block = await turn(guest, guest_id, "add D0010", cart_id=group_id)
         assert allergy_block["kind"] == "blocked"
-        assert allergy_block["text"] == "This item conflicts with an allergy."
+        assert allergy_block["text"] == "This item conflicts with an allergy or ingredient restriction."
         allowed = await turn(guest, guest_id, "add D0005", cart_id=group_id)
         assert allowed["kind"] == "cart"
         policy_write = await turn(guest, guest_id, "set limit 50", cart_id=group_id)

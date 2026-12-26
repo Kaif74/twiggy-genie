@@ -4,6 +4,7 @@ import json
 import os
 import re
 import threading
+import unicodedata
 from pathlib import Path
 from typing import Literal
 
@@ -11,8 +12,10 @@ import httpx
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
+from .cart_actions import negative_action, quantity_like, quantity_operation
 from .catalog import Diet, normalize
 from .db import REST, ROOT
+from .food_declarations import declarations
 from .quota import QuotaExceeded, reserve_chat_request
 
 DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
@@ -345,8 +348,8 @@ ALLERGEN_PATTERNS = [
 ]
 AVOID_CUE = re.compile(
     r"\b(?:without|avoid(?:ing)?|exclude(?:ing)?|no|allerg(?:y|ic)(?:\s+to)?"
-    r"|free\s+(?:of|from)|intolerant\s+to"
-    r"|(?:can['’]t|cannot|can\s+not|do\s+not|don['’]t|must\s+not|mustn['’]t)"
+    r"|free\s+(?:of|from)|intolerant\s+to|stay\s+away\s+from|steer\s+clear\s+of"
+    r"|(?:can['’]t|cannot|can\s+not|do\s+not|don['’]t|must\s+not|mustn['’]t|should\s+not|shouldn['’]t)"
     r"\s+(?:eat|have|consume|tolerate)|unable\s+to\s+(?:eat|have|consume|tolerate))\b"
 )
 ALLERGEN_SUFFIX = re.compile(r"^\s*(?:[- ]?free|allerg\w*|(?:bilkul\s+)?nahi)\b")
@@ -434,24 +437,12 @@ _QUANTITY_PATTERN = r"\d+|" + "|".join(_QUANTITY_WORDS)
 
 
 def quantity_request(text):
-    """Return a deterministic (target, quantity) for explicit named/deictic edits."""
-    subject = text.casefold().strip(" \n.!?,")
-    amount = "(" + _QUANTITY_PATTERN + ")"
-    match = re.fullmatch(r"(?:actually\s+)?make\s+(.+?)\s+(?:to\s+)?" + amount + r"(?:\s+please)?", subject)
-    if not match:
-        match = re.fullmatch(
-            r"(?:actually\s+)?(?:change|set)\s+(?:the\s+)?quantity\s+(?:of\s+)?(.+?)\s+(?:to\s+)?" + amount + r"(?:\s+please)?",
-            subject,
-        )
-    if not match:
-        if re.fullmatch(r"(?:actually\s+)?(?:do kar do|double it)(?:\s+please)?", subject):
-            return "", 2
+    """Return a deterministic target/quantity for supported cart edits."""
+    try:
+        edit = quantity_operation(text)
+    except ValueError:
         return None
-    target = re.sub(r"^(?:the|my)\s+", "", match[1]).strip()
-    if target in {"it", "this", "that", "item", "quantity"}:
-        target = ""
-    qty = int(match[2]) if match[2].isdigit() else _QUANTITY_WORDS[match[2]]
-    return target, qty
+    return (edit.target, edit.amount) if edit else None
 
 
 def cart_edit_target(text, mode):
@@ -589,7 +580,7 @@ def _unknown_restrictions(subject):
         "anything", "any", "would", "could", "can", "not", "no", "avoid",
         "exclude", "allergic", "allergy", "intolerant", "vegetarian", "veg",
         "jain", "spicy", "mild", "within", "budget", "thanks", "thank",
-        "free", "food", "foods", "dish", "dishes", "items",
+        "free", "food", "foods", "dish", "dishes", "items", "though", "anyway", "either",
     }
     for cue in AVOID_CUE.finditer(subject):
         if cue.group() in {"allergic", "allergy"}:
@@ -607,7 +598,12 @@ def _unknown_restrictions(subject):
             words = []
             remainder = False
             for word in re.split(r"[\s_-]+", part):
-                if not word or not word.isalpha() or word in stops:
+                # Devanagari and many other scripts include combining
+                # marks in valid ingredient names. Retain that unsupported
+                # label verbatim rather than silently dropping it.
+                if not word or not all(
+                    ch.isalpha() or unicodedata.category(ch).startswith("M") for ch in word
+                ) or word in stops:
                     remainder = True
                     break
                 if len(words) == 2:
@@ -642,7 +638,7 @@ def _unknown_restrictions(subject):
     return sorted(set(unknown))
 
 
-def declared_food_restrictions(text):
+def _legacy_food_restrictions(text):
     """Deterministic known labels and unsupported explicit exclusions.
 
     Keep list punctuation and ignore the named restaurant, not ingredients.
@@ -676,6 +672,18 @@ def declared_food_restrictions(text):
     )
     subject = re.sub(absence, " ", subject)
     return normalize(_allergen_labels(subject)), _unknown_restrictions(subject)
+
+
+def food_declaration(text):
+    # Strip named restaurants before interpreting ingredient/diet words.
+    _, start, end = _extract_restaurant(text)
+    subject = text if start is None else text[:start] + " " + text[end:]
+    return declarations(subject, _legacy_food_restrictions)
+
+
+def declared_food_restrictions(text):
+    declaration = food_declaration(text)
+    return sorted(declaration.allergens), sorted(declaration.unknown)
 
 
 _DELEGATED_SELECTION = re.compile(
@@ -717,11 +725,11 @@ def requested_action(subject):
     Existing exact choice, approval and review routes are separate.
     """
     subject = subject.casefold().replace("’", "'").strip()
-    if _NEGATED_ACTION.search(subject) or _BROWSE.search(_DELEGATED_SELECTION.sub("", subject)):
+    if negative_action(subject) or _NEGATED_ACTION.search(subject) or _BROWSE.search(_DELEGATED_SELECTION.sub("", subject)):
         return "search"
     if re.search(_COMMAND_PREFIX + r"remove\b", subject):
         return "remove"
-    if quantity_request(subject) is not None or re.search(
+    if quantity_request(subject) is not None or quantity_like(subject) or re.search(
         _COMMAND_PREFIX + r"(?:make it|do kar do|double it|change quantity|change the quantity)\b",
         subject,
     ):
@@ -778,14 +786,10 @@ def parse(text, ai):
     def find(expr):
         return re.search(expr, s)
 
-    if find(r"\b(jain)\b"):
-        ai.diet = "jain"
-    elif find(r"\beggetarian\b"):
-        ai.diet = "eggetarian"
-    elif find(r"\bnon[ -]?veg(?:etarian)?\b|\bnonveg\b"):
-        ai.diet = "nonveg"
-    elif find(r"\b(veg|vegetarian|shakahari)\b") and not find("non[ -]?veg"):
-        ai.diet = "veg"
+    food = food_declaration(text)
+    if food.allergens or food.unknown or food.diet or food.clarify:
+        ai.clarify_message = ""
+    ai.diet = food.browse_diet
     if find("teekha|tikha|spicy|hot food"):
         ai.spice = "spicy"
     if find("mild|less spicy|kam teekha|not spicy|no spicy|not too spicy"):
@@ -829,9 +833,10 @@ def parse(text, ai):
         r"(?:(?:please )?(?:order|add|get me))(?: (?:food|something|anything|a meal))?(?: please)?)[.!? ]*$"
     ):
         ai.mode = "clarify"
-    explicit_avoid, unknown = declared_food_restrictions(text)
-    avoid = set(ai.allergens) | set(explicit_avoid)
-    ai.allergens = sorted(avoid)
+    explicit_avoid, unknown = sorted(food.allergens), sorted(food.unknown)
+    # The provider may infer search terms, but only scoped user words may
+    # create an authoritative food restriction.
+    ai.allergens = explicit_avoid
     if requested_allergens(s).intersection(normalize(explicit_avoid)):
         ai.mode = "clarify"
         ai.clarify_message = "That request conflicts with an allergen to avoid. What would you like without it?"
@@ -935,6 +940,9 @@ def parse(text, ai):
             + ". Supported allergen filters are peanut, tree nut, dairy, gluten, egg, shellfish and soy. "
             "Which of these should I avoid?"
         )
+    elif food.clarify:
+        ai.mode = "clarify"
+        ai.clarify_message = food.clarify
     if not 1 <= ai.quantity <= 100:
         raise ValueError("Choose 1 to 100 items")
     return ai

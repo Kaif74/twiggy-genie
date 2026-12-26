@@ -104,11 +104,15 @@ const fallbackText: Record<string, string> = {
   configuration: "AI isn't configured",
   provider: "DeepSeek request failed. Try again shortly",
 };
+type ResultSet = { id: string; expires: number; cart_revision: number };
+type ChatSelection = { dish_id: string; result_set_id: string | null; shared: boolean };
 type Chat = {
   text: string;
   kind?: string;
   mine?: boolean;
   options?: Dish[];
+  result_set?: ResultSet;
+  turnId?: string;
   cart?: Basket;
   trace?: Trace[];
   order?: Order;
@@ -615,6 +619,25 @@ function App() {
     sending = useRef(false);
   const view = useRef({ user: user?.id, group });
   view.current = { user: user?.id, group };
+  // A mounted view owns its own conversational context. Never persist this
+  // identifier in shared/local storage or restore it into a blank transcript.
+  const chatView = useRef("");
+  if (!chatView.current) chatView.current = crypto.randomUUID();
+  const visibleVersion = useRef({ generation: 0, revision: 0 });
+  const activeTurn = useRef<{ id: string; controller: AbortController } | null>(null);
+  const resetting = useRef(false);
+  function rotateChatView() {
+    const old = activeTurn.current;
+    activeTurn.current = null;
+    old?.controller.abort();
+    chatView.current = crypto.randomUUID();
+    visibleVersion.current = { generation: 0, revision: 0 };
+    sending.current = false;
+    resetting.current = false;
+    B(false);
+    rec.current?.abort?.();
+    window.speechSynthesis?.cancel();
+  }
   const recoveryPending = recovery === "checking" || recovery === "unavailable";
 
   async function readHistory() {
@@ -728,6 +751,7 @@ function App() {
       if (basket.status === "fulfilled") {
         C(basket.value.basket);
         if (basket.value.closed) {
+          rotateChatView();
           G("");
           L("");
           share(false);
@@ -757,6 +781,8 @@ function App() {
     }
   }, [user?.id]);
   function newGroup(id: string) {
+    rotateChatView();
+    ++cartRead.current;
     setGroupNotice("");
     G(id);
     M([]);
@@ -770,8 +796,7 @@ function App() {
     function reloadAccount() {
       setSessionChanging(true);
       try {
-        window.speechSynthesis?.cancel();
-        rec.current?.abort?.();
+        rotateChatView();
       } finally {
         location.reload();
       }
@@ -896,15 +921,21 @@ function App() {
     const id = setTimeout(() => E(""), 5500);
     return () => clearTimeout(id);
   }, [err]);
-  async function send(text = input) {
-    if (!text.trim() || busy || !user || accountTransitioning) return;
-    I("");
+  async function send(text = input, selection?: ChatSelection) {
+    if (!text.trim() || busy || !user || accountTransitioning || resetting.current) return;
     if (
       sending.current ||
       recoveryPending ||
       (recovery === "checked" && text !== "Review cart")
     ) return;
+    I("");
     sending.current = true;
+    const rid = crypto.randomUUID(), scope = chatView.current;
+    const owner = user.id, selectedGroup = group;
+    const controller = new AbortController();
+    activeTurn.current = { id: rid, controller };
+    const current = () => !accountTransitioning && activeTurn.current?.id === rid &&
+      chatView.current === scope && view.current.user === owner && view.current.group === selectedGroup;
     setRecovery(null);
     B(true);
     show("");
@@ -919,50 +950,74 @@ function App() {
           shared ? "Add shared dish" : "Add selected dish",
         ),
       },
-      { text: "", trace: [] },
+      { text: "", trace: [], turnId: rid },
     ]);
-    const last = (fn: (x: Chat) => Chat) =>
-      M((a) => [...a.slice(0, -1), fn(a[a.length - 1])]);
+    const last = (fn: (x: Chat) => Chat) => {
+      if (!current()) return;
+      // queued React updates can run after finally clears activeTurn. Match
+      // the immutable placeholder ID, not the array's latest entry.
+      M((a) => chatView.current === scope && view.current.user === owner && view.current.group === selectedGroup
+        ? a.map((message) => message.turnId === rid ? { ...fn(message), turnId: rid } : message)
+        : a);
+    };
     let receivedDone = false;
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...accountHeaders() },
+        signal: controller.signal,
         body: JSON.stringify({
           text,
-          cart_id: group || null,
-          request_id: crypto.randomUUID(),
+          cart_id: selectedGroup || null,
+          request_id: rid,
+          view_id: scope,
+          ...(selection ? { selection } : {}),
         }),
       });
-      if (res.status === 401 || res.status === 409) {
-        const failure = await res
-          .clone()
-          .json()
-          .catch(() => ({}));
-        if (res.status === 401 || failure.code === "ACCOUNT_CHANGED")
-          invalidateAccount();
+      if (!current()) return;
+      if (!res.ok) {
+        const failure = await res.clone().json().catch(() => ({}));
+        if (!current()) return;
+        if (res.status === 401 || failure.code === "ACCOUNT_CHANGED") invalidateAccount();
+        if (["STALE_SELECTION", "INVALID_SELECTION"].includes(failure.code)) {
+          // Validation failed before a mutation was admitted. Keep the cart
+          // and tell the customer to select from fresh results.
+          receivedDone = true;
+          last(() => ({ text: failure.message || "These options are no longer current. Ask for fresh suggestions.", kind: "blocked" }));
+          return;
+        }
+        throw Error(failure.message || "Message failed. Review your cart before retrying.");
       }
-      if (!res.ok || !res.body)
-        throw Error("Message failed. Review your cart before retrying.");
+      if (!res.body) throw Error("Reply unavailable. Review your cart before retrying.");
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let carry = "";
       while (true) {
         const { value, done } = await reader.read();
-        if (accountTransitioning) {
+        if (!current()) {
           await reader.cancel();
-          throw Error("Your account is changing.");
+          return;
         }
         if (done) break;
         const parts = (carry + value).split("\n");
         carry = parts.pop() || "";
         for (const row of parts) {
           if (!row) continue;
+          if (!current()) return;
           const x = JSON.parse(row);
           if (x.error) throw Error(x.error);
           if (x.tool)
             last((m) => ({ ...m, trace: [...(m.trace || []), x.tool] }));
           if (x.delta) last((m) => ({ ...m, text: m.text + x.delta }));
           if (x.done) {
+            if (x.request_id !== undefined && x.request_id !== rid)
+              throw Error("A newer chat has replaced this reply.");
+            if (typeof x.generation === "number" && typeof x.revision === "number") {
+              const prior = visibleVersion.current;
+              if (x.generation < prior.generation ||
+                  (x.generation === prior.generation && x.revision < prior.revision))
+                throw Error("A newer chat has replaced this reply.");
+              visibleVersion.current = { generation: x.generation, revision: x.revision };
+            }
             receivedDone = true;
             last(() => x.done);
             if (sound && "speechSynthesis" in window) {
@@ -972,18 +1027,23 @@ function App() {
             }
             if (x.done.order) {
               load();
-              if (group) {
-                G("");
-                L("");
-                share(false);
+              if (selectedGroup) {
+                newGroup("");
+                // A completed receipt is useful history, but the personal
+                // cart now has a fresh conversation and no old options.
+                M([x.done]);
+                return;
               }
             }
-            if (x.done.kind === "memory") api("me").then(U);
+            if (x.done.kind === "memory") api("me").then((updated) => {
+              if (chatView.current === scope && view.current.user === owner) U(updated);
+            }).catch(error);
           }
         }
       }
       if (!receivedDone) throw Error("Reply ended before receipt");
     } catch {
+      if (!current()) return;
       if (!receivedDone) {
         last(() => ({
           text: "The reply was interrupted. The action may have completed; check your order history and cart before retrying.",
@@ -992,10 +1052,13 @@ function App() {
         await reconcileInterruptedTurn(user.id);
       }
     } finally {
-      sending.current = false;
-      B(false);
-      if (receivedDone) refresh();
-      textbox.current?.focus();
+      if (current()) {
+        activeTurn.current = null;
+        sending.current = false;
+        B(false);
+        if (receivedDone) refresh();
+        textbox.current?.focus();
+      }
     }
   }
   function dictate() {
@@ -1065,8 +1128,11 @@ function App() {
       B(false);
     }
   }
-  function pick(id: string) {
-    send((group && shared ? "shared " : "add ") + id);
+  function pick(id: string, set?: ResultSet) {
+    const isShared = !!(group && shared);
+    send((isShared ? "shared " : "add ") + id, {
+      dish_id: id, result_set_id: set?.id ?? null, shared: isShared,
+    });
   }
   async function invite() {
     if (busy || recoveryPending || issuingInvite.current) return;
@@ -1142,26 +1208,31 @@ function App() {
       </div>
       <button
         className="new"
-        disabled={busy || recoveryPending}
+        disabled={!user || busy || recoveryPending || sessionChanging}
         onClick={async () => {
-          if (recovery === "checked") {
-            B(true);
-            try {
-              await api("chat/reset", { cart_id: group || null });
-              setRecovery(null);
-            } catch (e) {
-              error(e);
-              return;
-            } finally {
+          if (resetting.current || sending.current || !user) return;
+          const scope = chatView.current, owner = user.id, selected = group;
+          resetting.current = true;
+          B(true);
+          E("");
+          try {
+            await api("chat/reset", { cart_id: selected || null, view_id: scope });
+            if (chatView.current !== scope || view.current.user !== owner || view.current.group !== selected) return;
+            rotateChatView();
+            setRecovery(null);
+            show("");
+            M([]);
+            I("");
+            setTimeout(() => textbox.current?.focus(), 60);
+          } catch (e) {
+            if (chatView.current === scope)
+              E("Couldn't start a new chat. Your current conversation is still here; try New chat again.");
+          } finally {
+            if (chatView.current === scope) {
+              resetting.current = false;
               B(false);
             }
-          } else {
-            api("chat/reset", { cart_id: group || null }).catch(error);
           }
-          setTimeout(() => textbox.current?.focus(), 60);
-          show("");
-          M([]);
-          I("");
         }}
       >
         <Plus />
@@ -1448,8 +1519,9 @@ function App() {
                         </div>
                         <button
                           aria-label={`Add ${d.name}, ₹${d.price}`}
-                          disabled={busy || !!recovery}
-                          onClick={() => pick(d.id)}
+                          disabled={busy || !!recovery || !m.result_set || i !== msg.length - 1 ||
+                            !cart || cart.revision !== m.result_set.cart_revision || Date.now() / 1000 >= m.result_set.expires}
+                          onClick={() => pick(d.id, m.result_set)}
                         >
                           ₹{d.price} <Plus />
                         </button>
@@ -1572,6 +1644,7 @@ function App() {
               type="button"
               className={listen ? "icon on" : "icon"}
               title="Dictate a message"
+              disabled={busy || sessionChanging}
               onClick={(event) => {
                 if (!localStorage.voiceNotice) open("voice")(event);
                 else dictate();
@@ -1633,6 +1706,7 @@ function App() {
                   publishAccountChange();
                   return;
                 }
+                rotateChatView();
                 U(u);
                 show("");
                 M([]);
@@ -1751,6 +1825,10 @@ function App() {
           {modal === "browse" && (
             <BrowseMenus
               user={user}
+              cartId={group || user.id}
+              revision={cart?.cart_id === (group || user.id) ? cart.revision : undefined}
+              shared={!!group && shared}
+              refreshCart={refresh}
               search={search}
               setSearch={Q}
               pick={pick}
@@ -1774,12 +1852,20 @@ type RestaurantMatch = {
 
 function BrowseMenus({
   user,
+  cartId,
+  revision,
+  shared,
+  refreshCart,
   search,
   setSearch,
   pick,
   disabled,
 }: {
   user: User;
+  cartId: string;
+  revision?: number;
+  shared: boolean;
+  refreshCart: () => void;
   search: string;
   setSearch: (query: string) => void;
   pick: (id: string) => void;
@@ -1789,18 +1875,25 @@ function BrowseMenus({
   const [result, setResult] = useState<{
     user: User;
     query: string;
+    scope: string;
     retry: number;
     state: "loading" | "ready" | "unavailable";
     restaurants: RestaurantMatch[];
+    message?: string;
   }>();
+  const scope = new URLSearchParams({
+    cart_id: cartId,
+    shared: String(shared),
+    ...(revision === undefined ? {} : { expected_revision: String(revision) }),
+  }).toString();
   useEffect(() => {
     let current = true;
-    const identity = { user, query: search, retry };
+    const identity = { user, query: search, scope, retry };
     setResult({ ...identity, state: "loading", restaurants: [] });
     const timer = setTimeout(async () => {
       try {
         const data = await api(
-          "restaurants?query=" + encodeURIComponent(search),
+          "restaurants?" + scope + "&query=" + encodeURIComponent(search),
         );
         if (!Array.isArray(data?.restaurants)) throw Error("Invalid search response.");
         if (current)
@@ -1809,19 +1902,25 @@ function BrowseMenus({
             state: "ready",
             restaurants: data.restaurants,
           });
-      } catch {
+      } catch (err) {
         if (current)
-          setResult({ ...identity, state: "unavailable", restaurants: [] });
+          setResult({
+            ...identity,
+            state: "unavailable",
+            restaurants: [],
+            message: err instanceof ApiError && err.code === "UNVERIFIED_ALLERGEN"
+              ? err.message : undefined,
+          });
       }
     }, 180);
     return () => {
       current = false;
       clearTimeout(timer);
     };
-  }, [user, search, retry]);
+  }, [user, search, scope, retry]);
   // Do not render results for a previous query, even during the debounce.
   const view =
-    result?.user === user && result.query === search && result.retry === retry
+    result?.user === user && result.query === search && result.scope === scope && result.retry === retry
       ? result
       : undefined;
   return (
@@ -1836,15 +1935,16 @@ function BrowseMenus({
         />
       </label>
       <p className="fine">
-        {user.profile.city} · {diets[user.profile.diet]} · Profile filters
-        applied
+        {cartId === user.id
+          ? user.profile.city + " · " + diets[user.profile.diet] + " · Cart and profile filters applied"
+          : "Group delivery location · Group cart and dietary filters applied"}
       </p>
       {!view || view.state === "loading" ? (
         <p role="status">Searching menus…</p>
       ) : view.state === "unavailable" ? (
         <div>
-          <p role="alert">Search unavailable.</p>
-          <button onClick={() => setRetry((n) => n + 1)}>Retry search</button>
+          <p role="alert">{view.message || "Search unavailable."}</p>
+          <button onClick={() => { refreshCart(); setRetry((n) => n + 1); }}>Retry search</button>
         </div>
       ) : (
         <>
@@ -1852,7 +1952,7 @@ function BrowseMenus({
             <p>No matching menus. Try another search.</p>
           )}
           {view.restaurants.map((r) => (
-            <MenuCard key={r.id} r={r} pick={pick} disabled={disabled} />
+            <MenuCard key={r.id} r={r} pick={pick} disabled={disabled} scope={scope} refreshCart={refreshCart} />
           ))}
         </>
       )}
@@ -1864,30 +1964,38 @@ function MenuCard({
   r,
   pick,
   disabled,
+  scope,
+  refreshCart,
 }: {
   r: RestaurantMatch;
   pick: (id: string) => void;
   disabled: boolean;
+  scope: string;
+  refreshCart: () => void;
 }) {
   const [items, set] = useState<Dish[]>([]);
   const [status, setStatus] = useState<
     "idle" | "loading" | "ready" | "unavailable"
   >("idle");
   const inFlight = useRef(false);
+  const [message, setMessage] = useState("");
   async function loadMenu() {
     if (inFlight.current || status === "ready") return;
     inFlight.current = true;
     setStatus("loading");
+    setMessage("");
     try {
-      const data = await api("restaurants/" + r.id + "/menu");
+      const data = await api("restaurants/" + r.id + "/menu?" + scope);
       set(
         data.dishes.filter((dish: Dish) =>
           r.matching_dish_ids.includes(dish.id),
         ),
       );
       setStatus("ready");
-    } catch {
+    } catch (err) {
       set([]);
+      if (err instanceof ApiError && err.code === "UNVERIFIED_ALLERGEN")
+        setMessage(err.message);
       setStatus("unavailable");
     } finally {
       inFlight.current = false;
@@ -1909,8 +2017,8 @@ function MenuCard({
       {status === "loading" && <p role="status">Loading menu…</p>}
       {status === "unavailable" && (
         <div>
-          <p role="alert">Menu unavailable</p>
-          <button onClick={loadMenu}>Retry menu</button>
+          <p role="alert">{message || "Menu unavailable"}</p>
+          <button onClick={() => { refreshCart(); void loadMenu(); }}>Retry menu</button>
         </div>
       )}
       {status === "ready" && !items.length && (
