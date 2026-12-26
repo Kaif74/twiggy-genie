@@ -584,6 +584,7 @@ def _unknown_restrictions(subject):
     stops = {
         "under", "below", "for", "with", "in", "on", "at", "to", "that",
         "which", "please", "only", "from", "ke", "andar", "se", "kam",
+        "due", "because", "since",
         "mein", "bilkul", "nahi", "nahin", "i", "we", "you", "then",
         "but", "however", "order", "add", "get", "want", "show", "find",
         "try", "bring", "have", "eat", "swap", "replace", "something",
