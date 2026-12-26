@@ -937,6 +937,9 @@ class Turn:
         if (cart["cart_id"], cart["revision"]) != (request.cart, request.revision):
             return result("The cart changed. Review it again.", "clarify")
         self.mem["host"] = cart["host"]
+        if task.topic_status == "unavailable":
+            self.mem["browse_context"] = task.with_results([]).model_dump()
+            return result("I couldn't find that kind of food or drink in the catalogue. Which topic or filter should change?", "no_match")
         if task.history_mode:
             self.mem["browse_context"] = task.with_results([]).model_dump()
             return result("I couldn’t find a matching previous favourite. Which filter should I change?", "no_match")
@@ -1117,11 +1120,10 @@ class Turn:
                     if frame and resolution.kind in ("refinement", "cheaper", "ambiguous"):
                         kwargs["browse_context"] = frame.model_context()
                     inferred = await model_intent(self.text, self.usage, **kwargs)
-                    # Only action resolution may inspect the model-proposed
-                    # structured intent. Read task slots are resolved from
-                    # explicit user wording and pinned catalogue identities.
-                    if resolution.kind == "action":
-                        resolution = resolve_browse(frame, source, inferred)
+                    # Use only a bounded, evidence-grounded semantic read
+                    # proposal. resolve_browse independently recomputes all
+                    # explicit filter slots; cart authorization stays typed.
+                    resolution = resolve_browse(frame, source, inferred)
                 if resolution.kind == "ambiguous":
                     if resolution.task:
                         self.mem["browse_context"] = resolution.task.model_dump()
@@ -1174,7 +1176,10 @@ class Turn:
             # Keep semantic inference for discovery, never for authorization.
             editing = quantity_operation(source)
             target_order = None
-            allowed_dishes = None
+            # A known unsupported category/name may coincide with a partial
+            # name match in the catalogue. Never substitute it. Continue
+            # through the normal scoped no-match/offer path.
+            allowed_dishes = frozenset() if browse_task and browse_task.topic_status == "unavailable" else None
             category_browse = False
             if negative_action(source) and not (history_request and history_request.mode == "untried" and ai.mode == "search") and not re.search(r"\b(?:show|find|suggest|list|options)\b", source.casefold()):
                 return result("Okay, I won't change your cart. What would you like instead?", "clarify")
@@ -1661,11 +1666,13 @@ class Turn:
             self.save_question(ReadOffer(
                 **scope_fields(self.user, cart), purpose="browse", quantity=ai.quantity,
                 browse_spend=ai.spend if is_search else rules.get("max_total"),
-                allow_other_dish=not bool(followup and frame), query=ai.query,
+                allow_other_dish=not bool((followup and frame) or (task and task.topic_status == "unavailable")), query=ai.query,
                 cuisine=ai.cuisine, restaurant=ai.restaurant,
                 min_spice=filters.get("min_spice"), max_spice=filters.get("max_spice"),
                 browse_task=task,
             ))
+            if task and task.topic_status == "unavailable":
+                return result("I couldn't find that kind of food or drink in the catalogue. Which topic or filter would you like to change?", "no_match")
             return result(
                 "I couldn’t find a matching option in your city under these restrictions. "
                 + ("Would you like to change a filter?" if followup and frame else "Would you like another dish?"),
