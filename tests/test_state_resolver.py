@@ -23,6 +23,7 @@ from tests.turn_p2_fixtures import (
     category_subject,
     clear_own_act,
     clear_patch,
+    decline,
     ev,
     greeting,
     money_value,
@@ -1264,6 +1265,44 @@ def test_v2_financial_pending_is_preserved_and_p2_never_authorizes_or_leaks_it()
     assert quantity_reply.decision.kind == "clarify"
     assert quantity_reply.decision.required_field == "line"
     assert quantity_reply.pending_action == "keep"
+
+
+def test_negation_and_decline_close_exact_pending_without_any_mutation_or_revival():
+    raw = snapshot(
+        state={
+            "browse_context": browse_raw(
+                query="biryani",
+                spend=99,
+                money={"minimum": None, "maximum": 99, "scope": "total"},
+            ),
+            "result_set": two_card_result(),
+            "focus": {
+                "kind": "read",
+                "result_set_id": "rs-1",
+                "scope_key": "scope-a",
+                "generation": 1,
+                "cart_revision": 2,
+                "issued_revision": 5,
+                "expires_at": 1200.0,
+                "personalization_epoch": None,
+            },
+        },
+        visible_cards=two_cards(),
+    )
+    before = copy.deepcopy(raw)
+    ctx = build_turn_context(raw)
+    declined = resolve(proposal(decline("no thanks")), ctx, "no thanks")
+    assert declined.decision.kind == "ack"
+    assert declined.decision.ack_kind == "decline"
+    assert declined.reason == "declined"
+    assert declined.pending_action == "clear"
+    assert declined.browse_action == "clear"
+    assert declined.retire_result_set is True
+    assert declined.clear_focus is True
+    assert declined.proposed_question is None
+    assert declined.proposed_browse is None
+    assert raw == before
+    assert_no_execution_surface(declined.decision)
 
 
 def test_acknowledgement_while_sensitive_financial_pending_retires_only_that_question():
