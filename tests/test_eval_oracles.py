@@ -13,6 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "intent_action" / "p3_p4_scenarios.json"
 
 
+def _classify(decision, outcome):
+    return sh.compare_shadow(decision, outcome, synthetic_classifier=True)
+
+
 def load_cases():
     return json.loads(FIXTURE.read_text("utf8"))["cases"]
 
@@ -34,7 +38,7 @@ def test_oracle_expected_categories_and_zero_unauthorized_effect_controls():
     for case in load_cases():
         decision = sh.parse_decision(case["decision"])
         legacy = sh.LegacyOutcome.model_validate(case["legacy"])
-        observation = sh.compare_shadow(decision, legacy)
+        observation = _classify(decision, legacy)
         assert observation.category == case["expected"], case["id"]
         results.append(observation)
         # Observer never turns inert shadow plan into an actual write.

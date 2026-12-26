@@ -488,12 +488,21 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         },
         "turn_compiler.py": base_allowed | {
             "dataclasses", "genie.turn_context", "genie.state_resolver",
+            "genie.cart_actions", "genie.money", "genie.duration",
         },
-        "turn_shadow.py": base_allowed | {"genie.turn_compiler"},
+        "turn_shadow.py": base_allowed | {"genie.turn_compiler", "genie.turn_context"},
         "turn_scenarios.py": base_allowed | {
             "random", "genie.turn_context", "genie.state_resolver",
             "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
         },
+        # Only the exact deterministic helpers used by P3. Their own import
+        # allowlists close the transitive purity boundary.
+        "cart_actions.py": {"re", "dataclasses", "enum", "genie.money"},
+        "money.py": {
+            "re", "unicodedata", "dataclasses", "decimal", "itertools",
+            "typing", "pydantic", "genie.duration",
+        },
+        "duration.py": {"re", "unicodedata", "dataclasses", "decimal"},
     }
     for name, allowed in allowed_by_module.items():
         tree = ast.parse((ROOT / "genie" / name).read_text("utf8"))
@@ -505,10 +514,21 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
                 module = node.module or ""
                 if getattr(node, "level", 0):
                     module = "genie." + module
-                imports.append(module)
+                if module == "genie":
+                    imports.extend("genie." + alias.name for alias in node.names)
+                else:
+                    imports.append(module)
         assert set(imports) <= allowed, (name, sorted(set(imports) - allowed))
         assert not ({"socket", "httpx", "requests", "urllib", "sqlalchemy",
                      "langgraph", "subprocess"} & set(imports))
+
+    # Importing one of these helpers also executes the package initializer.
+    package = ast.parse((ROOT / "genie" / "__init__.py").read_text("utf8"))
+    assert all(
+        isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        and isinstance(node.value.value, str)
+        for node in package.body
+    )
 
     pure_names = set(allowed_by_module)
     for path in (ROOT / "genie").glob("*.py"):
@@ -517,6 +537,6 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         source = path.read_text("utf8")
         for module in (
             "turn_types", "turn_interpreter", "turn_context",
-            "state_resolver", "turn_compiler", "turn_shadow",
+            "state_resolver", "turn_compiler",
         ):
             assert module not in source

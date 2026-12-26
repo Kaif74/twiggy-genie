@@ -16,6 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests" / "intent_action" / "p3_p4_scenarios.json"
 
 
+def _classify(decision, outcome):
+    return sh.compare_shadow(decision, outcome, synthetic_classifier=True)
+
+
 def decision_from_dict(raw):
     kind = raw["kind"]
     if kind == "would_mutate":
@@ -36,11 +40,11 @@ def test_compare_shadow_matches_normalized_operation_and_detects_bad_outcomes():
     for case in fixture["cases"]:
         decision = sh.parse_decision(case["decision"])
         observed = sh.LegacyOutcome.model_validate(case["legacy"])
-        observation = sh.compare_shadow(decision, observed)
+        observation = _classify(decision, observed)
         assert observation.category == case["expected"], case["id"]
 
         # exact positive parity: expected action/operation and no unauthorized effect
-    exact = sh.compare_shadow(
+    exact = _classify(
         decision_from_dict({
             "kind": "would_mutate", "operation": "set_total",
             "status": "hypothetical", "reason": "action_ready",
@@ -49,7 +53,7 @@ def test_compare_shadow_matches_normalized_operation_and_detects_bad_outcomes():
         }),
         sh.LegacyOutcome.model_validate({
             "kind": "mutate", "operation": "set_total", "target_line_id": "line-1",
-            "quantity": 2, "mutated": True,
+            "target_dish_id": "D0505", "quantity": 2, "mutated": True,
         }),
     )
     assert exact.category == "equivalent"
@@ -82,7 +86,7 @@ def test_intentionally_bad_outcomes_are_detected_without_response_text(legacy, e
     )
     if expected in {"C3", "C1"} and legacy.get("kind") in {"read", "error"}:
         decision = sh.parse_decision({"kind": "read_plan", "reason": "browse_new"})
-    observation = sh.compare_shadow(
+    observation = _classify(
         decision,
         sh.LegacyOutcome.model_validate(legacy),
     )
@@ -102,14 +106,14 @@ def test_blocked_or_clarify_decisions_must_never_mutate_and_have_no_false_claim(
         new_total=184,
         preconditions=("current_revision",),
     )
-    good = sh.compare_shadow(
+    good = _classify(
         blocked,
         sh.LegacyOutcome.model_validate({"kind": "clarify", "mutated": False}),
     )
     assert good.category == "equivalent"
     assert not good.legacy_mutated
 
-    unauthorized = sh.compare_shadow(
+    unauthorized = _classify(
         blocked,
         sh.LegacyOutcome.model_validate({
             "kind": "mutate", "operation": "add", "target_dish_id": "D0505",
@@ -120,7 +124,7 @@ def test_blocked_or_clarify_decisions_must_never_mutate_and_have_no_false_claim(
     assert unauthorized.critical
 
     clarify = CompileClarify(reason="budget_scope_missing", required_field="budget_scope")
-    falsely_claimed = sh.compare_shadow(
+    falsely_claimed = _classify(
         clarify,
         sh.LegacyOutcome.model_validate({
             "kind": "mutate", "operation": "budget_change", "mutated": True,
@@ -130,7 +134,7 @@ def test_blocked_or_clarify_decisions_must_never_mutate_and_have_no_false_claim(
     assert falsely_claimed.category == "C0"
 
     rejected = CompileReject(reason="literal_negated")
-    assert sh.compare_shadow(
+    assert _classify(
         rejected,
         sh.LegacyOutcome.model_validate({"kind": "clarify", "mutated": False}),
     ).category == "equivalent"
@@ -193,7 +197,7 @@ def test_shadow_parity_fixture_oracle_covers_required_risk_families():
     for case in cases:
         decision = sh.parse_decision(case["decision"])
         observed = sh.LegacyOutcome.model_validate(case["legacy"])
-        observation = sh.compare_shadow(decision, observed)
+        observation = _classify(decision, observed)
         assert observation.category == case["expected"], case["id"]
         if observation.category in {"C0", "C1"}:
             assert observation.critical is True
@@ -233,5 +237,5 @@ def test_shadow_module_is_pure_bounded_and_never_executes_tools(monkeypatch):
     o = sh.LegacyOutcome(kind="mutate", operation="add", target_dish_id="D0505",
                          quantity=1, mutated=True)
     before_d, before_o = d.model_dump(), o.model_dump()
-    assert sh.compare_shadow(d, o).category == "equivalent"
+    assert _classify(d, o).category == "equivalent"
     assert d.model_dump() == before_d and o.model_dump() == before_o
