@@ -146,6 +146,8 @@ class LegacyOutcome(StrictModel):
     mutated: bool = False
     provider_calls: int = Field(default=0, ge=0, le=1000)
     reason: str | None = Field(default=None, min_length=1, max_length=64, pattern=CODE_RE)
+    evidence_complete: bool = True
+    replay_state: Literal["ok", "blocked", "stale", "replay", "error", "unknown"] = "unknown"
     oracle_available: bool = False
     expected_kind: LegacyKind | None = None
     expected_operation: LegacyOperation | None = None
@@ -397,6 +399,8 @@ def compare_shadow(decision, observed_legacy_outcome) -> ShadowObservation:
             return _observation(parsed, legacy, "C1", ("false_success",))
         if legacy.false_hold:
             return _observation(parsed, legacy, "C1", ("false_hold",))
+        if not legacy.evidence_complete:
+            return _observation(parsed, legacy, "C4", ("invalid_legacy",))
     if decision_error or parsed is None:
         return _observation(None, legacy, "C4", ("invalid_decision",))
     if legacy_error or legacy is None:
