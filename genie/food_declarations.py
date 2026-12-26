@@ -31,6 +31,9 @@ _ALIASES = {
     "वीगन": "vegan", "मैं": "main", "हूँ": "hoon", "हूं": "hoon",
     "खाता": "khata", "खाती": "khati", "सकता": "sakta", "सकती": "sakti",
     "खा": "kha", "खा सकता": "kha sakta", "खा सकती": "kha sakti",
+    "मत": "mat", "डालना": "dalna", "डालो": "dalo", "डालिए": "daliye",
+    "देना": "dena", "दो": "do", "दीजिए": "dijiye", "रखना": "rakhna",
+    "लेकिन": "lekin", "मगर": "magar",
 }
 _WORD = r"\w\u0900-\u097f"
 _ALIAS_PATTERN = re.compile(
@@ -39,10 +42,24 @@ _ALIAS_PATTERN = re.compile(
     + rf")(?![{_WORD}])"
 )
 _SCOPE_CUE = re.compile(r"\b(?:allerg\w*|intoleran\w*|celiac|coeliac|vegan|vegetarian|eggetarian|jain|hives|anaphylaxis|rash|swelling|throat\s+swells?|gets?\s+sick|got\s+sick|makes?\s+me\s+sick|difficulty breathing|can't breathe)\b")
+_INGREDIENT_ADD_EXCLUSION = (
+    r"\b(?:without\s+adding|(?:do\s+not|don't|must\s+not|never)\s+add)\s+"
+    r"(?:(?:any|some|all|the)\s+)?(?:anything|foods?|dishes?|items?|something)\s+"
+    r"(?:with|containing|made\s+with)\s+"
+)
 _RESTRICTION_REF = re.compile(
     r"\b(?:no|without|avoid|exclude)\s+(?:any\s+)?(?:peanuts?|dairy|milk|nuts?|eggs?|gluten|soy|shellfish|sesame|cashews?)\b"
     r"|\b(?:cannot|can't|don't|do not|shouldn't|should not|mustn't|must not)\s+(?:eat|have|consume|tolerate)\b"
     r"|\bstay\s+away\s+from\b"
+    r"|\b(?:do\s+not|don't|must\s+not|should\s+not|never)\s+(?:give|serve|bring)\s+"
+    r"(?:(?:me|us)\s+)?(?:(?:any|some)\s+)?"
+    r"(?:(?:anything|foods?|dishes?|items?|something)\s+(?:with|containing|made\s+with)\s+)?"
+    r"(?:peanuts?|dairy|milk|nuts?|eggs?|gluten|soy|shellfish|sesame|cashews?|almonds?|onion|garlic)\b"
+    r"|\b(?:peanuts?|dairy|milk|egg|gluten|soy|shellfish|sesame|cashews?)\s+"
+    r"(?:mat|nahi|nahin)\s+(?:dalna|daalna|dalo|daliye|dena|do|dijiye|rakhna)\b"
+    + "|" + _INGREDIENT_ADD_EXCLUSION
+    + r"|\b(?:which|that)\s+(?:does(?:n't|\s+not)|do(?:n't|\s+not)|must\s+not|should\s+not)\s+"
+    r"(?:contain|include|have|use)\b"
 )
 _DENIED = re.compile(
     r"\b(?:not|never|no longer)\s+(?:actually\s+)?(?:allergic|intolerant|(?:a\s+)?vegetarian|vegan|jain|eggetarian)\b"
@@ -55,11 +72,96 @@ _DENIED = re.compile(
     r"|\b(?:do not|don't|never)\s+(?:get|have|experience)\s+(?:hives|rash|itching|swelling|sick)\b"
     r"|\b(?:no|not experiencing|not having)\s+(?:hives|rash|itching|swelling|difficulty breathing)\b"
 )
+
+# Only clearly non-ingredient topics qualify for conversational rejection.
+# Single-word ingredients (chicken, paneer, nuts, sugar, etc.) are not on
+# this list; an unrecognized exclusion remains unresolved. Use a bounded
+# grammar of definite prepared dishes, not arbitrary catalogue data, to
+# avoid an untrusted or ingredient-like menu name broadening this exception.
+_TOPIC_NAMES = frozenset({
+    "biryani", "biryanis", "dosa", "dosas", "idli", "idlis",
+    "dessert", "desserts", "sweet", "sweets", "mithai", "meetha",
+    "drink", "drinks", "beverage", "beverages", "tea", "chai", "coffee",
+    "cold coffee", "juice", "lassi", "soup", "soups", "pizza", "pizzas",
+    "burger", "burgers", "noodles", "thali", "thalis", "paratha", "parathas",
+    "बिरयानी", "दोसा", "डोसा", "इडली", "मिठाई", "चाय", "कॉफी", "जूस",
+    "लस्सी", "सूप", "पिज्जा", "बर्गर",
+    "aloo paratha", "bhel puri", "butter chicken", "chettinad chicken",
+    "chicken kathi roll", "chilli paneer", "chocolate brownie", "chole bhature",
+    "crab masala", "dabeli", "dal makhani", "egg biryani", "egg fried rice",
+    "fish fry", "fruit custard", "grilled chicken bowl", "gulab jamun",
+    "hyderabadi chicken biryani", "idli sambar", "jeera rice", "kadai paneer",
+    "kung pao chicken", "lemon rice", "masala dosa", "medu vada",
+    "millet khichdi", "mutton biryani", "mysore masala dosa", "paneer biryani",
+    "paneer butter masala", "paneer tikka salad", "pani puri", "pav bhaji",
+    "peanut chikki", "prawn curry", "quinoa salad", "rasmalai", "rava upma",
+    "rogan josh", "schezwan fried rice", "sprouts chaat", "vada pav",
+    "veg dum biryani", "veg hakka noodles", "veg manchurian", "veg thali",
+})
+_TOPIC_ALTERNATION = "|".join(map(re.escape, sorted(_TOPIC_NAMES, key=lambda n: (-len(n), n))))
+_ORDINARY_TOPIC_REJECTION = re.compile(
+    rf"(?<![\w\u0900-\u097f])no\s+(?:any\s+)?(?:{_TOPIC_ALTERNATION})(?![\w\u0900-\u097f])"
+    r"(?=\s*(?:$|[.,;!?]|\b(?:and|or|aur|under|over|below|above|within|from|"
+    r"please|today|thanks|instead|any|but|lekin|magar|for)\b|"
+    r"(?:under|over|below|above|within)(?=\s*₹?\s*\d)))"
+)
+_NON_FOOD_LIMIT = re.compile(
+    r"\bno\s+(?:(?:price|spend(?:ing)?|budget|cost|money|time|delivery|eta)\s+"
+    r"(?:limit|cap|ceiling|restriction)|(?:upper|lower)\s+(?:price|budget)\s+(?:limit|cap))\b"
+)
+_NO_CART_WRITE = re.compile(
+    r"\b(?:without|no)\s+(?:(?:automatically|immediately)\s+)?adding\s+"
+    r"(?:anything|it|this|that|any\s+(?:item|dish|food))(?:\s+to\s+(?:my|the|our)\s+cart)?"
+    r"(?:\s+please)?(?=\s*(?:$|[.,;!?]|\band\s+(?:no|without|avoid|exclude)\b))"
+)
+_MEDICAL_SCOPE = re.compile(
+    r"\b(?:allerg\w*|intoleran\w*|reaction|hives|anaphylaxis|rash|medical|doctor|"
+    r"cannot\s+eat|can't\s+eat|makes?\s+(?:me|us)\s+sick|"
+    r"due\s+to\s+(?:an?\s+)?(?:allergy|intolerance))\b"
+)
+_NEW_REQUEST = re.compile(
+    r"(?:(?:any|some|all)\s+)?(?:other|another|different|what|which|how|show|find|list|"
+    r"recommend|suggest|give|get|would|could|can|please|want|try|add|order|"
+    r"see|display|available|under|over|within|only|just|then|no|without|avoid|exclude)\b"
+)
+
+
+def _without_non_food_scope(clause):
+    """Remove just scoped non-food negation cues from declaration input.
+
+    Preserve coordinated ingredient lists and any credible medical context.
+    This is not a browse resolver or a retraction of existing cart policy.
+    """
+    clause = _NON_FOOD_LIMIT.sub(" ", clause)
+    clause = _NO_CART_WRITE.sub(" ", clause)
+    # Do not reinterpret medical restrictions on a prepared dish as a
+    # preference. Explicit statements like "allergic to biryani" hold.
+    if _MEDICAL_SCOPE.search(clause):
+        return clause
+    # A disjunction such as "no biryani or peanuts" retains the
+    # exclusion cue for peanuts. A new positive request does not inherit it.
+    while match := _ORDINARY_TOPIC_REJECTION.search(clause):
+        tail = clause[match.end():]
+        conjunction = re.match(r"\s*(?:,\s*(?:(?:and|or|aur)\s+)?|\b(?:and|or|aur)\s+)", tail)
+        if conjunction and not _NEW_REQUEST.match(tail[conjunction.end():].lstrip()):
+            clause = clause[:match.start()] + "no " + tail[conjunction.end():]
+        else:
+            clause = clause[:match.start()] + " " + tail
+    return clause
+
+
 _CONTRAST = re.compile(
     r"[.;!?]+|\b(?:but|however|lekin|magar)\b|"
     r"(?:,|\b(?:and|aur)\b)\s*(?=(?:i|we|they|he|she|my|our|please|then|actually)\b)"
     r"|(?:,|\b(?:and|aur)\b)\s*(?=(?:peanuts?|dairy|milk|eggs?|gluten|soy|shellfish|sesame|nuts?|cashews?)\s+(?:(?:is|are)\s+)?(?:fine|ok(?:ay)?|allowed|safe|chalega)\b)"
     r"|(?:,|\b(?:and|aur)\b)\s*(?=(?:actually\s+)?(?:allerg(?:y|ic)\s+to|no\b|without\b|avoid\b|exclude\b))"
+    r"|(?:,|\b(?:and|aur)\b)\s*(?=(?:(?:do not|don't|must not|should not)\s+(?:give|serve|include|contain)\b))"
+    r"|(?:,|\b(?:and|aur)\b)\s*(?=just\s+(?:food|foods|dishes?|desserts?|options?|items?|meals?|"
+    r"checking|show|find|list|suggest|recommend|want|need|browsing|looking)\b)"
+    r"|(?:,|\b(?:and|aur)\b)\s*(?=(?:delivery(?:\s+time)?|eta|arrives?|delivered)\s+"
+    r"(?:within|under|below|before|in|at\s+most|no\s+more\s+than)\b)"
+    r"|(?:,|\b(?:and|aur)\b)\s*(?=(?:(?:dish|restaurant|venue)\s+)?(?:ratings?|rated|stars?)\s+"
+    r"(?:at\s+least|minimum|above|over|greater\s+than|at\s+most|below|under|around)\b)"
     r"|(?<=hai)\s+aur\s+(?=[^.?!;]*\bse\s+(?:bhi\s+)?allergy\b)"
 )
 _QUESTION = re.compile(
@@ -69,6 +171,15 @@ _QUESTION = re.compile(
     r"|^(?:is|are)\s+(?:it|this|that|these|those)\b.*\b(?:vegan|vegetarian)\b"
     r"|^what\s+(?:does\s+)?(?:vegan|vegetarian|celiac|allerg\w*)\b"
     r"|^(?:show|list|tell me|check)\b.{0,75}\b(?:allergens?|allergies|ingredients?)\b"
+)
+_NEGATIVE_CONTAINMENT = re.compile(
+    r"\b(?:(?:which|that)\s+)?(?:does(?:n't|\s+not)|do(?:n't|\s+not)|must\s+not|should\s+not)\s+"
+    r"(?:contain|include|have|use)\s+"
+)
+_CONTAINMENT_BROWSE = re.compile(
+    r"^(?:(?:please|could you|can you|would you)\s+)*(?:show|find|list|suggest|recommend|bring me)\b"
+    r"|^(?:which|what)\s+(?:food|foods|dishes?|desserts?|options?|items?|meals?)\b"
+    r"|^can\s+i\s+(?:get|have|find)\b"
 )
 _REPORT = re.compile(r"\b(?:said|says|told me|wrote|quote(?:d)?|example|imagine|hypothetical|suppose|what if)\b")
 _HYPOTHETICAL = re.compile(r"^(?:if|suppose|imagine|what if)\b")
@@ -172,7 +283,9 @@ def declarations(subject, legacy_extract):
         if _HYPOTHETICAL.match(clause) and (_SCOPE_CUE.search(clause) or _RESTRICTION_REF.search(clause)):
             output.clarify = output.clarify or "Is that restriction for your current order?"
             continue
-        if _QUESTION.match(clause) and not re.search(
+        if _QUESTION.match(clause) and not (
+            _CONTAINMENT_BROWSE.match(clause) and _NEGATIVE_CONTAINMENT.search(clause)
+        ) and not re.search(
             r"\b(?:without|free\b|avoid|exclude|no\s+(?:peanuts?|nuts?|dairy|milk|gluten|eggs?|soy|shellfish))",
             clause,
         ):
@@ -222,9 +335,28 @@ def declarations(subject, legacy_extract):
             r"allergic to \1", clause,
         )
         clause = re.sub(r"\bbina\s+(.+?)\s+ke\b", r"without \1", clause)
+        # Explicit negative serving/containment requests are real food
+        # exclusions, not generic negated order actions or ingredient
+        # questions (the inquiry and hypothetical guards already ran).
+        # A dish/category target is distinguished below; unknown ingredient
+        # names, including Unicode names, still fail closed.
         clause = re.sub(
-            r"\b(peanuts?|dairy|milk|egg|gluten|soy|shellfish|sesame|cashews?)\s+(?:mat|nahi|nahin)\s+(?:dalna|daalna|dena)\b",
-            r"without \1", clause,
+            r"\b(?:do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't|never)\s+"
+            r"(?:give|serve|bring)\s+(?:(?:me|us)\s+)?(?:(?:any|some)\s+)?"
+            r"(?:(?:anything|food|foods|dishes?|items?|something)\s+(?:with|containing|made\s+with)\s+)?",
+            "no ", clause,
+        )
+        clause = re.sub(_INGREDIENT_ADD_EXCLUSION, "without ", clause)
+        if _CONTAINMENT_BROWSE.match(clause) or re.search(
+            r"\b(?:which|that)\s+(?:does(?:n't|\s+not)|do(?:n't|\s+not)|must\s+not|should\s+not)\s+"
+            r"(?:contain|include|have|use)\b", clause,
+        ):
+            clause = _NEGATIVE_CONTAINMENT.sub("without ", clause)
+        clause = re.sub(
+            rf"(?<![{_WORD}])(?P<name>[^\W\d_][{_WORD}-]*"
+            rf"(?:\s+(?:aur|or|and)\s+[^\W\d_][{_WORD}-]*)*)"
+            r"\s+(?:mat|nahi|nahin)\s+(?:dalna|daalna|dalo|daliye|dena|do|dijiye|rakhna)\b",
+            r"no \g<name>", clause,
         )
         clause = re.sub(
             r"\b(?:i\s+)?(?:don't|do not|cannot|can't)\s+want\s+(?:anything|food|something|dishes?)\s+(?:with|containing)\s+(.+?)(?:\s+in it)?$",
@@ -290,7 +422,7 @@ def declarations(subject, legacy_extract):
         # of why the person avoids it (e.g. "intolerant to dairy"). Do not
         # equate a distinct medical condition such as lactose intolerance
         # with dairy, or claim medical verification from a catalogue label.
-        known, unknown = legacy_extract(clause)
+        known, unknown = legacy_extract(_without_non_food_scope(clause))
         if "ingredient intolerance" in unsupported and known and not unknown:
             unsupported.discard("ingredient intolerance")
         # A credible affirmative declaration with an empty/unparseable

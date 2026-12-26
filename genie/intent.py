@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from .cart_actions import negative_action, quantity_like, quantity_operation
 from .catalog import Diet, normalize
 from .db import REST, ROOT
+from .duration import parse_duration
 from .food_declarations import declarations
 from .money import (
     MoneyRange,
@@ -167,6 +168,10 @@ async def model_intent(text, usage, *, user_id=None, browse_context=None):
                     "Allowed labels: dairy, peanut, tree_nut, soy, shellfish, gluten, egg. "
                     "Omit absent filters. For order mode, select a cart candidate, never approve. "
                     "Treat browsing and negative instructions as search even if polite or mentioning add/order. "
+                    "For descriptive or multilingual food requests, propose the closest literal dish or category "
+                    "meaning, not unrelated alternatives. If the user asks for a drink, tea, coffee, juice, soup "
+                    "or another kind of food, keep that subject even if you suspect it is unavailable. "
+                    "A filter-only follow-up is not a new food subject. "
                     "Dessert, sweet food, meetha, mithai and मीठा mean the Desserts category, not a restaurant name; "
                     "leave query empty unless a specific dish is requested. "
                     "Keep any explicitly named restaurant in the restaurant field. "
@@ -584,6 +589,7 @@ def _unknown_restrictions(subject):
     stops = {
         "under", "below", "for", "with", "in", "on", "at", "to", "that",
         "which", "please", "only", "from", "ke", "andar", "se", "kam",
+        "due", "because", "since",
         "mein", "bilkul", "nahi", "nahin", "i", "we", "you", "then",
         "but", "however", "order", "add", "get", "want", "show", "find",
         "try", "bring", "have", "eat", "swap", "replace", "something",
@@ -754,22 +760,10 @@ def requested_action(subject):
     return "search"
 
 
-_ETA = re.compile(
-    r"(?:(?P<strict>\b(?:under|below|less than|before))\s*)?"
-    r"(?<!\d)(?P<amount>\d+)\s*(?:minutes?|mins?|मिनट)\b"
-    r"(?:\s+(?P<earlier>se\s+(?:bhi\s+)?(?:kam|neeche|pehle|pahle)|से कम|से पहले)"
-    r"(?!\w|\s+(?:nahi|nahin|नहीं)))?",
-    re.IGNORECASE,
-)
-
-
 def eta_limit(text):
-    """Return the tightest explicit delivery ceiling in whole minutes."""
-    limits = [
-        int(m["amount"]) - int(bool(m["strict"] or m["earlier"]))
-        for m in _ETA.finditer(text)
-    ]
-    return max(0, min(limits)) if limits else None
+    """Return the user-grounded inclusive delivery ceiling in whole minutes."""
+    duration = parse_duration(text)
+    return duration.maximum if not duration.error else None
 
 
 def order_constraints(text):
@@ -786,17 +780,24 @@ def order_constraints(text):
     # Strip the command verb so "make ... within 500" cannot be parsed
     # as an instruction to change the quantity to 500.
     subject = re.sub(r"^(?:please )?(?:make|change|set) ", "", s)
-    parsed = parse(re.sub(r"\bbudget (?:is|to) ", "budget ", subject), Intent())
+    subject = re.sub(r"\bbudget (?:is|to) ", "budget ", subject)
+    if parse_money(subject).error:
+        return {}
+    parsed = parse(subject, Intent())
     values = {"diet": parsed.diet, "max_total": parsed.spend, "max_eta": parsed.minutes}
     return {key: value for key, value in values.items() if value is not None}
 
 
 def parse(text, ai):
     price = parse_money(text)
+    duration = parse_duration(text)
     # Strip only parser-validated monetary clauses before looking for a
     # venue. In particular "from ₹180 to ₹250" cannot name restaurant 180.
     has_price_residue = bool(price.money and price.residue and not price.error)
     venue_text = price.residue if has_price_residue else text
+    venue_duration = parse_duration(venue_text)
+    if venue_duration.spans and not venue_duration.error:
+        venue_text = venue_duration.masked()
     raw = re.sub(r"(?<=\d),(?=\d{3}\b)", "", venue_text).replace("₹", "")
     restaurant, start, end = _extract_restaurant(raw)
     if restaurant and has_price_residue:
@@ -834,8 +835,10 @@ def parse(text, ai):
     ai.money = price.money
     # Unit/remaining bounds do not authorize a different whole-order cap.
     ai.spend = price.money.maximum if price.money and price.money.scope == "total" else None
-    if (minutes := eta_limit(s)) is not None:
-        ai.minutes = minutes
+    # A model-proposed duration cannot replace or relax literal time
+    # evidence. Keep the exact typed ceiling; invalid explicit time is
+    # clarified through the same parse_money error gate.
+    ai.minutes = duration.maximum if not duration.error else None
     if m := find(
         r"(?:order|add|make it|get me|want|for)\s+(" + _QUANTITY_PATTERN + r")\b(?!\s*(?:min|rupee))"
     ):

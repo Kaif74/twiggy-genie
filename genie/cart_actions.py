@@ -350,7 +350,7 @@ def _validate_single_target_clauses(phrase):
             r"|you choose|pick something for me)\b",
             clause,
         ):
-            raise GroundingError("Please confirm each item and quantity before I change the cart.")
+            raise GroundingError("Tell me one exact dish and quantity to change first. I haven't changed your cart.")
 
 
 def ground_order(text, dishes, restaurants):
@@ -362,7 +362,7 @@ def ground_order(text, dishes, restaurants):
     s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", subject(grounded_text))
     command = list(_COMMAND.finditer(s))
     if len(command) > 1:
-        raise GroundingError("Please confirm each item and quantity before I change the cart.")
+        raise GroundingError("Tell me one exact dish and quantity to change first. I haven't changed your cart.")
     suffix_quantity = None
     if command:
         # Punctuation is not authorization: "if I later type this, add X"
@@ -391,7 +391,7 @@ def ground_order(text, dishes, restaurants):
             phrase = phrase[:compound.start()].strip()
             operation, compound_quantity = Operation.SET_TOTAL, q.amount
         elif not re.match(r"^(?:within|under|below|at most|without|no|avoid|with no)\b", compound[1]):
-            raise GroundingError("Please confirm each item and quantity before I change the cart.")
+            raise GroundingError("Tell me one exact dish and quantity to change first. I haven't changed your cart.")
     _validate_single_target_clauses(phrase)
     phrase, venue = _venue(phrase, restaurants)
     phrase = phrase.strip(" ,.;!?")
