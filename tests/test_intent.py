@@ -414,6 +414,8 @@ def test_order_constraints_separate_browsing_from_checkout():
     assert order_constraints("show vegetarian dishes under 400") == {}
     assert order_constraints("order a vegetarian dosa under 400") == {}
     assert order_constraints("keep the cart under 30 minutes") == {"max_eta": 29}
+    assert order_constraints("keep this cart 30 min se kam") == {"max_eta": 29}
+    assert order_constraints("keep this order within 35 min and before 30 minutes") == {"max_eta": 29}
     assert order_constraints("make the whole order vegetarian within 500") == {
         "diet": "veg", "max_total": 500
     }

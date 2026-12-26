@@ -528,7 +528,11 @@ async def test_explicit_generic_new_browse_resets_previous_topic_not_durable_foo
         read_only(answer, raw, uid)
 
 
-@pytest.mark.parametrize("prompt", ["30 मिनट के अंदर", "३० मिनट के अंदर", "Kya 30 min mein mil jayega?"])
+@pytest.mark.parametrize("prompt", [
+    "30 मिनट के अंदर", "३० मिनट के अंदर", "Kya 30 min mein mil jayega?",
+    "30 min ke bhitar", "30 min ke under aa jayega?",
+    "30 min mai delivery chahiye", "30 min wala dikhao", "30 min ya kam",
+])
 @pytest.mark.asyncio
 async def test_hindi_eta_refinement_never_becomes_quantity_or_rupee_minimum(prompt):
     raw, uid = new_eval(diet="veg", budget=1000)
@@ -541,6 +545,24 @@ async def test_hindi_eta_refinement_never_becomes_quantity_or_rupee_minimum(prom
         task = saved_task(uid)
         assert task["quantity"] == 1 and task["minutes"] == 30 and task["money"]["maximum"] == 249
         assert quantities(raw) == (0, {}) and order_count(uid) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt", [
+    "30 min se kam mein aa jayega?", "30 min se pehle mil sakta hai?",
+    "30 mins se bhi kam", "under 30 min please", "30 मिनट से कम",
+])
+async def test_strict_eta_refinement_preserves_price_and_quantity(prompt):
+    raw, uid = new_eval(diet="veg", budget=1000)
+    async with app_mod.app.router.lifespan_context(app_mod.app):
+        first = await turn(raw, uid, "Show me desserts for two under ₹500")
+        assert first["kind"] == "options"
+        reply = await turn(raw, uid, prompt)
+        assert_options(reply, category="Desserts", cap=499, qty=2, eta=29)
+        task = saved_task(uid)
+        assert task["minutes"] == 29 and task["quantity"] == 2
+        assert task["money"]["maximum"] == 499
+        read_only(reply, raw, uid)
 
 
 @pytest.mark.asyncio
