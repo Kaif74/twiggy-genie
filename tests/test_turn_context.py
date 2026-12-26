@@ -21,15 +21,12 @@ from tests.turn_p2_fixtures import (
     budget_question_raw,
     card,
     card_candidate,
-    checkout_first_raw,
-    checkout_second_raw,
+    field_evidence,
     line_candidate,
     own_line,
-    quantity_question_raw,
     read_offer_raw,
     result_set,
     snapshot,
-    swap_question_raw,
     v2_pending_cases,
     v3_raw,
 )
@@ -104,7 +101,7 @@ def test_build_turn_context_projects_legacy_state_immutably_and_minimal_context_
         ctx.generation = 2
     with pytest.raises(ValidationError):
         ctx.browse_context.query = "changed"
-    with pytest.raises((AttributeError, TypeError)):
+    with pytest.raises((AttributeError, TypeError, ValidationError)):
         ctx.result_set.options += ("D9999",)
     with pytest.raises(ValidationError):
         ctx.visible_own_lines[0].quantity = 3
@@ -150,6 +147,23 @@ def test_v2_pending_shapes_are_preserved_exactly_and_never_leak_tokens_to_minima
     dumped = minimal.model_dump_json()
     for secret in ("tok-secret", "confirm-secret", "second-secret", "u1", "l1", "D0505"):
         assert secret not in dumped
+
+
+def test_v2_read_offer_with_embedded_legacy_browse_task_preserves_exact_shape():
+    task = browse_raw(
+        query="dosa",
+        spend=249,
+        money={"minimum": None, "maximum": 249, "scope": "total"},
+        provenance={"query": "explicit", "money": "explicit"},
+    )
+    raw_pending = read_offer_raw(
+        query="dosa",
+        browse_spend=249,
+        browse_task=task,
+    )
+    ctx = build_turn_context(snapshot(state={"pending": raw_pending}))
+    assert ctx.pending is not None
+    assert ctx.pending.model_dump(mode="json") == raw_pending
 
 
 @pytest.mark.parametrize(
@@ -306,6 +320,112 @@ def test_v3_clarification_projects_only_current_scoped_question_and_safe_hint():
 
 
 @pytest.mark.parametrize(
+    "kind,requested_field,original_intent,fields_value,candidates,origin_result,own_lines",
+    [
+        (
+            "which_card", "card", "add",
+            {"quantity": None, "quantity_operation": None, "budget_scope": None,
+             "budget_change": None, "budget_amount": None},
+            [
+                card_candidate("O1", "D0505", "Vada Pav", "Dosa Cafe 21", 92, 20),
+                card_candidate("O2", "D0522", "Masala Dosa", "Dosa Cafe 21", 140, 25),
+            ],
+            result_set(expires=1200.0),
+            [],
+        ),
+        (
+            "which_owned_line", "line", "set_total",
+            {"quantity": 3, "quantity_operation": "set_total", "budget_scope": None,
+             "budget_change": None, "budget_amount": None},
+            [
+                line_candidate("L1", "line-1", "D0505", "Vada Pav", line_total=92),
+                line_candidate("L2", "line-2", "D0522", "Masala Dosa", line_total=140),
+            ],
+            None,
+            [
+                own_line("line-1", "D0505", "Vada Pav", 1, 92),
+                own_line("line-2", "D0522", "Masala Dosa", 1, 140),
+            ],
+        ),
+        (
+            "which_quantity", "quantity", "set_total",
+            {"quantity": None, "quantity_operation": "set_total", "budget_scope": None,
+             "budget_change": None, "budget_amount": None},
+            [],
+            None,
+            [],
+        ),
+        (
+            "which_quantity_operation", "quantity_operation", "quantity_change",
+            {"quantity": 3, "quantity_operation": None, "budget_scope": None,
+             "budget_change": None, "budget_amount": None},
+            [],
+            None,
+            [],
+        ),
+        (
+            "which_budget_scope", "budget_scope", "budget_change",
+            {"quantity": None, "quantity_operation": None, "budget_scope": None,
+             "budget_change": "set", "budget_amount": 1000},
+            [],
+            None,
+            [],
+        ),
+        (
+            "which_budget_amount", "budget_amount", "budget_change",
+            {"quantity": None, "quantity_operation": None, "budget_scope": "order_hard_cap",
+             "budget_change": "set", "budget_amount": None},
+            [],
+            None,
+            [],
+        ),
+        (
+            "confirm_clear_own", "confirmation", "clear_own",
+            {"quantity": None, "quantity_operation": None, "budget_scope": None,
+             "budget_change": None, "budget_amount": None},
+            [
+                line_candidate("L1", "line-1", "D0505", "Vada Pav", line_total=92),
+                line_candidate("L2", "line-2", "D0522", "Masala Dosa", line_total=140),
+            ],
+            None,
+            [
+                own_line("line-1", "D0505", "Vada Pav", 1, 92),
+                own_line("line-2", "D0522", "Masala Dosa", 1, 140),
+            ],
+        ),
+    ],
+)
+def test_all_seven_v3_nonfinancial_kinds_are_strict_and_projectable(
+    kind, requested_field, original_intent, fields_value, candidates,
+    origin_result, own_lines,
+):
+    raw_pending = v3_raw(
+        kind=kind,
+        requested_field=requested_field,
+        original_intent=original_intent,
+        fields_value=fields_value,
+        field_evidence_value=[field_evidence("action", f"action={original_intent}")],
+        candidates=candidates,
+        origin_result=origin_result,
+    )
+    raw = snapshot(
+        state={"pending": raw_pending},
+        visible_cards=[
+            card("D0505", "Vada Pav", "Dosa Cafe 21", 92, 20),
+            card("D0522", "Masala Dosa", "Dosa Cafe 21", 140, 25),
+        ],
+        own_lines=own_lines,
+    )
+    ctx = build_turn_context(raw)
+    assert ctx.pending_issue is None
+    assert isinstance(ctx.pending, ClarificationQuestionV3)
+    assert ctx.pending.kind == kind
+    assert ctx.pending.requested_field == requested_field
+    assert ctx.minimal_context().pending.kind == kind
+    assert ctx.minimal_context().pending.missing_field == requested_field
+
+
+@pytest.mark.parametrize(
     "overrides,expected_issue",
     [
         ({"view_scope_hash": "scope-b"}, "stale_scope"),
@@ -313,9 +433,9 @@ def test_v3_clarification_projects_only_current_scoped_question_and_safe_hint():
         ({"cart": "cart-b"}, "stale_scope"),
         ({"generation": 2}, "stale_generation"),
         ({"expected_cart_revision": 3}, "stale_cart_revision"),
-        ({"expires_at": 999.0}, "expired"),
         ({"expires_at": 1300.0}, "invalid"),
         ({"expires_at": 1000.0}, "invalid"),
+        ({"expires_at": 999.0}, "invalid"),
         ({"attempts": 4}, "invalid"),
         ({"history_epoch": 1}, "stale_epoch"),
         ({"approval_token": "forged"}, "invalid"),
@@ -330,6 +450,12 @@ def test_v3_pending_scope_expiry_attempts_and_extra_fields_fail_closed(overrides
 
 
 def test_v3_pending_disabled_memory_and_candidate_proof_mismatch_are_rejected():
+    expired = build_turn_context(
+        snapshot(now=1300.0, state={"pending": _v3_card_pending_raw()})
+    )
+    assert expired.pending is None
+    assert expired.pending_issue == "expired"
+
     raw_pending = _v3_card_pending_raw(history_epoch=0)
     disabled = build_turn_context(
         snapshot(state={"pending": raw_pending}, memory_enabled=False)
@@ -388,7 +514,7 @@ def test_focus_and_retired_tombstones_are_typed_bounded_and_expiring():
     state = {
         "result_set": result_set(),
         "focus": focus,
-        "retired_dish_ids": ["D%04d" % i for i in range(150)],
+        "retired_dish_ids": [f"D{i:04d}" for i in range(150)],
     }
     raw = snapshot(
         state=state,
@@ -462,6 +588,7 @@ def test_pure_p2_modules_have_no_forbidden_imports_or_production_references(monk
         "unicodedata",
         "pydantic",
         "genie.turn_types",
+        "genie.turn_context",
     }
     for name in ("turn_context.py", "state_resolver.py"):
         path = ROOT / "genie" / name

@@ -8,7 +8,6 @@ import socket
 import pytest
 from pydantic import ValidationError
 
-from genie import turn_types as tt
 from genie.state_resolver import Resolution, resolve_state
 from genie.turn_context import ClarificationQuestionV3, build_turn_context
 from tests.turn_p2_fixtures import (
@@ -24,7 +23,6 @@ from tests.turn_p2_fixtures import (
     category_subject,
     clear_own_act,
     clear_patch,
-    decline,
     ev,
     greeting,
     money_value,
@@ -35,7 +33,6 @@ from tests.turn_p2_fixtures import (
     quantity_question_raw,
     read_offer_raw,
     refine_act,
-    remove_act,
     result_set,
     set_patch,
     set_total_act,
@@ -47,9 +44,8 @@ from tests.turn_p2_fixtures import (
     target_ordinal,
     target_single_line,
     target_unresolved,
-    two_cards,
     two_card_result,
-    unresolved_subject,
+    two_cards,
     utterance_for,
     v3_raw,
 )
@@ -378,7 +374,7 @@ def test_raise_it_to_200_is_browse_refinement_never_hard_cap_write():
                 change="set",
                 amount=200,
                 quote="Raise it to ₹200",
-            ).model_dump(mode="json"),
+            ),
             "amount_evidence": ev("₹200", "money"),
         }
     )
