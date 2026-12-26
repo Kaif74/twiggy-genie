@@ -27,7 +27,7 @@ def facts(
     lines=None,
     menu=None,
     hard_cap=1000,
-    saved_budget=500,
+    saved_budget=1000,
     extra_budget=None,
 ):
     from tests.turn_p3_fixtures import dish
@@ -43,6 +43,7 @@ def facts(
             cart_revision=cart_revision,
             is_group=is_group,
             is_host=is_host,
+            original_text="add one 2 3 4 1000",
             lines=lines,
             menu=menu or [dish()],
             hard_cap=hard_cap,
@@ -61,12 +62,38 @@ def context(**overrides):
 
 
 def plan(operation="add", **overrides):
+    from tests.turn_p3_fixtures import default_origin
+
+    base_preconditions = [
+        "current_scope", "current_generation", "current_revision",
+        "current_policy", "literal_evidence", "policy_checked", "atomic_receipt",
+    ]
+    extra = {
+        "add": ["quantity_arithmetic", "budget_arithmetic"],
+        "set_total": ["actor_ownership", "quantity_arithmetic", "budget_arithmetic"],
+        "increment": ["actor_ownership", "quantity_arithmetic", "budget_arithmetic"],
+        "decrement": ["actor_ownership", "quantity_arithmetic", "budget_arithmetic"],
+        "multiply": ["actor_ownership", "quantity_arithmetic", "budget_arithmetic"],
+        "swap": ["actor_ownership", "quantity_arithmetic", "budget_arithmetic"],
+        "remove": ["actor_ownership", "quantity_arithmetic"],
+        "budget_change": ["role_authority", "budget_arithmetic"],
+    }.get(operation, [])
     value = {
         "reason": "action_ready",
         "status": "hypothetical",
         "operation": operation,
-        "preconditions": ("current_scope", "current_revision"),
+        "preconditions": tuple(base_preconditions + extra),
+        "origin": default_origin(),
+        "selected_evidence": ({
+            "slot": "action", "role": "action", "quote": "add",
+            "occurrence": 0, "value": "add",
+        },),
     }
+    if (
+        operation == "budget_change"
+        and overrides.get("status", "hypothetical") == "hypothetical"
+    ):
+        value["new_total"] = 0
     value.update(overrides)
     return CompileWouldMutate(**value)
 
@@ -76,7 +103,7 @@ def test_supported_actions_map_exactly_to_existing_commerce_arguments():
 
     ctx = context()
     f = facts(
-        lines=[line("line-1", "D0505", quantity=2)],
+        lines=[line("line-1", "D0505", quantity=2, line_total=184)],
         menu=[dish("D0505", price=92), dish("D0522", "Masala Dosa", price=140)],
     )
     cases = [
@@ -167,13 +194,13 @@ def test_write_plan_verifies_fresh_revision_scope_arithmetic_and_line_ownership(
     from tests.turn_p3_fixtures import line
 
     ctx = context()
-    f = facts(lines=[line("line-1", "D0505", quantity=2)])
+    f = facts(lines=[line("line-1", "D0505", quantity=2, line_total=184)])
     plan_add = plan("add", target_dish_id="D0505", quantity=1, resulting_quantity=3, new_total=276)
 
     stale = ta.plan_write(
         plan_add,
         ctx,
-        facts(cart_revision=3, lines=[line("line-1", "D0505", quantity=2)]),
+        facts(cart_revision=3, lines=[line("line-1", "D0505", quantity=2, line_total=184)]),
     )
     assert isinstance(stale, ta.WriteReject)
     assert stale.reason == "stale_scope"
@@ -181,7 +208,7 @@ def test_write_plan_verifies_fresh_revision_scope_arithmetic_and_line_ownership(
     wrong_scope = ta.plan_write(
         plan_add,
         ctx,
-        facts(actor="u2", lines=[line("line-1", "D0505", quantity=2)]),
+        facts(actor="u2", lines=[line("line-1", "D0505", quantity=2, line_total=184)]),
     )
     assert wrong_scope.kind == "reject"
 
@@ -198,7 +225,7 @@ def test_write_plan_verifies_fresh_revision_scope_arithmetic_and_line_ownership(
         plan("set_total", target_line_id="line-1", target_dish_id="D0505",
              quantity=3, resulting_quantity=3, new_total=276),
         ctx,
-        facts(lines=[line("line-1", "D0505", quantity=2, contributor="other")]),
+        facts(lines=[line("line-1", "D0505", quantity=2, line_total=184, contributor="other")]),
     )
     assert isinstance(other_line, ta.WriteReject)
     assert other_line.reason == "target_not_owned"
@@ -259,7 +286,7 @@ def test_group_host_limit_and_nonhost_guest_are_enforced_at_execution_request():
     base = facts(is_group=True, is_host=True, hard_cap=1000, saved_budget=500)
     allowed = ta.plan_write(
         plan("budget_change", budget_scope="group_limit", budget_change="set",
-             budget_amount=1200, resulting_budget_limit=1200),
+             budget_amount=1200, resulting_budget_limit=1200, new_total=0),
         ctx,
         base,
     )
