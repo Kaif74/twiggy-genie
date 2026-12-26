@@ -483,7 +483,9 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         "turn_types.py": base_allowed,
         "turn_interpreter.py": base_allowed,
         "turn_context.py": base_allowed,
-        "state_resolver.py": base_allowed | {"dataclasses", "genie.turn_context"},
+        "state_resolver.py": base_allowed | {
+            "dataclasses", "genie.turn_context", "genie.turn_interpreter",
+        },
         "turn_compiler.py": base_allowed | {
             "dataclasses", "genie.turn_context", "genie.state_resolver",
         },
