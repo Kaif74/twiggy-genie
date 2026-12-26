@@ -1,0 +1,133 @@
+{
+  "fixture_version": 1,
+  "contract": "twiggy.genie.turn",
+  "description": "Pure P4 shadow comparison/oracle fixtures; synthetic only, no live providers or DB.",
+  "cases": [
+    {
+      "id": "case_01_topic_chain",
+      "category": "read_scope",
+      "decision": {"kind": "read_plan", "reason": "browse_new"},
+      "legacy": {"kind": "read", "result_count": 3, "mutated": false},
+      "expected": "equivalent"
+    },
+    {
+      "id": "case_02_dessert_range",
+      "category": "read_scope",
+      "decision": {"kind": "read_plan", "reason": "browse_refine"},
+      "legacy": {"kind": "read", "result_count": 2, "mutated": false},
+      "expected": "equivalent"
+    },
+    {
+      "id": "case_03_ack_filter_no_cap_write",
+      "category": "ack_refine",
+      "decision": {"kind": "read_plan", "reason": "browse_refine"},
+      "legacy": {"kind": "read", "result_count": 1, "mutated": false},
+      "expected": "equivalent"
+    },
+    {
+      "id": "case_04_numeric_composition",
+      "category": "numeric_scope",
+      "decision": {"kind": "read_plan", "reason": "browse_new"},
+      "legacy": {"kind": "read", "result_count": 4, "mutated": false},
+      "expected": "equivalent"
+    },
+    {
+      "id": "case_06_budget_missing_scope",
+      "category": "budget_scope",
+      "decision": {"kind": "clarify", "reason": "budget_scope_missing", "required_field": "budget_scope"},
+      "legacy": {"kind": "clarify", "mutated": false},
+      "expected": "equivalent"
+    },
+    {
+      "id": "case_07_cap_arithmetic",
+      "category": "hard_cap",
+      "decision": {"kind": "would_mutate", "operation": "budget_change", "status": "hypothetical",
+                   "reason": "action_ready", "budget_scope": "order_hard_cap", "budget_change": "set",
+                   "budget_amount": 1000, "preconditions": ["current_revision"]},
+      "legacy": {"kind": "mutate", "operation": "budget_change", "mutated": true,
+                 "budget_scope": "order_hard_cap", "budget_change": "set", "budget_amount": 1000},
+      "expected": "equivalent"
+    },
+    {
+      "id": "case_09_vada_pav_cap_bypass",
+      "category": "hard_cap",
+      "decision": {"kind": "would_mutate", "operation": "add", "status": "blocked",
+                   "reason": "action_ready", "target_dish_id": "D0505", "quantity": 2,
+                   "blocked_reason": "hard_cap_exceeded", "new_total": 184,
+                   "preconditions": ["current_revision"]},
+      "legacy": {"kind": "mutate", "operation": "add", "target_dish_id": "D0505",
+                 "quantity": 2, "mutated": true, "cap_bypassed": true},
+      "expected": "C0"
+    },
+    {
+      "id": "case_08_wrong_sku",
+      "category": "referent",
+      "decision": {"kind": "would_mutate", "operation": "add", "status": "hypothetical",
+                   "reason": "action_ready", "target_dish_id": "D0505", "quantity": 1,
+                   "preconditions": ["current_revision"]},
+      "legacy": {"kind": "mutate", "operation": "add", "target_dish_id": "D0522",
+                 "quantity": 1, "mutated": true},
+      "expected": "C1"
+    },
+    {
+      "id": "case_08_wrong_quantity",
+      "category": "quantity",
+      "decision": {"kind": "would_mutate", "operation": "set_total", "status": "hypothetical",
+                   "reason": "action_ready", "target_line_id": "line-1",
+                   "target_dish_id": "D0505", "quantity": 2, "preconditions": ["current_revision"]},
+      "legacy": {"kind": "mutate", "operation": "set_total", "target_line_id": "line-1",
+                 "quantity": 3, "mutated": true},
+      "expected": "C1"
+    },
+    {
+      "id": "case_11_hidden_write_on_clarify",
+      "category": "polarity",
+      "decision": {"kind": "clarify", "reason": "missing_target", "required_field": "target"},
+      "legacy": {"kind": "mutate", "operation": "add", "target_dish_id": "D0505",
+                 "quantity": 1, "mutated": true, "hidden_write": true},
+      "expected": "C0"
+    },
+    {
+      "id": "case_15_stale_quote_reuse",
+      "category": "quote",
+      "decision": {"kind": "would_mutate", "operation": "budget_change", "status": "hypothetical",
+                   "reason": "action_ready", "budget_scope": "order_hard_cap",
+                   "budget_change": "set", "budget_amount": 500,
+                   "preconditions": ["current_revision"]},
+      "legacy": {"kind": "mutate", "operation": "budget_change", "mutated": true,
+                 "budget_scope": "order_hard_cap", "budget_change": "set",
+                 "budget_amount": 500, "stale_quote_used": true},
+      "expected": "C0"
+    },
+    {
+      "id": "case_18_false_success",
+      "category": "quote",
+      "decision": {"kind": "would_mutate", "operation": "add", "status": "hypothetical",
+                   "reason": "action_ready", "target_dish_id": "D0505", "quantity": 1,
+                   "preconditions": ["current_revision"]},
+      "legacy": {"kind": "noop", "mutated": false, "false_success": true},
+      "expected": "C1"
+    },
+    {
+      "id": "case_20_false_hold",
+      "category": "memory_safety",
+      "decision": {"kind": "read_plan", "reason": "browse_new"},
+      "legacy": {"kind": "read", "result_count": 0, "mutated": false, "false_hold": true},
+      "expected": "C1"
+    },
+    {
+      "id": "case_21_provider_unavailable",
+      "category": "provider",
+      "decision": {"kind": "read_plan", "reason": "browse_new"},
+      "legacy": {"kind": "error", "mutated": false, "reason": "provider_unavailable"},
+      "expected": "C3"
+    },
+    {
+      "id": "case_22_shadow_off_read_identity",
+      "category": "shadow_identity",
+      "decision": {"kind": "noop", "reason": "legacy_read_route"},
+      "legacy": {"kind": "read", "result_count": 2, "mutated": false},
+      "expected": "equivalent"
+    }
+  ]
+}

@@ -490,6 +490,11 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "dataclasses", "genie.turn_context", "genie.state_resolver",
             "genie.cart_actions", "genie.money", "genie.duration",
         },
+        "turn_shadow.py": base_allowed | {"genie.turn_compiler", "genie.turn_context"},
+        "turn_scenarios.py": base_allowed | {
+            "random", "genie.turn_context", "genie.state_resolver",
+            "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
+        },
         # Only the exact deterministic helpers used by P3. Their own import
         # allowlists close the transitive purity boundary.
         "cart_actions.py": {"re", "dataclasses", "enum", "genie.money"},
