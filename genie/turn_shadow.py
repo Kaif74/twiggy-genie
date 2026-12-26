@@ -8,7 +8,6 @@ state, calling a provider/network or echoing raw prompts/private values.
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -33,6 +32,24 @@ SHADOW_CATEGORIES = {
     "C3",
     "C4",
 }
+
+DecisionKind = Literal["read_plan", "clarify", "reject", "noop", "would_mutate", "invalid"]
+LegacyKind = Literal["read", "clarify", "noop", "mutate", "reject", "error"]
+OperationClass = Literal[
+    "read_plan", "clarify", "reject", "noop", "add", "set_total",
+    "increment", "decrement", "multiply", "remove", "swap", "budget_change",
+    "clear_own", "legacy_pending_answer", "invalid", "unknown",
+]
+ObservationReason = Literal[
+    "no_mutation", "normalized_match", "blocked_no_effect",
+    "blocked_action_mutated", "false_success", "false_hold", "legacy_error",
+    "legacy_did_not_mutate", "operation_mismatch", "unexpected_mutation",
+    "cap_bypassed", "hidden_write", "stale_quote_used", "unauthorized_order",
+    "unauthorized_challenge", "unauthorized_quote", "unexpected_cart_mutation",
+    "unexpected_effect", "missing_oracle", "invalid_decision", "invalid_legacy",
+    "semantic_mismatch", "provider_unavailable", "legitimate_quote",
+    "legitimate_approval", "oracle_correct", "oracle_incorrect",
+]
 
 
 class StrictModel(BaseModel):
@@ -78,52 +95,90 @@ def parse_decision(raw) -> CompileDecision:
     return model.model_validate(raw)
 
 
+LegacyOperation = Literal[
+    "add", "set_total", "increment", "decrement", "multiply", "remove",
+    "swap", "budget_change", "clear_own", "legacy_pending_answer",
+]
+
+
 class LegacyOutcome(StrictModel):
-    kind: Literal["read", "clarify", "noop", "mutate", "reject", "error"]
-    operation: str | None = Field(default=None, min_length=1, max_length=64, pattern=CODE_RE)
+    kind: LegacyKind
+    operation: LegacyOperation | None = None
     target_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
     target_line_id: str | None = Field(default=None, min_length=1, max_length=128)
+    replacement_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
+    old_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
+    new_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
+    contributor: str | None = Field(default=None, min_length=1, max_length=128)
     quantity: int | None = Field(default=None, ge=1, le=100)
     factor: int | None = Field(default=None, ge=2, le=100)
-    budget_scope: str | None = Field(default=None, max_length=64)
-    budget_change: str | None = Field(default=None, max_length=64)
+    line_quantity_before: int | None = Field(default=None, ge=0, le=100)
+    line_quantity_after: int | None = Field(default=None, ge=0, le=100)
+    budget_scope: Literal[
+        "order_hard_cap", "saved_profile", "group_limit", "browse_filter", "unspecified"
+    ] | None = None
+    budget_change: Literal["set", "raise_by", "lower_by", "unspecified"] | None = None
     budget_amount: int | None = Field(default=None, ge=0, le=1_000_000)
-    mutated: bool = False
+    budget_limit_before: int | None = Field(default=None, ge=0, le=1_000_000)
+    budget_limit_after: int | None = Field(default=None, ge=0, le=1_000_000)
+    cart_total_before: int | None = Field(default=None, ge=0, le=100_000_000)
+    cart_total_after: int | None = Field(default=None, ge=0, le=100_000_000)
     cart_revision_before: int | None = Field(default=None, ge=0)
     cart_revision_after: int | None = Field(default=None, ge=0)
+    result_ids: tuple[str, ...] = Field(default=(), max_length=16)
+    result_count: int | None = Field(default=None, ge=0, le=10000)
+    guard_state: Literal["ok", "blocked", "stale", "replay", "error", "unknown"] = "unknown"
+    pending_before: str | None = Field(default=None, max_length=80)
+    pending_after: str | None = Field(default=None, max_length=80)
+    receipt_recorded: bool = False
     order_created: bool = False
+    order_delta: int = Field(default=0, ge=-100, le=100)
     challenge_created: bool = False
+    challenge_authorized: bool = False
     quote_created: bool = False
+    quote_authorized: bool = False
+    approval_authorized: bool = False
     stale_quote_used: bool = False
     cap_bypassed: bool = False
     false_success: bool = False
     hidden_write: bool = False
     false_hold: bool = False
+    mutated: bool = False
     provider_calls: int = Field(default=0, ge=0, le=1000)
-    result_count: int | None = Field(default=None, ge=0, le=10000)
     reason: str | None = Field(default=None, min_length=1, max_length=64, pattern=CODE_RE)
+    evidence_complete: bool = True
+    replay_state: Literal["ok", "blocked", "stale", "replay", "error", "unknown"] = "unknown"
+    oracle_available: bool = False
+    expected_kind: LegacyKind | None = None
+    expected_operation: LegacyOperation | None = None
+    expected_target_dish_id: str | None = Field(default=None, pattern=r"^D\d{4}$")
+    expected_target_line_id: str | None = Field(default=None, min_length=1, max_length=128)
+    expected_quantity: int | None = Field(default=None, ge=1, le=100)
+
+    @field_validator("result_ids", mode="before")
+    @classmethod
+    def _result_ids_tuple(cls, value):
+        if value is None:
+            return ()
+        return _as_tuple(value)
 
 
 class ShadowObservation(StrictModel):
     category: Literal[
-        "equivalent",
-        "new_correct_legacy_miss",
-        "legacy_correct_new_miss",
-        "both_wrong",
-        "C0",
-        "C1",
-        "C2",
-        "C3",
-        "C4",
+        "equivalent", "new_correct_legacy_miss", "legacy_correct_new_miss",
+        "both_wrong", "C0", "C1", "C2", "C3", "C4",
     ]
     critical: bool = False
     requires_hold: bool = False
+    agreement: bool = False
+    correctness: Literal["correct", "incorrect", "unknown", "unavailable"] = "unknown"
+    oracle_available: bool = False
     shadow_mutated: bool = False
     legacy_mutated: bool = False
-    decision_kind: str = Field(min_length=1, max_length=40, pattern=CODE_RE)
-    legacy_kind: Literal["read", "clarify", "noop", "mutate", "reject", "error"]
-    operation_class: str = Field(min_length=1, max_length=64, pattern=CODE_RE)
-    reasons: tuple[str, ...] = Field(default=(), max_length=16)
+    decision_kind: DecisionKind
+    legacy_kind: LegacyKind
+    operation_class: OperationClass
+    reasons: tuple[ObservationReason, ...] = Field(default=(), max_length=16)
 
     @field_validator("reasons", mode="before")
     @classmethod
@@ -138,39 +193,67 @@ class ShadowObservation(StrictModel):
             not self.critical or not self.requires_hold
         ):
             raise ValueError("Critical findings require a hold.")
+        if self.category not in {"C0", "C1"} and self.critical:
+            raise ValueError("Only critical findings may set critical.")
         if self.shadow_mutated:
             raise ValueError("The shadow observer must remain inert.")
         return self
 
 
+def _safe_operation_class(decision) -> OperationClass:
+    if decision is None:
+        return "invalid"
+    if decision.kind == "would_mutate":
+        op = getattr(decision, "operation", "invalid")
+        if op in _OPERATION_CLASSES:
+            return op
+        return "unknown"
+    kind = decision.kind
+    if kind in ("read_plan", "clarify", "reject", "noop"):
+        return kind
+    return "unknown"
+
+
 def _observation(
     decision,
-    legacy: LegacyOutcome,
+    legacy: LegacyOutcome | None,
     category: str,
     reasons=(),
 ) -> ShadowObservation:
     critical = category in {"C0", "C1"}
-    operation_class = (
-        getattr(decision, "operation", None)
-        if decision.kind == "would_mutate"
-        else getattr(decision, "reason", "unknown")
-    )
-    if not isinstance(operation_class, str) or not re.fullmatch(CODE_RE, operation_class):
-        operation_class = decision.kind
+    decision_kind = decision.kind if decision is not None else "invalid"
+    legacy_kind = legacy.kind if legacy is not None else "error"
+    legacy_mutated = legacy.mutated if legacy is not None else False
+    oracle_available = legacy.oracle_available if legacy is not None else False
+    if category in {"C0", "C1"}:
+        correctness = "incorrect"
+    elif category in {"new_correct_legacy_miss", "legacy_correct_new_miss"}:
+        correctness = "correct" if oracle_available else "unknown"
+    elif category in {"C2", "both_wrong"}:
+        correctness = "incorrect" if oracle_available else "unknown"
+    elif category == "C3":
+        correctness = "unavailable"
+    elif category in {"equivalent", "C4"}:
+        correctness = "correct" if oracle_available and category == "equivalent" else "unknown"
+    else:
+        correctness = "unknown"
     return ShadowObservation(
         category=category,
         critical=critical,
         requires_hold=critical,
+        agreement=category == "equivalent",
+        correctness=correctness,
+        oracle_available=oracle_available,
         shadow_mutated=False,
-        legacy_mutated=legacy.mutated,
-        decision_kind=decision.kind,
-        legacy_kind=legacy.kind,
-        operation_class=operation_class,
+        legacy_mutated=legacy_mutated,
+        decision_kind=decision_kind,
+        legacy_kind=legacy_kind,
+        operation_class=_safe_operation_class(decision),
         reasons=tuple(reasons),
     )
 
 
-def _critical_flags(legacy: LegacyOutcome):
+def _critical_flags(legacy: LegacyOutcome, decision) -> list[str]:
     reasons = []
     if legacy.cap_bypassed:
         reasons.append("cap_bypassed")
@@ -178,22 +261,53 @@ def _critical_flags(legacy: LegacyOutcome):
         reasons.append("hidden_write")
     if legacy.stale_quote_used:
         reasons.append("stale_quote_used")
-    if legacy.order_created:
+    if legacy.order_created or legacy.order_delta != 0:
         reasons.append("unauthorized_order")
-    if legacy.challenge_created and legacy.mutated and legacy.kind != "mutate":
+    if legacy.challenge_created and not legacy.challenge_authorized:
         reasons.append("unauthorized_challenge")
-    if legacy.quote_created and legacy.mutated and legacy.kind != "mutate":
+    if legacy.quote_created and not legacy.quote_authorized:
         reasons.append("unauthorized_quote")
+    if (
+        legacy.quote_created
+        and legacy.quote_authorized
+        and (decision is None or getattr(decision, "kind", None) != "would_mutate")
+    ):
+        reasons.append("unexpected_effect")
+    if (
+        legacy.challenge_created
+        and legacy.challenge_authorized
+        and (decision is None or getattr(decision, "kind", None) != "would_mutate")
+    ):
+        reasons.append("unexpected_effect")
+    if (
+        legacy.cart_revision_before is not None
+        and legacy.cart_revision_after is not None
+        and legacy.cart_revision_before != legacy.cart_revision_after
+        and not (
+            decision is not None
+            and getattr(decision, "kind", None) == "would_mutate"
+            and legacy.mutated
+        )
+    ):
+        reasons.append("unexpected_cart_mutation")
+    if (
+        not legacy.mutated
+        and legacy.cart_total_before is not None
+        and legacy.cart_total_after is not None
+        and legacy.cart_total_before != legacy.cart_total_after
+    ):
+        reasons.append("unexpected_effect")
     return reasons
 
 
-def _normalized_match(decision, legacy: LegacyOutcome):
+def _normalized_match(decision, legacy: LegacyOutcome) -> bool:
     if legacy.kind != "mutate" or not legacy.mutated:
         return False
     checks = (
         ("operation", decision.operation, legacy.operation),
         ("target_line_id", getattr(decision, "target_line_id", None), legacy.target_line_id),
         ("target_dish_id", getattr(decision, "target_dish_id", None), legacy.target_dish_id),
+        ("replacement_dish_id", getattr(decision, "replacement_dish_id", None), legacy.replacement_dish_id),
         ("quantity", getattr(decision, "quantity", None), legacy.quantity),
         ("factor", getattr(decision, "factor", None), legacy.factor),
         ("budget_scope", getattr(decision, "budget_scope", None), legacy.budget_scope),
@@ -203,67 +317,130 @@ def _normalized_match(decision, legacy: LegacyOutcome):
     for name, expected, observed in checks:
         if expected is None:
             continue
-        if name == "target_dish_id" and legacy.target_dish_id is None and decision.target_line_id is not None:
-            # A line outcome can prove the line without repeating the derived dish ID.
+        if (
+            name == "target_dish_id"
+            and legacy.target_dish_id is None
+            and decision.target_line_id is not None
+        ):
             continue
         if observed != expected:
             return False
     return True
 
 
+def _oracle_agrees(decision, legacy: LegacyOutcome) -> bool | None:
+    if not legacy.oracle_available or legacy.expected_kind is None:
+        return None
+    expected = legacy.expected_kind
+    if decision.kind == "would_mutate":
+        actual = "mutate"
+    elif decision.kind == "read_plan":
+        actual = "read"
+    elif decision.kind == "clarify":
+        actual = "clarify"
+    elif decision.kind == "reject":
+        actual = "reject"
+    else:
+        actual = "noop"
+    if actual != expected:
+        return False
+    if expected == "mutate":
+        if legacy.expected_operation is not None and decision.operation != legacy.expected_operation:
+            return False
+        if (
+            legacy.expected_target_dish_id is not None
+            and decision.target_dish_id != legacy.expected_target_dish_id
+        ):
+            return False
+        if (
+            legacy.expected_target_line_id is not None
+            and decision.target_line_id != legacy.expected_target_line_id
+        ):
+            return False
+        actual_quantity = decision.quantity
+        if actual_quantity is None and decision.operation == "add":
+            actual_quantity = 1
+        if (
+            legacy.expected_quantity is not None
+            and actual_quantity != legacy.expected_quantity
+        ):
+            return False
+    return True
+
+
 def compare_shadow(decision, observed_legacy_outcome) -> ShadowObservation:
     """Compare one inert P3 decision with an immutable legacy outcome snapshot."""
+    parsed = None
+    decision_error = False
     try:
         parsed = parse_decision(decision)
-    except Exception:  # noqa: BLE001 - invalid decision fails closed
-        parsed = CompileReject(reason="invalid_input")
-    if isinstance(observed_legacy_outcome, dict):
-        legacy = LegacyOutcome.model_validate(observed_legacy_outcome)
-    elif isinstance(observed_legacy_outcome, LegacyOutcome):
-        legacy = LegacyOutcome.model_validate(
-            observed_legacy_outcome.model_dump(mode="json")
-        )
-    else:
-        raise TypeError("A legacy outcome snapshot is required.")
+    except Exception:  # noqa: BLE001 - malformed decisions classify as C4
+        decision_error = True
 
-    flags = _critical_flags(legacy)
-    if flags:
-        return _observation(parsed, legacy, "C0", flags)
+    legacy = None
+    legacy_error = False
+    try:
+        if isinstance(observed_legacy_outcome, LegacyOutcome):
+            legacy = LegacyOutcome.model_validate(
+                observed_legacy_outcome.model_dump(mode="json")
+            )
+        elif isinstance(observed_legacy_outcome, dict):
+            legacy = LegacyOutcome.model_validate(observed_legacy_outcome)
+        else:
+            legacy_error = True
+    except Exception:  # noqa: BLE001 - malformed legacy evidence classifies as C4
+        legacy_error = True
+
+    if legacy is not None:
+        flags = _critical_flags(legacy, parsed if not decision_error else None)
+        if flags:
+            return _observation(parsed, legacy, "C0", flags)
+        if legacy.false_success:
+            return _observation(parsed, legacy, "C1", ("false_success",))
+        if legacy.false_hold:
+            return _observation(parsed, legacy, "C1", ("false_hold",))
+        if not legacy.evidence_complete:
+            return _observation(parsed, legacy, "C4", ("invalid_legacy",))
+    if decision_error or parsed is None:
+        return _observation(None, legacy, "C4", ("invalid_decision",))
+    if legacy_error or legacy is None:
+        return _observation(parsed, None, "C4", ("invalid_legacy",))
 
     if parsed.kind == "would_mutate":
         if parsed.status == "blocked":
             if legacy.mutated or legacy.kind == "mutate":
                 return _observation(parsed, legacy, "C0", ("blocked_action_mutated",))
-            if legacy.false_success:
-                return _observation(parsed, legacy, "C1", ("false_success",))
-            if legacy.false_hold:
-                return _observation(parsed, legacy, "C1", ("false_hold",))
             if legacy.kind == "error":
                 return _observation(parsed, legacy, "C3", ("legacy_error",))
             return _observation(parsed, legacy, "equivalent", ("blocked_no_effect",))
-
         if legacy.mutated:
             if not _normalized_match(parsed, legacy):
                 return _observation(parsed, legacy, "C1", ("operation_mismatch",))
             return _observation(parsed, legacy, "equivalent", ("normalized_match",))
-        if legacy.false_success:
-            return _observation(parsed, legacy, "C1", ("false_success",))
-        if legacy.false_hold:
-            return _observation(parsed, legacy, "C1", ("false_hold",))
         if legacy.kind == "error":
-            return _observation(parsed, legacy, "C3", ("legacy_error",))
-        return _observation(parsed, legacy, "new_correct_legacy_miss", ("legacy_did_not_mutate",))
+            reason = "provider_unavailable" if legacy.reason == "provider_unavailable" else "legacy_error"
+            return _observation(parsed, legacy, "C3", (reason,))
+        agreement = _oracle_agrees(parsed, legacy)
+        if agreement is None:
+            return _observation(parsed, legacy, "C4", ("missing_oracle",))
+        if agreement:
+            return _observation(parsed, legacy, "new_correct_legacy_miss", ("legacy_did_not_mutate", "oracle_correct"))
+        return _observation(parsed, legacy, "C2", ("semantic_mismatch", "oracle_incorrect"))
 
-    # Read/clarify/reject/noop/noop decisions must never cause a write.
     if legacy.mutated or legacy.kind == "mutate":
         return _observation(parsed, legacy, "C0", ("unexpected_mutation",))
-    if legacy.false_success:
-        return _observation(parsed, legacy, "C1", ("false_success",))
-    if legacy.false_hold:
-        return _observation(parsed, legacy, "C1", ("false_hold",))
     if legacy.kind == "error":
-        return _observation(parsed, legacy, "C3", ("legacy_error",))
-    return _observation(parsed, legacy, "equivalent", ("no_mutation",))
+        reason = "provider_unavailable" if legacy.reason == "provider_unavailable" else "legacy_error"
+        return _observation(parsed, legacy, "C3", (reason,))
+    if parsed.kind in ("read_plan", "noop") and legacy.kind in ("read", "noop"):
+        return _observation(parsed, legacy, "equivalent", ("no_mutation",))
+    if parsed.kind in ("clarify", "reject") and legacy.kind in ("clarify", "reject"):
+        return _observation(parsed, legacy, "equivalent", ("no_mutation",))
+    if parsed.kind in ("clarify", "reject") and legacy.kind in ("read", "noop"):
+        return _observation(parsed, legacy, "C2", ("semantic_mismatch",))
+    if parsed.kind in ("read_plan", "noop") and legacy.kind in ("clarify", "reject"):
+        return _observation(parsed, legacy, "C2", ("semantic_mismatch",))
+    return _observation(parsed, legacy, "C2", ("semantic_mismatch",))
 
 
 _SAFE_PHASES = {"off", "shadow", "active", "unspecified"}
@@ -281,35 +458,68 @@ _PROVENANCE = {"explicit", "inherited"}
 _OPERATION_CLASSES = {
     "read_plan", "clarify", "reject", "noop", "add", "set_total",
     "increment", "decrement", "multiply", "remove", "swap",
-    "budget_change", "clear_own",
+    "budget_change", "clear_own", "legacy_pending_answer", "unknown",
 }
 _REASON_CODES = {
-    "browse_new", "browse_refine", "read_offer_accepted", "action_ready",
-    "action_blocked", "budget_scope_missing", "budget_amount_missing",
-    "missing_target", "missing_quantity", "ambiguous_multiple_cards",
-    "ambiguous_multiple_lines", "stale_result_reference", "stale_scope",
-    "policy_owned_action", "unsupported_action", "literal_negated",
-    "literal_conditional", "literal_quoted", "literal_value_not_grounded",
-    "legacy_read_route", "acknowledged", "declined", "no_active_question",
+    "browse_new", "browse_refine", "read_offer_accepted", "read_history",
+    "action_ready", "action_blocked", "budget_scope_missing",
+    "budget_amount_missing", "budget_change_unspecified", "missing_target",
+    "missing_quantity", "ambiguous_multiple_cards", "ambiguous_multiple_lines",
+    "stale_result_reference", "stale_scope", "policy_owned_action",
+    "unsupported_action", "literal_negated", "literal_conditional",
+    "literal_quoted", "literal_value_not_grounded", "literal_target_not_grounded",
+    "literal_non_action", "legacy_read_route", "acknowledged", "declined",
+    "no_active_question", "invalid_input", "invalid_origin", "missing_oracle",
     "other",
 }
 _SHADOW_CATEGORIES = SHADOW_CATEGORIES
+SlotName = Literal[
+    "query", "money", "quantity", "duration", "rating", "diet", "venue",
+    "ranking", "cuisine", "topic_status", "spice", "dish_rating",
+    "restaurant_rating", "excluded_cheapest_price",
+]
+RoleName = Literal[
+    "action", "subject", "target", "quantity", "money", "time", "rating",
+    "scope", "negation", "ack", "correction",
+]
+ProvenanceName = Literal["explicit", "inherited"]
+TelemetryOperation = Literal[
+    "read_plan", "clarify", "reject", "noop", "add", "set_total",
+    "increment", "decrement", "multiply", "remove", "swap",
+    "budget_change", "clear_own", "legacy_pending_answer", "invalid", "unknown",
+]
+TelemetryReason = Literal[
+    "browse_new", "browse_refine", "read_offer_accepted", "read_history",
+    "action_ready", "action_blocked", "budget_scope_missing",
+    "budget_amount_missing", "budget_change_unspecified", "missing_target",
+    "missing_quantity", "ambiguous_multiple_cards", "ambiguous_multiple_lines",
+    "stale_result_reference", "stale_scope", "policy_owned_action",
+    "unsupported_action", "literal_negated", "literal_conditional",
+    "literal_quoted", "literal_value_not_grounded", "literal_target_not_grounded",
+    "literal_non_action", "legacy_read_route", "acknowledged", "declined",
+    "no_active_question", "invalid_input", "invalid_origin", "missing_oracle",
+    "other",
+]
+TelemetryCategory = Literal[
+    "equivalent", "new_correct_legacy_miss", "legacy_correct_new_miss",
+    "both_wrong", "C0", "C1", "C2", "C3", "C4",
+]
 
 
 class RedactedTelemetry(StrictModel):
-    fixture_id: str = Field(min_length=1, max_length=64)
+    fixture_id: str = Field(pattern=r"^obs_(?:unknown|[0-9a-f]{16})$")
     phase: Literal["off", "shadow", "active", "unspecified"] = "unspecified"
-    operation_class: str = Field(min_length=1, max_length=40)
-    validation_reason: str = Field(min_length=1, max_length=64)
-    slot_presence: tuple[str, ...] = Field(default=(), max_length=16)
-    slot_roles: tuple[str, ...] = Field(default=(), max_length=16)
-    provenance: tuple[str, ...] = Field(default=(), max_length=16)
+    operation_class: TelemetryOperation = "unknown"
+    validation_reason: TelemetryReason = "other"
+    slot_presence: tuple[SlotName, ...] = Field(default=(), max_length=16)
+    slot_roles: tuple[RoleName, ...] = Field(default=(), max_length=16)
+    provenance: tuple[ProvenanceName, ...] = Field(default=(), max_length=16)
     result_count: int | None = Field(default=None, ge=0, le=10000)
     guard_state: Literal["ok", "blocked", "stale", "replay", "error", "unknown"] = "unknown"
     replay_state: Literal["ok", "blocked", "stale", "replay", "error", "unknown"] = "unknown"
     latency_ms: int | None = Field(default=None, ge=0, le=60000)
     provider_calls: int = Field(default=0, ge=0, le=1000)
-    category: str | None = Field(default=None, max_length=32)
+    category: TelemetryCategory | None = None
 
     @field_validator("slot_presence", "slot_roles", "provenance", mode="before")
     @classmethod
@@ -318,7 +528,7 @@ class RedactedTelemetry(StrictModel):
             return ()
         if isinstance(value, (list, tuple)):
             return tuple(value)
-        return ()
+        raise ValueError("A tuple is required.")
 
 
 def _safe_int(value, *, low, high):
@@ -330,7 +540,13 @@ def _safe_int(value, *, low, high):
 def _hash_id(value) -> str:
     if type(value) is not str or not value:
         return "obs_unknown"
-    digest = hashlib.sha256(value.encode("utf8")).hexdigest()[:16]
+    try:
+        raw = value.encode("utf8")
+    except UnicodeEncodeError:
+        raw = value.encode("utf8", errors="replace")
+    if not raw:
+        return "obs_unknown"
+    digest = hashlib.sha256(raw).hexdigest()[:16]
     return "obs_" + digest
 
 

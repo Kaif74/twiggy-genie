@@ -16,7 +16,7 @@ from sqlalchemy import func, select, update
 from . import commerce as co
 from . import db as d
 from .catalog import catalogue
-from .history_epoch import CAPABILITY_EPOCH, memory_epoch_matches
+from .history_epoch import CAPABILITY_EPOCH, memory_epoch, memory_epoch_matches
 from .pending import (
     BudgetQuestion,
     CheckoutFirst,
@@ -49,6 +49,10 @@ class Admission:
     view_id: str | None = None
     selection: dict | None = None
     cart_revision: int = 0
+    payload_fingerprint: str = ""
+    memory_enabled: bool = False
+    memory_epoch: int | None = None
+    profile_version: int | None = None
 
 
 def hash_object(value):
@@ -308,9 +312,13 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
                 lease=d.digest(raw_lease), status="running", cart_revision=c.revision,
             )
         )
+        preferences = user.preferences if isinstance(user.preferences, dict) else {}
+        enabled = preferences.get("enabled") is True
         return Admission(
             user.id, c.id, key, rid, chat.revision, chat.generation,
             raw_lease, dict(chat.state), view_id, selection, c.revision,
+            payload, enabled, memory_epoch(preferences) if enabled else None,
+            getattr(user, "version", None),
         )
 
 
