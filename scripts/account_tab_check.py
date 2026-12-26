@@ -2,7 +2,7 @@
 
 from uuid import uuid4
 
-from playwright.sync_api import expect
+from playwright.sync_api import Error, expect
 
 
 def check_account_tabs(browser, url):
@@ -94,7 +94,43 @@ def check_account_tabs(browser, url):
             == ""
         )
         assert b.request.get(url + "/api/orders").json() == []
+        # An account switch wins over a pending reset from an old view.
+        field = b.get_by_label("Message Genie")
+        field.fill("Show dosa")
+        with b.expect_response(lambda response: response.url.endswith("/api/chat")) as sent:
+            b.get_by_role("button", name="Send", exact=True).click()
+        assert sent.value.ok
+        expect(field).to_be_enabled()
+        held_reset = []
+        b.route("**/api/chat/reset", lambda route: held_reset.append((route, route.fetch())))
+        b.locator(".sidebar").get_by_role("button", name="New chat", exact=True).click()
+        expect(field).to_be_disabled()
+        expect(b.locator(".sidebar").get_by_role("button", name="Explore menus", exact=True)).to_be_disabled()
+        for _ in range(100):
+            if held_reset:
+                break
+            b.wait_for_timeout(50)
+        assert len(held_reset) == 1 and held_reset[0][1].ok
+        a.get_by_role("button", name="Log out", exact=True).click()
+        expect(b.locator(".userbottom .user")).to_contain_text("Guest", timeout=30000)
+        route, response = held_reset.pop()
+        try:
+            route.fulfill(response=response)
+        except Error:
+            # Account invalidation reload already canceled the old request.
+            pass
+        b.unroute("**/api/chat/reset")
+        expect(field).to_be_enabled()
+        browse = b.locator(".sidebar").get_by_role("button", name="Explore menus", exact=True)
+        expect(browse).to_be_enabled()
+        browse.click()
+        current = b.get_by_role("dialog", name="Explore menus", exact=True)
+        expect(current).to_be_visible()
+        current.get_by_role("button", name="Close", exact=True).click()
+        assert b.request.get(url + "/api/cart").json()["items"] == []
+        assert b.request.get(url + "/api/orders").json() == []
         assert not errors, errors
+        print("PASS account switch during held scoped reset", flush=True)
         print("PASS two-tab logout, signup, login, profile integrity", flush=True)
     finally:
         context.close()

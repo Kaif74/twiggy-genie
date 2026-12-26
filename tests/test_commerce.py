@@ -350,7 +350,7 @@ async def test_group_member_joining_with_new_allergy_blocks_conflicts_without_na
 
     blocked = quote(host_raw, cart_id=group_id)
     assert blocked.ok is False and blocked.code == "ALLERGEN"
-    assert blocked.message == "This item conflicts with an allergy."
+    assert blocked.message == "This item conflicts with an allergy or ingredient restriction."
     assert "Host Alpha" not in blocked.message and "Guest Beta" not in blocked.message
 
     line = item(view(host_raw, group_id), "D0010")

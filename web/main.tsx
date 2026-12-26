@@ -74,6 +74,8 @@ type Line = {
 type Basket = {
   items: Line[];
   budget: number;
+  order_limit?: number | null;
+  owner_saved_budget?: number | null;
   total: number;
   eta_minutes: number;
   revision: number;
@@ -84,6 +86,19 @@ type Basket = {
   blockers: string[];
   members: string[];
   closed: boolean;
+};
+type BudgetRead = {
+  owner: string;
+  scope: string;
+  cartId: string;
+  status: "loading" | "ready" | "unavailable";
+  basket?: Basket;
+};
+type ProfileRead = {
+  owner: string;
+  scope: string;
+  status: "loading" | "ready" | "unavailable";
+  profile?: User;
 };
 type Order = {
   order_id: string;
@@ -104,11 +119,15 @@ const fallbackText: Record<string, string> = {
   configuration: "AI isn't configured",
   provider: "DeepSeek request failed. Try again shortly",
 };
+type ResultSet = { id: string; expires: number; cart_revision: number };
+type ChatSelection = { dish_id: string; result_set_id: string | null; shared: boolean };
 type Chat = {
   text: string;
   kind?: string;
   mine?: boolean;
   options?: Dish[];
+  result_set?: ResultSet;
+  turnId?: string;
   cart?: Basket;
   trace?: Trace[];
   order?: Order;
@@ -223,17 +242,20 @@ function IconBtn({
   children,
   onClick,
   cls = "",
+  disabled = false,
 }: {
   title: string;
   children: React.ReactNode;
   onClick: React.MouseEventHandler<HTMLButtonElement>;
   cls?: string;
+  disabled?: boolean;
 }) {
   return (
     <button
       className={"icon " + cls}
       aria-label={title}
       title={title}
+      disabled={disabled}
       onClick={onClick}
     >
       {children}
@@ -300,7 +322,9 @@ function ProfileEditor({
   auth?: boolean;
 }) {
   const [profile, set] = useState<Profile>(user.profile);
-  const [name, setName] = useState(user.demo ? "" : user.name);
+  // A guest may save a real display name without signing up. Only the
+  // registration form should start with an empty name for a guest.
+  const [name, setName] = useState(auth && user.demo ? "" : user.name);
   const [signup, sign] = useState(true);
   const [prefs, update] = useState(user.preferences);
   const [error, fail] = useState("");
@@ -396,7 +420,7 @@ function ProfileEditor({
               </select>
             </label>
             <label>
-              Budget (₹)
+              Saved budget (₹)
               <input
                 min={0}
                 max={1000000}
@@ -409,6 +433,10 @@ function ProfileEditor({
               />
             </label>
           </div>
+          <small>
+            Saved budget is your usual spending preference. Changing it does not
+            remove an explicit order cap.
+          </small>
           <label>
             Delivery address
             <input
@@ -548,10 +576,87 @@ function ProfileEditor({
     </form>
   );
 }
+function BudgetDetails({
+  cart,
+  canPrepare,
+  hasDraft,
+  prepare,
+  preferences,
+  refresh,
+}: {
+  cart: Basket;
+  canPrepare: boolean;
+  hasDraft: boolean;
+  prepare: () => void;
+  preferences: React.MouseEventHandler<HTMLButtonElement>;
+  refresh: () => void;
+}) {
+  const capKnown = cart.order_limit !== undefined;
+  const canManage = cart.host && !cart.closed;
+  return (
+    <div className="form">
+      <p>
+        <b>Current effective limit: ₹{cart.budget}</b>
+        <br />
+        ₹{cart.total} spent
+      </p>
+      <p>
+        <b>Explicit order cap:</b>{" "}
+        {!capKnown
+          ? "Unavailable. Reopen the cart to refresh."
+          : cart.order_limit === null
+            ? "Not set"
+            : "₹" + cart.order_limit}
+      </p>
+      {canManage ? (
+        <>
+          <p>
+            <b>Your saved budget: ₹{cart.owner_saved_budget}</b>
+            <br />
+            Your saved budget is your usual spending preference, while an
+            explicit order cap applies to this cart. The effective limit is
+            the lower of that cap and your saved budget (or an already-approved
+            one-time allowance). Changing the saved budget cannot override
+            an explicit cap.
+          </p>
+          <p className="fine">
+            To change this cart's cap deliberately, prepare the limit command
+            below, enter the amount (0–999999) and send it in chat. This does not change
+            your saved budget. Review the cart again before confirming.
+          </p>
+          <button
+            className="primary"
+            disabled={!capKnown || !canPrepare || hasDraft}
+            onClick={prepare}
+          >
+            Prepare order-limit change in chat
+          </button>
+          {hasDraft && (
+            <small>Finish or clear your current chat draft first.</small>
+          )}
+          <small>Nothing changes until you review and send the command.</small>
+        </>
+      ) : (
+        <p>
+          {cart.closed
+            ? "This cart is closed."
+            : "Only the group host can change the group order limit. Your saved budget does not change the group's limit."}
+        </p>
+      )}
+      <small>Checked when opened. Refresh to check for changes from another tab.</small>
+      <button type="button" onClick={refresh}>Refresh budget</button>
+      <button type="button" onClick={preferences}>
+        Edit my saved budget in Preferences
+      </button>
+    </div>
+  );
+}
 function App() {
   const joiningGroup = useRef(false);
   const [user, U] = useState<User>(),
     [cart, C] = useState<Basket>(),
+    [budgetView, setBudgetView] = useState<BudgetRead>(),
+    [profileView, setProfileView] = useState<ProfileRead>(),
     [orders, O] = useState<Order[]>([]),
     [historyState, historyStatus] = useState<
       "loading" | "ready" | "unavailable"
@@ -607,7 +712,9 @@ function App() {
   );
   const error = (e: unknown) => E(e instanceof Error ? e.message : String(e));
   const orderRead = useRef(0),
-    cartRead = useRef(0);
+    cartRead = useRef(0),
+    budgetRead = useRef(0),
+    profileRead = useRef(0);
   const activeModal = useRef(modal);
   activeModal.current = modal;
   const recoveryAccount = useRef<string | null>(null);
@@ -615,7 +722,68 @@ function App() {
     sending = useRef(false);
   const view = useRef({ user: user?.id, group });
   view.current = { user: user?.id, group };
+  // A mounted view owns its own conversational context. Never persist this
+  // identifier in shared/local storage or restore it into a blank transcript.
+  const chatView = useRef("");
+  if (!chatView.current) chatView.current = crypto.randomUUID();
+  const visibleVersion = useRef({ generation: 0, revision: 0 });
+  const activeTurn = useRef<{ id: string; controller: AbortController } | null>(null);
+  const resetting = useRef(false);
+  const preparedBudget = useRef<{
+    owner: string; cartId: string; scope: string; prefix: string;
+  } | null>(null);
+  function rotateChatView() {
+    // A prepared command and in-flight modal reads belong to the old view.
+    // Preserve ordinary drafts, not an order-limit command from another chat.
+    if (preparedBudget.current) {
+      preparedBudget.current = null;
+      I("");
+    }
+    ++budgetRead.current;
+    ++profileRead.current;
+    setBudgetView(undefined);
+    setProfileView(undefined);
+    const old = activeTurn.current;
+    activeTurn.current = null;
+    old?.controller.abort();
+    chatView.current = crypto.randomUUID();
+    visibleVersion.current = { generation: 0, revision: 0 };
+    sending.current = false;
+    resetting.current = false;
+    B(false);
+    rec.current?.abort?.();
+    window.speechSynthesis?.cancel();
+  }
   const recoveryPending = recovery === "checking" || recovery === "unavailable";
+
+  // A prepared limit command is bound to the view that requested it. A
+  // customer can edit the amount, but must not carry that command into a
+  // different account or personal/group cart. Ordinary drafts are untouched.
+  useLayoutEffect(() => {
+    const draft = preparedBudget.current;
+    if (draft && (draft.owner !== user?.id || draft.cartId !== (group || user?.id) || draft.scope !== chatView.current)) {
+      preparedBudget.current = null;
+      I("");
+      E("The prepared order-limit command was cleared because your cart changed.");
+    }
+  }, [user?.id, group]);
+
+  function preparedBudgetReady(text: string) {
+    const draft = preparedBudget.current;
+    if (!draft) return true;
+    if (draft.scope !== chatView.current || draft.owner !== view.current.user ||
+        draft.cartId !== (view.current.group || view.current.user)) return false;
+    const amount = text.slice(draft.prefix.length).trim();
+    return text.startsWith(draft.prefix) && /^\d{1,6}$/.test(amount);
+  }
+  function editDraft(text: string) {
+    const draft = preparedBudget.current;
+    if (draft && !text.startsWith(draft.prefix) && text !== draft.prefix.trimEnd()) {
+      // Replacing the command with unrelated text restores an ordinary draft.
+      preparedBudget.current = null;
+    }
+    I(text);
+  }
 
   async function readHistory() {
     const read = ++orderRead.current;
@@ -677,6 +845,69 @@ function App() {
       })
       .catch(error);
   }
+  function refreshProfile() {
+    const owner = view.current.user;
+    if (!owner || accountTransitioning) return;
+    const scope = chatView.current;
+    const read = ++profileRead.current;
+    setProfileView({ owner, scope, status: "loading" });
+    const current = () => read === profileRead.current && scope === chatView.current &&
+      view.current.user === owner && activeModal.current === "profile" &&
+      !accountTransitioning;
+    api("me")
+      .then((profile: User) => {
+        if (!current()) return;
+        if (profile?.id !== owner || !profile.profile || typeof profile.name !== "string")
+          throw Error("Current preferences unavailable.");
+        setProfileView({ owner, scope, status: "ready", profile });
+        U(profile);
+      })
+      .catch(() => {
+        if (current()) setProfileView({ owner, scope, status: "unavailable" });
+      });
+  }
+  function refreshBudget() {
+    const owner = view.current.user;
+    const selected = view.current.group;
+    const cartId = selected || owner;
+    if (!owner || !cartId || accountTransitioning) return;
+    const scope = chatView.current;
+    const read = ++budgetRead.current;
+    const version = ++cartRead.current;
+    setBudgetView({ owner, cartId, scope, status: "loading" });
+    const current = () => read === budgetRead.current && scope === chatView.current &&
+      view.current.user === owner && view.current.group === selected &&
+      activeModal.current === "budget" && !accountTransitioning;
+    api("cart" + (selected ? "?cart_id=" + encodeURIComponent(selected) : ""))
+      .then((basket: Basket) => {
+        if (!current()) return;
+        if (
+          basket?.cart_id !== cartId || !Array.isArray(basket.items) ||
+          typeof basket.revision !== "number" || typeof basket.budget !== "number" ||
+          typeof basket.total !== "number" || typeof basket.host !== "boolean" ||
+          (basket.order_limit !== null && typeof basket.order_limit !== "number") ||
+          (basket.host && typeof basket.owner_saved_budget !== "number")
+        ) throw Error("Current budget unavailable.");
+        setBudgetView({ owner, cartId, scope, status: "ready", basket });
+        if (version === cartRead.current) {
+          // A delayed HTTP response cannot overwrite a newer group event.
+          C((previous) => previous?.cart_id === cartId &&
+            previous.revision > basket.revision ? previous : basket);
+        }
+      })
+      .catch(() => {
+        if (current()) setBudgetView({ owner, cartId, scope, status: "unavailable" });
+      });
+  }
+  // Repeat the read if a newer cart revision arrives while the details are
+  // open. Do not display either an older snapshot or another cart as current.
+  useEffect(() => {
+    if (
+      modal === "budget" && budgetView?.status === "ready" && budgetView.basket &&
+      cart?.cart_id === budgetView.cartId && cart.revision > budgetView.basket.revision
+    ) refreshBudget();
+  }, [modal, cart?.cart_id, cart?.revision, budgetView]);
+
   // A lost receipt is not evidence of a failed checkout. Never replay the
   // mutation: invalidate older reads and reconcile the actual account state.
   async function reconcileInterruptedTurn(owner: string) {
@@ -728,6 +959,7 @@ function App() {
       if (basket.status === "fulfilled") {
         C(basket.value.basket);
         if (basket.value.closed) {
+          rotateChatView();
           G("");
           L("");
           share(false);
@@ -757,6 +989,8 @@ function App() {
     }
   }, [user?.id]);
   function newGroup(id: string) {
+    rotateChatView();
+    ++cartRead.current;
     setGroupNotice("");
     G(id);
     M([]);
@@ -770,8 +1004,7 @@ function App() {
     function reloadAccount() {
       setSessionChanging(true);
       try {
-        window.speechSynthesis?.cancel();
-        rec.current?.abort?.();
+        rotateChatView();
       } finally {
         location.reload();
       }
@@ -896,15 +1129,32 @@ function App() {
     const id = setTimeout(() => E(""), 5500);
     return () => clearTimeout(id);
   }, [err]);
-  async function send(text = input) {
-    if (!text.trim() || busy || !user || accountTransitioning) return;
-    I("");
+  async function send(text = input, selection?: ChatSelection) {
+    if (!text.trim() || busy || !user || accountTransitioning || resetting.current) return;
     if (
       sending.current ||
       recoveryPending ||
       (recovery === "checked" && text !== "Review cart")
     ) return;
+    const draft = preparedBudget.current;
+    if (draft && (draft.owner !== user.id || draft.cartId !== (group || user.id) ||
+                  draft.scope !== chatView.current)) {
+      preparedBudget.current = null;
+      I("");
+      E("The prepared order-limit command belonged to another chat. Prepare it again here.");
+      return;
+    }
+    if (text === input && !selection && !preparedBudgetReady(text)) return;
+    // Clear only after this turn actually passes admission.
+    preparedBudget.current = null;
+    I("");
     sending.current = true;
+    const rid = crypto.randomUUID(), scope = chatView.current;
+    const owner = user.id, selectedGroup = group;
+    const controller = new AbortController();
+    activeTurn.current = { id: rid, controller };
+    const current = () => !accountTransitioning && activeTurn.current?.id === rid &&
+      chatView.current === scope && view.current.user === owner && view.current.group === selectedGroup;
     setRecovery(null);
     B(true);
     show("");
@@ -919,50 +1169,74 @@ function App() {
           shared ? "Add shared dish" : "Add selected dish",
         ),
       },
-      { text: "", trace: [] },
+      { text: "", trace: [], turnId: rid },
     ]);
-    const last = (fn: (x: Chat) => Chat) =>
-      M((a) => [...a.slice(0, -1), fn(a[a.length - 1])]);
+    const last = (fn: (x: Chat) => Chat) => {
+      if (!current()) return;
+      // queued React updates can run after finally clears activeTurn. Match
+      // the immutable placeholder ID, not the array's latest entry.
+      M((a) => chatView.current === scope && view.current.user === owner && view.current.group === selectedGroup
+        ? a.map((message) => message.turnId === rid ? { ...fn(message), turnId: rid } : message)
+        : a);
+    };
     let receivedDone = false;
     try {
       const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...accountHeaders() },
+        signal: controller.signal,
         body: JSON.stringify({
           text,
-          cart_id: group || null,
-          request_id: crypto.randomUUID(),
+          cart_id: selectedGroup || null,
+          request_id: rid,
+          view_id: scope,
+          ...(selection ? { selection } : {}),
         }),
       });
-      if (res.status === 401 || res.status === 409) {
-        const failure = await res
-          .clone()
-          .json()
-          .catch(() => ({}));
-        if (res.status === 401 || failure.code === "ACCOUNT_CHANGED")
-          invalidateAccount();
+      if (!current()) return;
+      if (!res.ok) {
+        const failure = await res.clone().json().catch(() => ({}));
+        if (!current()) return;
+        if (res.status === 401 || failure.code === "ACCOUNT_CHANGED") invalidateAccount();
+        if (["STALE_SELECTION", "INVALID_SELECTION"].includes(failure.code)) {
+          // Validation failed before a mutation was admitted. Keep the cart
+          // and tell the customer to select from fresh results.
+          receivedDone = true;
+          last(() => ({ text: failure.message || "These options are no longer current. Ask for fresh suggestions.", kind: "blocked" }));
+          return;
+        }
+        throw Error(failure.message || "Message failed. Review your cart before retrying.");
       }
-      if (!res.ok || !res.body)
-        throw Error("Message failed. Review your cart before retrying.");
+      if (!res.body) throw Error("Reply unavailable. Review your cart before retrying.");
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       let carry = "";
       while (true) {
         const { value, done } = await reader.read();
-        if (accountTransitioning) {
+        if (!current()) {
           await reader.cancel();
-          throw Error("Your account is changing.");
+          return;
         }
         if (done) break;
         const parts = (carry + value).split("\n");
         carry = parts.pop() || "";
         for (const row of parts) {
           if (!row) continue;
+          if (!current()) return;
           const x = JSON.parse(row);
           if (x.error) throw Error(x.error);
           if (x.tool)
             last((m) => ({ ...m, trace: [...(m.trace || []), x.tool] }));
           if (x.delta) last((m) => ({ ...m, text: m.text + x.delta }));
           if (x.done) {
+            if (x.request_id !== undefined && x.request_id !== rid)
+              throw Error("A newer chat has replaced this reply.");
+            if (typeof x.generation === "number" && typeof x.revision === "number") {
+              const prior = visibleVersion.current;
+              if (x.generation < prior.generation ||
+                  (x.generation === prior.generation && x.revision < prior.revision))
+                throw Error("A newer chat has replaced this reply.");
+              visibleVersion.current = { generation: x.generation, revision: x.revision };
+            }
             receivedDone = true;
             last(() => x.done);
             if (sound && "speechSynthesis" in window) {
@@ -972,18 +1246,23 @@ function App() {
             }
             if (x.done.order) {
               load();
-              if (group) {
-                G("");
-                L("");
-                share(false);
+              if (selectedGroup) {
+                newGroup("");
+                // A completed receipt is useful history, but the personal
+                // cart now has a fresh conversation and no old options.
+                M([x.done]);
+                return;
               }
             }
-            if (x.done.kind === "memory") api("me").then(U);
+            if (x.done.kind === "memory") api("me").then((updated) => {
+              if (chatView.current === scope && view.current.user === owner) U(updated);
+            }).catch(error);
           }
         }
       }
       if (!receivedDone) throw Error("Reply ended before receipt");
     } catch {
+      if (!current()) return;
       if (!receivedDone) {
         last(() => ({
           text: "The reply was interrupted. The action may have completed; check your order history and cart before retrying.",
@@ -992,10 +1271,13 @@ function App() {
         await reconcileInterruptedTurn(user.id);
       }
     } finally {
-      sending.current = false;
-      B(false);
-      if (receivedDone) refresh();
-      textbox.current?.focus();
+      if (current()) {
+        activeTurn.current = null;
+        sending.current = false;
+        B(false);
+        if (receivedDone) refresh();
+        textbox.current?.focus();
+      }
     }
   }
   function dictate() {
@@ -1015,7 +1297,7 @@ function App() {
     rec.current = api;
     api.lang = "en-IN";
     api.onresult = (e: any) => {
-      I(e.results[0][0].transcript);
+      editDraft(e.results[0][0].transcript);
       textbox.current?.focus();
     };
     api.onerror = () => {
@@ -1065,8 +1347,11 @@ function App() {
       B(false);
     }
   }
-  function pick(id: string) {
-    send((group && shared ? "shared " : "add ") + id);
+  function pick(id: string, set?: ResultSet) {
+    const isShared = !!(group && shared);
+    send((isShared ? "shared " : "add ") + id, {
+      dish_id: id, result_set_id: set?.id ?? null, shared: isShared,
+    });
   }
   async function invite() {
     if (busy || recoveryPending || issuingInvite.current) return;
@@ -1124,13 +1409,26 @@ function App() {
     );
   }
   const profile = user?.profile;
+  const freshBudget = budgetView?.status === "ready" &&
+    budgetView.owner === user?.id && budgetView.cartId === (group || user?.id) &&
+    budgetView.scope === chatView.current &&
+    (cart?.cart_id !== budgetView.cartId ||
+      cart.revision <= (budgetView.basket?.revision ?? -1))
+    ? budgetView.basket
+    : undefined;
+  const resetInFlight = busy && resetting.current;
   const open =
     (id: string): React.MouseEventHandler<HTMLButtonElement> =>
     (event) => {
+      // An asynchronous New chat must finish before a different view opens.
+      // The ref closes the click-before-render window as well as disabled controls.
+      if (resetting.current) return;
       if (id && !modal) modalOpener.current = event.currentTarget;
       E("");
       setGroupNotice("");
       show(id);
+      if (id === "budget") refreshBudget();
+      if (id === "profile") refreshProfile();
     };
   const side = (
     <>
@@ -1142,57 +1440,64 @@ function App() {
       </div>
       <button
         className="new"
-        disabled={busy || recoveryPending}
+        disabled={!user || busy || recoveryPending || sessionChanging}
         onClick={async () => {
-          if (recovery === "checked") {
-            B(true);
-            try {
-              await api("chat/reset", { cart_id: group || null });
-              setRecovery(null);
-            } catch (e) {
-              error(e);
-              return;
-            } finally {
+          if (resetting.current || sending.current || !user) return;
+          const scope = chatView.current, owner = user.id, selected = group;
+          resetting.current = true;
+          B(true);
+          E("");
+          try {
+            await api("chat/reset", { cart_id: selected || null, view_id: scope });
+            if (chatView.current !== scope || view.current.user !== owner || view.current.group !== selected) return;
+            rotateChatView();
+            setRecovery(null);
+            show("");
+            M([]);
+            I("");
+            setTimeout(() => textbox.current?.focus(), 60);
+          } catch (e) {
+            if (chatView.current === scope)
+              E("Couldn't start a new chat. Your current conversation is still here; try New chat again.");
+          } finally {
+            if (chatView.current === scope) {
+              resetting.current = false;
               B(false);
             }
-          } else {
-            api("chat/reset", { cart_id: group || null }).catch(error);
           }
-          setTimeout(() => textbox.current?.focus(), 60);
-          show("");
-          M([]);
-          I("");
         }}
       >
         <Plus />
         New chat
       </button>
+      {resetInFlight && <small role="status">Starting a new chat…</small>}
       <section>
         <small>Workspace</small>
-        <button onClick={open("")} className="nav current">
+        <button disabled={resetInFlight} onClick={open("")} className="nav current">
           <MessageCircle />
           Genie chat
         </button>
-        <button onClick={open("browse")} className="nav">
+        <button disabled={resetInFlight} onClick={open("browse")} className="nav">
           <Utensils />
           Explore menus
         </button>
-        <button onClick={open("orders")} className="nav">
+        <button disabled={resetInFlight} onClick={open("orders")} className="nav">
           <History />
           My orders
         </button>
-        <button onClick={open("group")} className="nav">
+        <button disabled={resetInFlight} onClick={open("group")} className="nav">
           <Users />
           Group order
         </button>
       </section>
       <div className="userbottom">
-        <button className="nav" onClick={open("profile")}>
+        <button className="nav" disabled={resetInFlight} onClick={open("profile")}>
           <Settings2 />
           Preferences
         </button>
         <button
           className="user"
+          disabled={resetInFlight}
           onClick={open(user?.demo ? "auth" : "profile")}
         >
           <i>{user?.name.charAt(0).toUpperCase()}</i>
@@ -1230,7 +1535,7 @@ function App() {
         </span>
       </div>
       {group && (
-        <button className="groupinfo" onClick={open("group")}>
+        <button className="groupinfo" disabled={resetInFlight} onClick={open("group")}>
           <Users />
           {cart?.members.length} members · {cart?.host ? "Host" : "Guest"}
           <ChevronRight />
@@ -1249,7 +1554,7 @@ function App() {
             <br />
             to get started.
           </p>
-          <button onClick={open("browse")}>
+          <button disabled={resetInFlight} onClick={open("browse")}>
             Explore menus <ArrowUpRight size={16} />
           </button>
         </div>
@@ -1314,7 +1619,12 @@ function App() {
       <div className="budget" hidden={recoveryPending}>
         <div className="flex justify-between">
           <b>Order budget</b>
-          <button aria-label="Edit order budget" onClick={open("profile")}>
+          <button
+            aria-label="View order budget"
+            title="View order budget"
+            disabled={resetInFlight || !cart || cart.cart_id !== (group || user?.id)}
+            onClick={open("budget")}
+          >
             <SlidersHorizontal size={16} />
           </button>
         </div>
@@ -1361,7 +1671,7 @@ function App() {
       <aside className="sidebar">{side}</aside>
       <main>
         <header>
-          <IconBtn title="Navigation" cls="mobile" onClick={open("menu")}>
+          <IconBtn title="Navigation" cls="mobile" disabled={resetInFlight} onClick={open("menu")}>
             <Menu />
           </IconBtn>
           <div className="status">
@@ -1370,12 +1680,12 @@ function App() {
               <i /> Online
             </span>
           </div>
-          <button className="location" onClick={open("profile")}>
+          <button className="location" disabled={resetInFlight} onClick={open("profile")}>
             <MapPin />
             {profile?.city || "Locating…"}
             <ChevronDown />
           </button>
-          <IconBtn cls="carttoggle" title="Open cart" onClick={open("cart")}>
+          <IconBtn cls="carttoggle" title="Open cart" disabled={resetInFlight} onClick={open("cart")}>
             <ShoppingBag />
             {!!cart?.items.length && <em>{cart.items.length}</em>}
           </IconBtn>
@@ -1448,8 +1758,9 @@ function App() {
                         </div>
                         <button
                           aria-label={`Add ${d.name}, ₹${d.price}`}
-                          disabled={busy || !!recovery}
-                          onClick={() => pick(d.id)}
+                          disabled={busy || !!recovery || !m.result_set || i !== msg.length - 1 ||
+                            !cart || cart.revision !== m.result_set.cart_revision || Date.now() / 1000 >= m.result_set.expires}
+                          onClick={() => pick(d.id, m.result_set)}
                         >
                           ₹{d.price} <Plus />
                         </button>
@@ -1499,6 +1810,9 @@ function App() {
           )}
         </div>
         <footer>
+          {resetInFlight && !modal && (
+            <p className="mobile" role="status">Starting a new chat…</p>
+          )}
           {recovery && (
             <div role="status">
               <p>
@@ -1513,26 +1827,28 @@ function App() {
                   Retry status check
                 </button>
               )}
-              <button onClick={open("orders")}>View order history</button>
+              <button disabled={resetInFlight} onClick={open("orders")}>View order history</button>
             </div>
           )}
           <div className="prefs">
             {group && (
-              <button onClick={open("group")}>
+              <button disabled={resetInFlight} onClick={open("group")}>
                 <Users />
                 Group
               </button>
             )}
-            <button onClick={open("profile")}>
+            <button disabled={resetInFlight} onClick={open("profile")}>
               <Leaf />
               {diets[profile?.diet || "veg"]}
             </button>
             {!!profile?.allergens.length && (
-              <button onClick={open("profile")}>
+              <button disabled={resetInFlight} onClick={open("profile")}>
                 No {profile.allergens.map(pretty).join(", ")}
               </button>
             )}
-            <button onClick={open("profile")}>₹{profile?.budget} budget</button>
+            <button disabled={resetInFlight} onClick={open("profile")}>
+              ₹{profile?.budget} saved budget
+            </button>
           </div>
           <form
             className="composer"
@@ -1546,7 +1862,7 @@ function App() {
               aria-label="Message Genie"
               maxLength={800}
               value={input}
-              onChange={(e) => I(e.target.value)}
+              onChange={(e) => editDraft(e.target.value)}
               disabled={busy || !!recovery}
               placeholder={
                 listen
@@ -1572,6 +1888,7 @@ function App() {
               type="button"
               className={listen ? "icon on" : "icon"}
               title="Dictate a message"
+              disabled={busy || sessionChanging}
               onClick={(event) => {
                 if (!localStorage.voiceNotice) open("voice")(event);
                 else dictate();
@@ -1582,7 +1899,7 @@ function App() {
             <button
               aria-label="Send"
               className="send"
-              disabled={!input.trim() || busy || !!recovery || !user}
+              disabled={!input.trim() || !preparedBudgetReady(input) || busy || !!recovery || !user}
             >
               <ArrowUp />
             </button>
@@ -1612,6 +1929,7 @@ function App() {
               {
                 menu: "Menu",
                 profile: "Your preferences",
+                budget: "Order budget",
                 cart: "Cart",
                 group: "Group order",
                 browse: "Explore menus",
@@ -1624,21 +1942,87 @@ function App() {
         >
           {modal === "menu" && <div className="mobilemenu">{side}</div>}
           {modal === "cart" && basket}
-          {(modal === "profile" || modal === "auth") && (
+          {modal === "budget" && (
+            freshBudget ? (
+              <BudgetDetails
+                cart={freshBudget}
+                canPrepare={!busy && !recovery && !accountTransitioning}
+                hasDraft={!!input.trim()}
+                prepare={() => {
+                  // This is a draft, not an order cap change. The customer
+                  // must review and send the existing explicit host command.
+                  if (
+                    !freshBudget.host || freshBudget.closed || busy || recovery || input.trim() ||
+                    accountTransitioning || freshBudget.cart_id !== (group || user.id) ||
+                    view.current.user !== user.id || view.current.group !== group ||
+                    budgetView?.scope !== chatView.current || freshBudget.order_limit === undefined
+                  ) return;
+                  const prefix = freshBudget.group ? "set group limit " : "set limit ";
+                  // Do not copy a possibly stale amount into a new write.
+                  // The customer enters the exact desired cap and sends it.
+                  const command = prefix;
+                  const scope = chatView.current;
+                  preparedBudget.current = { owner: user.id, cartId: freshBudget.cart_id, scope, prefix };
+                  show("");
+                  I(command);
+                  setTimeout(() => {
+                    if (
+                      view.current.user !== user.id || view.current.group !== group ||
+                      chatView.current !== scope ||
+                      activeModal.current || textbox.current?.value !== command
+                    ) return;
+                    textbox.current.focus();
+                    textbox.current.setSelectionRange(prefix.length, command.length);
+                  }, 60);
+                }}
+                preferences={open("profile")}
+                refresh={refreshBudget}
+              />
+            ) : budgetView?.status === "unavailable" &&
+              budgetView.owner === user.id && budgetView.cartId === (group || user.id) && budgetView.scope === chatView.current ? (
+              <div className="form">
+                <p role="alert">Current budget unavailable. Retry to see the latest cart limit.</p>
+                <button type="button" onClick={refreshBudget}>Retry budget</button>
+                <button type="button" onClick={open("profile")}>
+                  Edit my saved budget in Preferences
+                </button>
+              </div>
+            ) : (
+              <p role="status">Loading the current cart budget…</p>
+            )
+          )}
+          {modal === "auth" && (
             <ProfileEditor
-              auth={modal === "auth"}
+              auth
               user={user}
-              save={(u) => {
-                if (modal === "auth") {
-                  publishAccountChange();
-                  return;
-                }
-                U(u);
-                show("");
-                M([]);
-                refresh();
-              }}
+              save={() => publishAccountChange()}
             />
+          )}
+          {modal === "profile" && (
+            profileView?.status === "ready" && profileView.owner === user.id && profileView.scope === chatView.current && profileView.profile ? (
+              <ProfileEditor
+                user={profileView.profile}
+                save={(u) => {
+                  if (accountTransitioning || u.id !== view.current.user) {
+                    invalidateAccount();
+                    return;
+                  }
+                  if (profileView.scope !== chatView.current) return;
+                  rotateChatView();
+                  U(u);
+                  show("");
+                  M([]);
+                  refresh();
+                }}
+              />
+            ) : profileView?.status === "unavailable" && profileView.owner === user.id && profileView.scope === chatView.current ? (
+              <div className="form">
+                <p role="alert">Current preferences unavailable. Retry before making changes.</p>
+                <button type="button" onClick={refreshProfile}>Retry preferences</button>
+              </div>
+            ) : (
+              <p role="status">Loading your current preferences…</p>
+            )
           )}
           {modal === "voice" && (
             <>
@@ -1751,6 +2135,10 @@ function App() {
           {modal === "browse" && (
             <BrowseMenus
               user={user}
+              cartId={group || user.id}
+              revision={cart?.cart_id === (group || user.id) ? cart.revision : undefined}
+              shared={!!group && shared}
+              refreshCart={refresh}
               search={search}
               setSearch={Q}
               pick={pick}
@@ -1774,12 +2162,20 @@ type RestaurantMatch = {
 
 function BrowseMenus({
   user,
+  cartId,
+  revision,
+  shared,
+  refreshCart,
   search,
   setSearch,
   pick,
   disabled,
 }: {
   user: User;
+  cartId: string;
+  revision?: number;
+  shared: boolean;
+  refreshCart: () => void;
   search: string;
   setSearch: (query: string) => void;
   pick: (id: string) => void;
@@ -1789,18 +2185,25 @@ function BrowseMenus({
   const [result, setResult] = useState<{
     user: User;
     query: string;
+    scope: string;
     retry: number;
     state: "loading" | "ready" | "unavailable";
     restaurants: RestaurantMatch[];
+    message?: string;
   }>();
+  const scope = new URLSearchParams({
+    cart_id: cartId,
+    shared: String(shared),
+    ...(revision === undefined ? {} : { expected_revision: String(revision) }),
+  }).toString();
   useEffect(() => {
     let current = true;
-    const identity = { user, query: search, retry };
+    const identity = { user, query: search, scope, retry };
     setResult({ ...identity, state: "loading", restaurants: [] });
     const timer = setTimeout(async () => {
       try {
         const data = await api(
-          "restaurants?query=" + encodeURIComponent(search),
+          "restaurants?" + scope + "&query=" + encodeURIComponent(search),
         );
         if (!Array.isArray(data?.restaurants)) throw Error("Invalid search response.");
         if (current)
@@ -1809,19 +2212,25 @@ function BrowseMenus({
             state: "ready",
             restaurants: data.restaurants,
           });
-      } catch {
+      } catch (err) {
         if (current)
-          setResult({ ...identity, state: "unavailable", restaurants: [] });
+          setResult({
+            ...identity,
+            state: "unavailable",
+            restaurants: [],
+            message: err instanceof ApiError && err.code === "UNVERIFIED_ALLERGEN"
+              ? err.message : undefined,
+          });
       }
     }, 180);
     return () => {
       current = false;
       clearTimeout(timer);
     };
-  }, [user, search, retry]);
+  }, [user, search, scope, retry]);
   // Do not render results for a previous query, even during the debounce.
   const view =
-    result?.user === user && result.query === search && result.retry === retry
+    result?.user === user && result.query === search && result.scope === scope && result.retry === retry
       ? result
       : undefined;
   return (
@@ -1836,15 +2245,16 @@ function BrowseMenus({
         />
       </label>
       <p className="fine">
-        {user.profile.city} · {diets[user.profile.diet]} · Profile filters
-        applied
+        {cartId === user.id
+          ? user.profile.city + " · " + diets[user.profile.diet] + " · Cart and profile filters applied"
+          : "Group delivery location · Group cart and dietary filters applied"}
       </p>
       {!view || view.state === "loading" ? (
         <p role="status">Searching menus…</p>
       ) : view.state === "unavailable" ? (
         <div>
-          <p role="alert">Search unavailable.</p>
-          <button onClick={() => setRetry((n) => n + 1)}>Retry search</button>
+          <p role="alert">{view.message || "Search unavailable."}</p>
+          <button onClick={() => { refreshCart(); setRetry((n) => n + 1); }}>Retry search</button>
         </div>
       ) : (
         <>
@@ -1852,7 +2262,7 @@ function BrowseMenus({
             <p>No matching menus. Try another search.</p>
           )}
           {view.restaurants.map((r) => (
-            <MenuCard key={r.id} r={r} pick={pick} disabled={disabled} />
+            <MenuCard key={r.id} r={r} pick={pick} disabled={disabled} scope={scope} refreshCart={refreshCart} />
           ))}
         </>
       )}
@@ -1864,30 +2274,38 @@ function MenuCard({
   r,
   pick,
   disabled,
+  scope,
+  refreshCart,
 }: {
   r: RestaurantMatch;
   pick: (id: string) => void;
   disabled: boolean;
+  scope: string;
+  refreshCart: () => void;
 }) {
   const [items, set] = useState<Dish[]>([]);
   const [status, setStatus] = useState<
     "idle" | "loading" | "ready" | "unavailable"
   >("idle");
   const inFlight = useRef(false);
+  const [message, setMessage] = useState("");
   async function loadMenu() {
     if (inFlight.current || status === "ready") return;
     inFlight.current = true;
     setStatus("loading");
+    setMessage("");
     try {
-      const data = await api("restaurants/" + r.id + "/menu");
+      const data = await api("restaurants/" + r.id + "/menu?" + scope);
       set(
         data.dishes.filter((dish: Dish) =>
           r.matching_dish_ids.includes(dish.id),
         ),
       );
       setStatus("ready");
-    } catch {
+    } catch (err) {
       set([]);
+      if (err instanceof ApiError && err.code === "UNVERIFIED_ALLERGEN")
+        setMessage(err.message);
       setStatus("unavailable");
     } finally {
       inFlight.current = false;
@@ -1909,8 +2327,8 @@ function MenuCard({
       {status === "loading" && <p role="status">Loading menu…</p>}
       {status === "unavailable" && (
         <div>
-          <p role="alert">Menu unavailable</p>
-          <button onClick={loadMenu}>Retry menu</button>
+          <p role="alert">{message || "Menu unavailable"}</p>
+          <button onClick={() => { refreshCart(); void loadMenu(); }}>Retry menu</button>
         </div>
       )}
       {status === "ready" && !items.length && (

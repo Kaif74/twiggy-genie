@@ -151,7 +151,9 @@ def catalogue(
     diet=None,
     allergens=None,
     max_price=None,
+    min_price=None,
     min_rating=None,
+    min_dish_rating=None,
     max_eta=None,
     min_spice=None,
     max_spice=None,
@@ -159,15 +161,48 @@ def catalogue(
     offset=0,
     include_closed=False,
     query_scope: Literal["any", "dish"] = "any",
+    cart_id=None,
+    expected_revision=None,
+    quantity=1,
+    shared=False,
 ):
+    for bound in (min_price, max_price):
+        if bound is not None and (type(bound) is not int or bound < 0):
+            raise ValueError("Price bounds must be nonnegative integer rupees.")
+    if min_price is not None and max_price is not None and min_price > max_price:
+        raise ValueError("Minimum price exceeds maximum price.")
+    if min_dish_rating is not None and (not math.isfinite(min_dish_rating) or not 0 <= min_dish_rating <= 5):
+        raise ValueError("Dish rating must be from 0 to 5.")
     p = user.profile
+    policy_rules = {}
+    if cart_id is not None:
+        from .policy import cart_read_policy
+
+        if type(quantity) is not int or not 1 <= quantity <= 100:
+            raise ValueError("Quantity must be between 1 and 100.")
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+            raise ValueError("Invalid cart revision.")
+        policy = cart_read_policy(db, user.id, cart_id, expected_revision, shared)
+        p = policy["profile"]
+        policy_rules = policy["rules"]
+        if city and city.lower().replace("bangalore", "bengaluru") != p["city"].lower():
+            raise Problem("CITY", "Outside the delivery city.")
+        # A hard cart cap cannot be relaxed by a wider browse filter. A saved
+        # profile budget is deliberately not a hard cap at catalogue time.
+        if (cap := policy_rules.get("max_total")) is not None:
+            unit_cap = cap // quantity
+            max_price = unit_cap if max_price is None else min(unit_cap, max_price)
+        if (eta_cap := policy_rules.get("max_eta")) is not None:
+            max_eta = eta_cap if max_eta is None else min(eta_cap, max_eta)
+    elif expected_revision is not None:
+        raise ValueError("Cart revision requires cart_id.")
     opened = open_ids(db)
     if restaurant_id and restaurant_id not in REST:
         raise Problem("NOT_FOUND", "Restaurant not found.", 404)
     if diet is not None and diet not in ("veg", "nonveg", "eggetarian", "jain"):
         raise ValueError("Unsupported diet")
     area = (city or p["city"]).lower().replace("bangalore", "bengaluru")
-    rules = {"diet": diet, "allergens": normalize(allergens or [])}
+    rules = combine(policy_rules, {"diet": diet, "allergens": normalize(allergens or [])})
     matches = {}
     for rid, r in REST.items():
         if restaurant_id and rid != restaurant_id:
@@ -190,15 +225,19 @@ def catalogue(
     terms = query.casefold().split()
     for did, d in DISH.items():
         r = matches.get(d["restaurant_id"])
-        if not r:
+        if not r or (cart_id is not None and not r["is_open"]):
             continue
         # A named restaurant can still have an empty filtered menu.
         if cuisine and cuisine.lower() not in r["cuisine"].lower():
             continue
+        if min_dish_rating is not None and d["rating"] < min_dish_rating:
+            continue
         eta = r["travel_minutes"] + d["prep_minutes"]
         if max_eta != None and eta > max_eta:
             continue
-        if max_price != None and d["price"] > max_price:
+        if max_price is not None and d["price"] > max_price:
+            continue
+        if min_price is not None and d["price"] < min_price:
             continue
         if min_spice != None and d["spice_level"] < min_spice:
             continue
