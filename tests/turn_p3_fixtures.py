@@ -10,7 +10,8 @@ from genie.state_resolver import (
     Resolution,
     WouldMutateDecision,
 )
-from tests.turn_p2_fixtures import card, result_set, snapshot
+from genie.turn_context import OperationOrigin
+from tests.turn_p2_fixtures import NOW, card, result_set, snapshot
 
 
 def dish(
@@ -26,11 +27,15 @@ def dish(
     open=True,
     spice_level=2,
     rating=4.5,
+    restaurant_id=None,
+    restaurant_rating=4.5,
+    eta_minutes=20,
 ):
     return {
         "dish_id": dish_id,
         "name": name,
         "restaurant": restaurant,
+        "restaurant_id": restaurant if restaurant_id is None else restaurant_id,
         "variant": variant,
         "unit_price": price,
         "veg_type": veg_type,
@@ -40,6 +45,8 @@ def dish(
         "open": open,
         "spice_level": spice_level,
         "rating": rating,
+        "restaurant_rating": restaurant_rating,
+        "eta_minutes": eta_minutes,
     }
 
 
@@ -75,6 +82,9 @@ def facts(
     generation=1,
     chat_revision=5,
     cart_revision=2,
+    policy_version=1,
+    profile_version=1,
+    membership_version=1,
     is_group=False,
     is_host=True,
     is_member=True,
@@ -87,6 +97,7 @@ def facts(
     extra_budget=None,
     lines=None,
     menu=None,
+    group_member_diets=(),
 ):
     return {
         "actor": actor,
@@ -95,6 +106,9 @@ def facts(
         "generation": generation,
         "chat_revision": chat_revision,
         "cart_revision": cart_revision,
+        "policy_version": policy_version,
+        "profile_version": profile_version,
+        "membership_version": membership_version,
         "is_group": is_group,
         "is_host": is_host,
         "is_member": is_member,
@@ -107,7 +121,27 @@ def facts(
         "extra_budget": extra_budget,
         "lines": list(lines or []),
         "menu": list(menu if menu is not None else [dish()]),
+        "group_member_diets": list(group_member_diets),
     }
+
+
+def default_origin():
+    return OperationOrigin(
+        actor="u1",
+        cart="u1",
+        scope_key="scope-a",
+        generation=1,
+        chat_revision=5,
+        cart_revision=2,
+        request_key="req-digest-1",
+        payload_fingerprint="payload-req-digest-1",
+        policy_version=1,
+        profile_version=1,
+        membership_version=1,
+        memory_enabled=True,
+        memory_epoch=0,
+        now=NOW,
+    )
 
 
 def mutate(operation="add", **overrides):
@@ -116,6 +150,7 @@ def mutate(operation="add", **overrides):
         "operation": operation,
         "status": "hypothetical",
         "preconditions": ("current_scope", "current_revision"),
+        "origin": default_origin(),
     }
     value.update(overrides)
     return Resolution(decision=WouldMutateDecision(**value))

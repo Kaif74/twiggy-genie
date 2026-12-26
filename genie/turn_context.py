@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from typing import Annotated, Any, Literal
@@ -37,6 +38,10 @@ DISH_CODE_RE = r"^D\d{4}$"
 OPTION_ALIAS_RE = r"^O[1-3]$"
 LINE_ALIAS_RE = r"^L(?:[1-9]|1\d|20)$"
 QUESTION_ID_RE = r"^q3_[0-9a-f]{24}$"
+MAX_INTERNAL_CHARS = 16_384
+MAX_INTERNAL_DEPTH = 16
+MAX_INTERNAL_VISITS = 8_192
+MAX_INT_DIGITS = 18
 
 
 class StrictModel(BaseModel):
@@ -45,6 +50,7 @@ class StrictModel(BaseModel):
         strict=True,
         frozen=True,
         allow_inf_nan=False,
+        revalidate_instances="always",
     )
 
 
@@ -89,6 +95,220 @@ def _digest_json(value) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def question_id_for(
+    *, actor, cart, scope_key, generation, issue_turn_revision,
+    cart_revision, request_digest, kind, requested_field, original_intent,
+    fields,
+) -> str:
+    fields_dump = (
+        fields.model_dump(mode="json")
+        if hasattr(fields, "model_dump")
+        else dict(fields)
+    )
+    payload = {
+        "actor": actor,
+        "cart": cart,
+        "scope": scope_key,
+        "generation": generation,
+        "issue_revision": issue_turn_revision,
+        "cart_revision": cart_revision,
+        "request": request_digest,
+        "kind": kind,
+        "requested_field": requested_field,
+        "original_intent": original_intent,
+        "fields": fields_dump,
+    }
+    return "q3_" + _digest_json(payload)[:24]
+
+
+def bounded_plain(value, *, strict_unicode=True):
+    """Convert a typed/container value with bounded depth, size and cycle checks."""
+    active = set()
+    budget = [MAX_INTERNAL_CHARS]
+    visits = [MAX_INTERNAL_VISITS]
+
+    def charge(amount):
+        budget[0] -= amount
+        if budget[0] < 0:
+            raise ValueError("Internal value exceeds the bounded size.")
+
+    def text(value):
+        if len(value) > MAX_INTERNAL_CHARS:
+            raise ValueError("Internal text exceeds the bounded size.")
+        if strict_unicode:
+            try:
+                value.encode("utf8")
+            except UnicodeEncodeError:
+                raise ValueError("Internal text is not valid Unicode.") from None
+        charge(len(value) + 2)
+        return value
+
+    def walk(node, depth):
+        visits[0] -= 1
+        if visits[0] < 0:
+            raise ValueError("Internal value exceeds the traversal budget.")
+        if depth > MAX_INTERNAL_DEPTH:
+            raise ValueError("Internal value is nested too deeply.")
+        if node is None:
+            charge(4)
+            return None
+        if type(node) is bool:
+            charge(5 if node else 4)
+            return node
+        if type(node) is int:
+            if abs(node) >= 10 ** MAX_INT_DIGITS:
+                raise ValueError("Internal integer exceeds the supported range.")
+            charge(len(str(node)))
+            return node
+        if type(node) is float:
+            if not math.isfinite(node):
+                raise ValueError("Internal number must be finite.")
+            charge(len(str(node)))
+            return node
+        if type(node) is str:
+            return text(node)
+        if isinstance(node, BaseModel):
+            marker = id(node)
+            if marker in active:
+                raise ValueError("Internal value contains a cycle.")
+            active.add(marker)
+            try:
+                fields = type(node).model_fields
+                data = node.__dict__
+                extra = getattr(node, "__pydantic_extra__", None)
+                if (
+                    type(data) is not dict
+                    or len(data) > len(fields)
+                    or set(data) - fields.keys()
+                    or extra
+                ):
+                    raise ValueError("Internal model has unexpected fields.")
+                return {
+                    key: walk(data[key], depth + 1)
+                    for key in fields
+                    if key in data
+                }
+            finally:
+                active.remove(marker)
+        if type(node) in (list, tuple):
+            marker = id(node)
+            if marker in active:
+                raise ValueError("Internal value contains a cycle.")
+            active.add(marker)
+            try:
+                if len(node) > MAX_INTERNAL_VISITS:
+                    raise ValueError("Internal collection is too large.")
+                items = [walk(item, depth + 1) for item in node]
+                return tuple(items) if type(node) is tuple else items
+            finally:
+                active.remove(marker)
+        if type(node) is dict:
+            marker = id(node)
+            if marker in active:
+                raise ValueError("Internal value contains a cycle.")
+            active.add(marker)
+            try:
+                if len(node) > MAX_INTERNAL_VISITS:
+                    raise ValueError("Internal mapping is too large.")
+                result = {}
+                for key, item in node.items():
+                    if type(key) is not str:
+                        raise ValueError("Internal mapping keys must be text.")
+                    result[text(key)] = walk(item, depth + 1)
+                return result
+            finally:
+                active.remove(marker)
+        raise ValueError("Internal value contains an unsupported type.")
+
+    return walk(value, 0)
+
+
+def validate_internal(model_type, value):
+    """Strictly validate an internal model after bounded defensive conversion."""
+    if not isinstance(model_type, type) or not issubclass(model_type, BaseModel):
+        raise TypeError("An internal model type is required.")
+    if type(value) is model_type or isinstance(value, model_type) or type(value) is dict:
+        data = bounded_plain(value)
+    else:
+        raise ValueError("An internal model or mapping is required.")
+    return model_type.model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# Frozen internal operation-origin and selected-evidence contract
+
+
+class SelectedEvidence(StrictModel):
+    """One normalized evidence binding carried from the P1 proposal boundary."""
+
+    slot: str = Field(min_length=1, max_length=40, pattern=r"^[a-z][a-z0-9_]*$")
+    role: tt.EvidenceRole
+    quote: str = Field(min_length=1, max_length=tt.MAX_QUOTE_CHARS)
+    occurrence: int = Field(default=0, ge=0, le=1000)
+    value: str | None = Field(default=None, max_length=160)
+
+    @field_validator("quote", "value")
+    @classmethod
+    def _safe_evidence_text(cls, value):
+        return None if value is None else _safe_text(value)
+
+
+class OperationOrigin(StrictModel):
+    """Trusted canonical origin for one admitted turn (never provider-visible)."""
+
+    actor: str = Field(min_length=1, max_length=128)
+    cart: str = Field(min_length=1, max_length=128)
+    scope_key: str = Field(min_length=1, max_length=128)
+    generation: int = Field(ge=0)
+    chat_revision: int = Field(ge=0)
+    cart_revision: int = Field(ge=0)
+    request_key: str = Field(min_length=1, max_length=128)
+    payload_fingerprint: str = Field(default="", max_length=128)
+    policy_version: int | None = Field(default=None, ge=0)
+    profile_version: int | None = Field(default=None, ge=0)
+    membership_version: int | None = Field(default=None, ge=0)
+    memory_enabled: bool = False
+    memory_epoch: int | None = Field(default=None, ge=0)
+    now: float
+    result_id: str | None = Field(default=None, max_length=128)
+    result_origin_revision: int | None = Field(default=None, ge=0)
+    result_expires: float | None = None
+    result_frame_digest: str | None = Field(default=None, max_length=128)
+    question_id: str | None = Field(default=None, max_length=64)
+    question_kind: str | None = Field(default=None, max_length=40)
+    question_issue_revision: int | None = Field(default=None, ge=0)
+    question_created_at: float | None = None
+    question_expires_at: float | None = None
+    question_request_digest: str | None = Field(default=None, max_length=128)
+
+    @field_validator("now", "result_expires", "question_created_at", "question_expires_at", mode="before")
+    @classmethod
+    def _finite_times(cls, value):
+        if value is None:
+            return None
+        return _as_float(value)
+
+    @field_validator("actor", "cart", "scope_key", "request_key")
+    @classmethod
+    def _required_safe_text(cls, value):
+        return _safe_text(value)
+
+    @field_validator("payload_fingerprint")
+    @classmethod
+    def _optional_fingerprint(cls, value):
+        if not value:
+            return value
+        return _safe_text(value)
+
+    @field_validator(
+        "result_id", "result_frame_digest", "question_id", "question_kind",
+        "question_request_digest",
+    )
+    @classmethod
+    def _optional_safe_text(cls, value):
+        return None if value is None else _safe_text(value)
+
+
 # ---------------------------------------------------------------------------
 # Pure mirrors of legacy browse/result/focus shapes
 
@@ -97,8 +317,8 @@ class BrowseMoney(StrictModel):
     minimum: int | None = Field(default=None, ge=0, le=MAX_MONEY)
     maximum: int | None = Field(default=None, ge=0, le=MAX_MONEY)
     scope: Literal["total", "unit", "remaining"] = "total"
-    minimum_inclusive: bool = Field(default=True, exclude=True)
-    maximum_inclusive: bool = Field(default=True, exclude=True)
+    minimum_inclusive: bool = True
+    maximum_inclusive: bool = True
 
     @model_validator(mode="after")
     def _ordered(self):
@@ -108,6 +328,17 @@ class BrowseMoney(StrictModel):
             and self.minimum > self.maximum
         ):
             raise ValueError("The minimum exceeds the maximum.")
+        if (
+            self.minimum is not None
+            and self.maximum is not None
+            and self.minimum == self.maximum
+            and not (self.minimum_inclusive and self.maximum_inclusive)
+        ):
+            raise ValueError("An equal strict money bound is empty.")
+        if self.maximum == 0 and not self.maximum_inclusive:
+            raise ValueError("A strict zero maximum is empty.")
+        if self.minimum == MAX_MONEY and not self.minimum_inclusive:
+            raise ValueError("A strict maximum-domain lower bound is empty.")
         return self
 
 
@@ -159,17 +390,17 @@ class BrowseState(StrictModel):
     language: Literal["en", "hi"] = "en"
     lowest_total: int | None = Field(default=None, ge=0, le=MAX_MONEY)
     minutes: int | None = Field(default=None, ge=0, le=1440)
+    minimum_minutes: int | None = Field(default=None, ge=0, le=1440)
+    maximum_minutes: int | None = Field(default=None, ge=0, le=1440)
     min_spice: int | None = Field(default=None, ge=0, le=5)
     max_spice: int | None = Field(default=None, ge=0, le=5)
     min_dish_rating: float | None = Field(default=None, ge=0, le=5)
-    max_dish_rating: float | None = Field(default=None, ge=0, le=5, exclude=True)
+    max_dish_rating: float | None = Field(default=None, ge=0, le=5)
     min_restaurant_rating: float | None = Field(default=None, ge=0, le=5)
-    max_restaurant_rating: float | None = Field(default=None, ge=0, le=5, exclude=True)
+    max_restaurant_rating: float | None = Field(default=None, ge=0, le=5)
     rating_pending: Literal["dish", "restaurant", "unspecified"] | None = None
     exclude_cheapest: bool = False
-    ranking_mode: Literal["default", "cheapest", "highest_rating", "fastest"] | None = Field(
-        default=None, exclude=True
-    )
+    ranking_mode: Literal["default", "cheapest", "highest_rating", "fastest"] | None = None
     excluded_cheapest_price: int | None = Field(default=None, ge=0, le=MAX_MONEY)
     diet: Literal["veg", "nonveg", "eggetarian", "jain"] | None = None
     city: str | None = Field(default=None, max_length=60)
@@ -201,6 +432,19 @@ class BrowseState(StrictModel):
         venues = data.get("venues")
         if isinstance(venues, list):
             data["venues"] = tuple(venues)
+        if data.get("maximum_minutes") is None and data.get("minutes") is not None:
+            data["maximum_minutes"] = data["minutes"]
+        if data.get("maximum_minutes") is not None and data.get("minutes") is None:
+            data["minutes"] = data["maximum_minutes"]
+        if data.get("minimum_minutes") is not None and data.get("maximum_minutes") is None:
+            # A minimum-only duration is not the legacy maximum `minutes` slot.
+            data["minutes"] = None
+        money = data.get("money")
+        if isinstance(money, dict):
+            money = dict(money)
+            money.setdefault("minimum_inclusive", True)
+            money.setdefault("maximum_inclusive", True)
+            data["money"] = money
         return data
 
     @field_validator("venues")
@@ -237,15 +481,47 @@ class BrowseState(StrictModel):
             raise ValueError("Provenance slots must be unique.")
         return value
 
+    @model_validator(mode="after")
+    def _ordered_bounds(self):
+        if (
+            self.min_dish_rating is not None
+            and self.max_dish_rating is not None
+            and self.min_dish_rating > self.max_dish_rating
+        ):
+            raise ValueError("The dish rating minimum exceeds the maximum.")
+        if (
+            self.min_restaurant_rating is not None
+            and self.max_restaurant_rating is not None
+            and self.min_restaurant_rating > self.max_restaurant_rating
+        ):
+            raise ValueError("The restaurant rating minimum exceeds the maximum.")
+        if (
+            self.minimum_minutes is not None
+            and self.maximum_minutes is not None
+            and self.minimum_minutes > self.maximum_minutes
+        ):
+            raise ValueError("The duration minimum exceeds the maximum.")
+        if (
+            self.min_spice is not None
+            and self.max_spice is not None
+            and self.min_spice > self.max_spice
+        ):
+            raise ValueError("The spice minimum exceeds the maximum.")
+        if self.money is not None and self.money.scope == "remaining" and not self.add_on:
+            raise ValueError("Remaining money scope requires add_on.")
+        if self.money is not None and self.money.scope != "remaining" and self.add_on:
+            raise ValueError("add_on is only valid for remaining money scope.")
+        return self
+
     @field_serializer("provenance")
     def _serialize_provenance(self, value):
         return {entry.slot: entry.source for entry in value}
 
-    def _source(self, *keys) -> Literal["explicit", "inherited"]:
+    def _source(self, *keys):
         for entry in self.provenance:
             if entry.slot in keys:
                 return entry.source
-        return "explicit"
+        return None
 
     def to_minimal(self) -> tt.BrowseContext:
         slots = []
@@ -271,17 +547,26 @@ class BrowseState(StrictModel):
             money = tt.MoneyConstraint(maximum=self.spend, scope="total")
             slots.append(("money", self._source("money", "spend")))
         quantity = None
-        has_quantity_prov = any(entry.slot == "quantity" for entry in self.provenance)
-        if self.quantity != 1 or has_quantity_prov:
+        if self.quantity != 1 or any(entry.slot == "quantity" for entry in self.provenance):
             quantity = self.quantity
-            slots.append((
-                "quantity",
-                self._source("quantity") if has_quantity_prov else "explicit",
-            ))
+            slots.append(("quantity", self._source("quantity")))
         duration = None
-        if self.minutes is not None and 1 <= self.minutes <= 1440:
-            duration = tt.DurationConstraint(maximum_minutes=self.minutes)
-            slots.append(("duration", self._source("minutes")))
+        max_minutes = (
+            self.maximum_minutes if self.maximum_minutes is not None else self.minutes
+        )
+        if self.minimum_minutes is not None or (
+            max_minutes is not None and 1 <= max_minutes <= 1440
+        ):
+            duration = tt.DurationConstraint(
+                minimum_minutes=self.minimum_minutes,
+                maximum_minutes=max_minutes if max_minutes is not None and max_minutes >= 1 else None,
+            )
+            slots.append((
+                "duration",
+                self._source(
+                    "minutes", "minimum_minutes", "maximum_minutes", "duration"
+                ),
+            ))
         dish_rating = None
         if self.min_dish_rating is not None or self.max_dish_rating is not None:
             dish_rating = tt.RatingBound(
@@ -290,7 +575,9 @@ class BrowseState(StrictModel):
             )
             slots.append((
                 "dish_rating",
-                self._source("dish_rating", "min_dish_rating", "max_dish_rating"),
+                self._source(
+                    "dish_rating", "rating", "min_dish_rating", "max_dish_rating"
+                ),
             ))
         restaurant_rating = None
         if self.min_restaurant_rating is not None or self.max_restaurant_rating is not None:
@@ -301,7 +588,8 @@ class BrowseState(StrictModel):
             slots.append((
                 "restaurant_rating",
                 self._source(
-                    "restaurant_rating", "min_restaurant_rating", "max_restaurant_rating"
+                    "restaurant_rating", "rating",
+                    "min_restaurant_rating", "max_restaurant_rating",
                 ),
             ))
         spice = None
@@ -335,6 +623,7 @@ class BrowseState(StrictModel):
         provenance = [
             tt.SlotProvenance(slot=slot, source=source)
             for slot, source in dict(slots).items()
+            if source is not None
         ]
         return tt.BrowseContext(
             query=self.query,
@@ -353,6 +642,25 @@ class BrowseState(StrictModel):
             legacy=None,
             provenance=provenance,
         )
+
+    def to_legacy_dict(self) -> dict:
+        """Export the exact legacy BrowseTask shape (no extended P1 fields)."""
+        data = self.model_dump(mode="json")
+        for field in (
+            "minimum_minutes", "maximum_minutes", "max_dish_rating",
+            "max_restaurant_rating", "ranking_mode",
+        ):
+            data.pop(field, None)
+        money = data.get("money")
+        if isinstance(money, dict):
+            data["money"] = {
+                key: money.get(key)
+                for key in ("minimum", "maximum", "scope")
+            }
+        data["provenance"] = {
+            entry.slot: entry.source for entry in self.provenance
+        }
+        return data
 
 
 class CardSnapshot(StrictModel):
@@ -407,6 +715,7 @@ class ProjectedOwnLine(StrictModel):
     quantity: int = Field(ge=1, le=100)
     line_total: int = Field(ge=0, le=MAX_MONEY)
     variant: str | None = Field(default=None, min_length=1, max_length=80)
+    restaurant: str | None = Field(default=None, min_length=1, max_length=80)
     currency: Literal["INR"] = "INR"
 
 
@@ -421,6 +730,9 @@ class ResultSetState(StrictModel):
     frame: BrowseState | None = None
     expires: float
     personalization_epoch: int | None = Field(default=None, ge=0)
+    actor: str | None = Field(default=None, min_length=1, max_length=128)
+    cart: str | None = Field(default=None, min_length=1, max_length=128)
+    scope_key: str | None = Field(default=None, min_length=1, max_length=128)
 
     @field_validator("expires", mode="before")
     @classmethod
@@ -657,6 +969,14 @@ class ReadOfferV2(PendingV2Base):
     max_spice: int | None = Field(default=None, ge=0, le=5)
     browse_task: BrowseState | None = None
 
+    @field_serializer("browse_task")
+    def _serialize_legacy_browse_task(self, value):
+        if value is None:
+            return None
+        if isinstance(value, BrowseState):
+            return value.to_legacy_dict()
+        return value
+
     @model_validator(mode="after")
     def _additional_offer_bounds(self):
         if self.purpose == "additional" and (
@@ -823,6 +1143,7 @@ class ClarificationQuestionV3(StrictModel):
     created_at: float
     expires_at: float
     history_epoch: int | None = Field(default=None, ge=0)
+    lineage_revision: int | None = Field(default=None, ge=0)
     attempts: int = Field(default=0, ge=0, le=MAX_ATTEMPTS)
     original_intent: OriginalIntent
     fields: PartialFields = Field(default_factory=PartialFields)
@@ -865,15 +1186,22 @@ class ClarificationQuestionV3(StrictModel):
         if self.expires_at > self.created_at + PENDING_TTL_SECONDS:
             raise ValueError("Question expiry exceeds the bounded TTL.")
         fields = self.fields
+        if not any(entry.request_digest == self.request_digest for entry in self.field_evidence):
+            raise ValueError("Field provenance must include the origin request proof.")
+        seen_proof = set()
         for entry in self.field_evidence:
-            if entry.request_digest != self.request_digest:
-                raise ValueError("Field provenance must belong to this request.")
+            marker = (entry.field, entry.request_digest)
+            if marker in seen_proof:
+                raise ValueError("Field provenance entries must be unique.")
+            seen_proof.add(marker)
         aliases = [item.alias for item in self.candidates]
         if len(aliases) != len(set(aliases)):
             raise ValueError("Candidate aliases must be unique.")
         private_ids = [item.private_id for item in self.candidates]
         if len(private_ids) != len(set(private_ids)):
             raise ValueError("Candidate proofs must be unique.")
+        if self.lineage_revision is not None and self.lineage_revision < self.issue_turn_revision:
+            raise ValueError("Question lineage revision cannot precede issuance.")
         if self.kind == "which_card":
             if self.origin_result is None:
                 raise ValueError("Card clarification requires origin result proof.")
@@ -887,14 +1215,13 @@ class ClarificationQuestionV3(StrictModel):
                 raise ValueError("Card clarification requires a positive cart operation.")
             if not 2 <= len(self.candidates) <= 3:
                 raise ValueError("Card clarification requires 2-3 bounded candidates.")
-            if len(self.candidates) != len(self.origin_result.options):
-                raise ValueError("Card candidates must match the origin result.")
-            for index, candidate in enumerate(self.candidates, start=1):
+            for candidate in self.candidates:
                 if not isinstance(candidate, CardCandidate):
                     raise TypeError("Card clarification requires card candidates.")
-                if candidate.alias != f"O{index}":
-                    raise ValueError("Card candidate aliases must follow origin order.")
-                if candidate.private_id != self.origin_result.options[index - 1]:
+                index = int(candidate.alias[1:]) - 1
+                if not 0 <= index < len(self.origin_result.options):
+                    raise ValueError("Card candidate alias is outside the origin result.")
+                if candidate.private_id != self.origin_result.options[index]:
                     raise ValueError("Card candidate proof must match origin result.")
         elif self.kind == "which_owned_line":
             if self.origin_result is not None:
@@ -907,11 +1234,9 @@ class ClarificationQuestionV3(StrictModel):
                 raise ValueError("Line clarification requires a positive line operation.")
             if not 2 <= len(self.candidates) <= 20:
                 raise ValueError("Line clarification requires bounded own-line candidates.")
-            for index, candidate in enumerate(self.candidates, start=1):
+            for candidate in self.candidates:
                 if not isinstance(candidate, LineCandidate):
                     raise TypeError("Line clarification requires line candidates.")
-                if candidate.alias != f"L{index}":
-                    raise ValueError("Line candidate aliases must follow current order.")
         elif self.kind == "which_quantity":
             if fields.quantity is not None:
                 raise ValueError("Quantity question cannot carry a filled quantity.")
@@ -985,9 +1310,14 @@ class AdmittedSnapshot(StrictModel):
     chat_revision: int = Field(ge=0)
     cart_revision: int = Field(ge=0)
     now: float
-    memory_enabled: bool = True
-    memory_epoch: int = Field(default=0, ge=0)
+    memory_enabled: bool = False
+    memory_epoch: int | None = Field(default=None, ge=0)
     request_digest: str = Field(default="", max_length=128)
+    request_key: str = Field(default="", max_length=128)
+    payload_fingerprint: str = Field(default="", max_length=128)
+    policy_version: int | None = Field(default=None, ge=0)
+    profile_version: int | None = Field(default=None, ge=0)
+    membership_version: int | None = Field(default=None, ge=0)
     state: dict[str, Any] = Field(default_factory=dict)
     visible_cards: tuple[CardSnapshot, ...] = Field(default=(), max_length=3)
     own_lines: tuple[OwnLineSnapshot, ...] = Field(default=(), max_length=20)
@@ -996,6 +1326,24 @@ class AdmittedSnapshot(StrictModel):
     @classmethod
     def _now(cls, value):
         return _as_float(value)
+
+    @field_validator("actor", "cart", "scope_key")
+    @classmethod
+    def _safe_scope_text(cls, value):
+        return _safe_text(value)
+
+    @field_validator("request_digest", "request_key", "payload_fingerprint")
+    @classmethod
+    def _safe_digest_text(cls, value):
+        if not value:
+            return value
+        return _safe_text(value)
+
+    @model_validator(mode="after")
+    def _memory_epoch_required_when_enabled(self):
+        if self.memory_enabled and self.memory_epoch is None:
+            raise ValueError("Enabled memory requires an explicit epoch.")
+        return self
 
     @field_validator("visible_cards", mode="before")
     @classmethod
@@ -1028,6 +1376,7 @@ ContextIssue = Literal[
     "stale_scope",
     "stale_generation",
     "stale_cart_revision",
+    "stale_revision",
     "stale_epoch",
     "disabled_memory",
 ]
@@ -1042,8 +1391,14 @@ class ImmutableTurnContext(StrictModel):
     cart_revision: int = Field(ge=0)
     now: float
     request_digest: str = Field(min_length=1, max_length=128)
+    request_key: str = Field(min_length=1, max_length=128)
+    payload_fingerprint: str = Field(default="", max_length=128)
+    policy_version: int | None = Field(default=None, ge=0)
+    profile_version: int | None = Field(default=None, ge=0)
+    membership_version: int | None = Field(default=None, ge=0)
     memory_enabled: bool
-    memory_epoch: int = Field(ge=0)
+    memory_epoch: int | None = Field(default=None, ge=0)
+    origin: OperationOrigin
     browse_context: BrowseState | None = None
     browse_issue: ContextIssue | None = None
     browse_personalization_epoch: int | None = Field(default=None, ge=0)
@@ -1147,15 +1502,60 @@ def _project_epoch(raw, *, memory_enabled, memory_epoch):
     return raw, None
 
 
+def _strip_history_fields(browse: BrowseState) -> BrowseState:
+    if (
+        browse.history_mode is None
+        and not browse.exclude_last
+        and not any(entry.source == "inherited" for entry in browse.provenance)
+    ):
+        return browse
+    data = browse.model_dump(mode="json")
+    data["history_mode"] = None
+    data["exclude_last"] = False
+    data["provenance"] = {
+        entry.slot: entry.source
+        for entry in browse.provenance
+        if entry.slot not in {"history_mode", "exclude_last"}
+        and entry.source != "inherited"
+    }
+    return BrowseState.model_validate(data)
+
+
+def _history_dependent_browse(browse: BrowseState | None) -> bool:
+    return bool(
+        browse is not None
+        and (
+            browse.history_mode is not None
+            or browse.exclude_last
+            or any(entry.source == "inherited" for entry in browse.provenance)
+        )
+    )
+
+
+def _valid_result_lineage(candidate: ResultSetState, raw: AdmittedSnapshot) -> ContextIssue | None:
+    if candidate.actor is None or candidate.cart is None or candidate.scope_key is None:
+        return "invalid"
+    if (
+        candidate.actor != raw.actor
+        or candidate.cart != raw.cart
+        or candidate.scope_key != raw.scope_key
+    ):
+        return "stale_scope"
+    if candidate.origin_revision > raw.chat_revision:
+        return "invalid"
+    if raw.chat_revision - candidate.origin_revision > 1:
+        return "stale_revision"
+    return None
+
+
 def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
-    """Project a deep-copied admitted snapshot into an immutable pure context."""
-    if isinstance(admitted_snapshot, AdmittedSnapshot):
-        raw_input = admitted_snapshot.model_dump()
-    elif isinstance(admitted_snapshot, dict):
-        raw_input = copy.deepcopy(admitted_snapshot)
+    """Project a bounded deep-copied admitted snapshot into a pure context."""
+    if isinstance(admitted_snapshot, (AdmittedSnapshot, dict)):
+        raw = AdmittedSnapshot.model_validate(
+            bounded_plain(admitted_snapshot, strict_unicode=False)
+        )
     else:
         raise TypeError("An admitted snapshot mapping is required.")
-    raw = AdmittedSnapshot.model_validate(raw_input)
     state = copy.deepcopy(raw.state)
     if not isinstance(state, dict):
         state = {}
@@ -1163,6 +1563,7 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
     request_digest = raw.request_digest or _digest_json([
         raw.scope_key, raw.generation, raw.chat_revision, raw.cart_revision,
     ])
+    request_key = raw.request_key or request_digest
 
     # Browse task + personalization epoch.
     browse = None
@@ -1185,6 +1586,16 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                 browse_issue = issue
             else:
                 browse_epoch = epoch
+                if not raw.memory_enabled and _history_dependent_browse(browse):
+                    if any(entry.source == "inherited" for entry in browse.provenance):
+                        browse = None
+                        browse_issue = "disabled_memory"
+                    else:
+                        try:
+                            browse = _strip_history_fields(browse)
+                        except (ValidationError, ValueError, TypeError):
+                            browse = None
+                            browse_issue = "invalid"
 
     # Result set + visible cards.
     result = None
@@ -1206,37 +1617,47 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
             elif candidate.cart_revision != raw.cart_revision:
                 result_issue = "stale_cart_revision"
             else:
-                epoch, issue = _project_epoch(
-                    candidate.personalization_epoch,
-                    memory_enabled=raw.memory_enabled,
-                    memory_epoch=raw.memory_epoch,
-                )
-                if issue is not None:
-                    result_issue = issue
+                lineage_issue = _valid_result_lineage(candidate, raw)
+                if lineage_issue is not None:
+                    result_issue = lineage_issue
                 else:
-                    result = candidate
+                    epoch, issue = _project_epoch(
+                        candidate.personalization_epoch,
+                        memory_enabled=raw.memory_enabled,
+                        memory_epoch=raw.memory_epoch,
+                    )
+                    if issue is not None:
+                        result_issue = issue
+                    elif not raw.memory_enabled and _history_dependent_browse(candidate.frame):
+                        result_issue = "disabled_memory"
+                    else:
+                        result = candidate
 
     visible_options = ()
     if result is not None:
         cards_by_id = {item.dish_id: item for item in raw.visible_cards}
         projected = []
-        for index, dish_id in enumerate(result.options, start=1):
-            item = cards_by_id.get(dish_id)
-            if item is None:
-                continue
-            projected.append(
-                ProjectedOption(
-                    alias=f"O{index}",
-                    dish_id=dish_id,
-                    label=item.label,
-                    restaurant=item.restaurant,
-                    unit_price=item.unit_price,
-                    eta_minutes=item.eta_minutes,
-                    quantity=item.quantity,
-                    variant=item.variant,
+        cards_valid = len(raw.visible_cards) == len(result.options)
+        if cards_valid:
+            for index, dish_id in enumerate(result.options, start=1):
+                item = cards_by_id.get(dish_id)
+                if item is None or item.quantity != result.quantity:
+                    cards_valid = False
+                    break
+                projected.append(
+                    ProjectedOption(
+                        alias=f"O{index}",
+                        dish_id=dish_id,
+                        label=item.label,
+                        restaurant=item.restaurant,
+                        unit_price=item.unit_price,
+                        eta_minutes=item.eta_minutes,
+                        quantity=item.quantity,
+                        variant=item.variant,
+                    )
                 )
-            )
-        visible_options = tuple(projected)
+        if cards_valid:
+            visible_options = tuple(projected)
 
     visible_own_lines = tuple(
         ProjectedOwnLine(
@@ -1247,6 +1668,7 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
             quantity=item.quantity,
             line_total=item.line_total,
             variant=item.variant,
+            restaurant=item.restaurant,
         )
         for index, item in enumerate(raw.own_lines, start=1)
     )
@@ -1301,6 +1723,12 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                     question = None
                     pending_issue = "invalid"
                 if question is not None:
+                    lineage_revision = (
+                        question.lineage_revision
+                        if question.lineage_revision is not None
+                        else question.issue_turn_revision
+                    )
+                    origin_result = question.origin_result
                     if (
                         question.actor != raw.actor
                         or question.cart != raw.cart
@@ -1311,29 +1739,42 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                         pending_issue = "stale_generation"
                     elif question.expected_cart_revision != raw.cart_revision:
                         pending_issue = "stale_cart_revision"
+                    elif question.created_at > raw.now:
+                        pending_issue = "invalid"
                     elif question.expires_at <= raw.now:
                         pending_issue = "expired"
-                    elif question.issue_turn_revision > raw.chat_revision or (
-                        question.origin_result is not None
-                        and (
-                            question.origin_result.generation != raw.generation
-                            or question.origin_result.cart_revision != raw.cart_revision
-                        )
+                    elif (
+                        question.expires_at > question.created_at + PENDING_TTL_SECONDS
+                        or question.issue_turn_revision > raw.chat_revision
+                        or lineage_revision > raw.chat_revision
                     ):
                         pending_issue = "invalid"
-                    elif not raw.memory_enabled and (
+                    elif raw.chat_revision - lineage_revision > 1:
+                        pending_issue = "stale_revision"
+                    elif origin_result is not None and (
+                        origin_result.generation != raw.generation
+                        or origin_result.cart_revision != raw.cart_revision
+                    ):
+                        pending_issue = "invalid"
+                    elif origin_result is not None:
+                        lineage_issue = _valid_result_lineage(origin_result, raw)
+                        if lineage_issue is not None:
+                            pending_issue = lineage_issue
+                        elif origin_result.expires <= raw.now:
+                            pending_issue = "expired"
+                        elif origin_result.expires > raw.now + RESULT_TTL_SECONDS:
+                            pending_issue = "invalid"
+                    if pending_issue is None and not raw.memory_enabled and (
                         question.history_epoch is not None
                         or state.get("pending_personalization_epoch") is not None
+                        or _history_dependent_browse(question.source_frame)
                     ):
                         pending_issue = "disabled_memory"
-                    elif question.history_epoch is not None and question.history_epoch != raw.memory_epoch:
+                    if pending_issue is None and question.history_epoch is not None and question.history_epoch != raw.memory_epoch:
                         pending_issue = "stale_epoch"
-                    elif (
-                        question.origin_result is not None
-                        and question.origin_result.personalization_epoch is not None
-                    ):
+                    if pending_issue is None and origin_result is not None and origin_result.personalization_epoch is not None:
                         epoch, issue = _project_epoch(
-                            question.origin_result.personalization_epoch,
+                            origin_result.personalization_epoch,
                             memory_enabled=raw.memory_enabled,
                             memory_epoch=raw.memory_epoch,
                         )
@@ -1349,24 +1790,92 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                             pending_issue = issue
                         else:
                             pending_epoch = epoch
-                            if question.kind in ("which_owned_line", "confirm_clear_own"):
-                                if len(question.candidates) != len(raw.own_lines):
+                    if pending_issue is None:
+                        expected_id = question_id_for(
+                            actor=question.actor,
+                            cart=question.cart,
+                            scope_key=question.view_scope_hash,
+                            generation=question.generation,
+                            issue_turn_revision=question.issue_turn_revision,
+                            cart_revision=question.expected_cart_revision,
+                            request_digest=question.request_digest,
+                            kind=question.kind,
+                            requested_field=question.requested_field,
+                            original_intent=question.original_intent,
+                            fields=question.fields,
+                        )
+                        if question.question_id != expected_id:
+                            pending_issue = "invalid"
+                        for entry in question.field_evidence:
+                            if entry.request_digest not in {
+                                question.request_digest, request_digest, request_key,
+                            }:
+                                pending_issue = "invalid"
+                                break
+                    if pending_issue is None and origin_result is not None:
+                        if len(raw.visible_cards) != len(origin_result.options):
+                            pending_issue = "invalid"
+                        else:
+                            cards_by_id = {item.dish_id: item for item in raw.visible_cards}
+                            for index, dish_id in enumerate(origin_result.options, start=1):
+                                card = cards_by_id.get(dish_id)
+                                if card is None or card.quantity != origin_result.quantity:
                                     pending_issue = "invalid"
-                                else:
-                                    for index, candidate in enumerate(question.candidates):
-                                        line = raw.own_lines[index]
-                                        if (
-                                            candidate.alias != f"L{index + 1}"
-                                            or line.line_id != candidate.private_id
-                                            or line.dish_id != candidate.dish_id
-                                            or line.quantity != candidate.quantity
-                                            or line.line_total != candidate.line_total
-                                            or line.variant != candidate.variant
-                                        ):
-                                            pending_issue = "invalid"
-                                            break
-                            if pending_issue is None:
-                                pending = question
+                                    break
+                    if pending_issue is None and question.kind == "which_card":
+                        cards_by_id = {item.dish_id: item for item in raw.visible_cards}
+                        previous_index = -1
+                        for candidate in question.candidates:
+                            index = int(candidate.alias[1:]) - 1
+                            if index <= previous_index or index >= len(origin_result.options):
+                                pending_issue = "invalid"
+                                break
+                            previous_index = index
+                            card = cards_by_id.get(candidate.private_id)
+                            if (
+                                card is None
+                                or candidate.private_id != origin_result.options[index]
+                                or card.label != candidate.label
+                                or card.restaurant != candidate.restaurant
+                                or card.variant != candidate.variant
+                                or card.unit_price != candidate.unit_price
+                                or card.eta_minutes != candidate.eta_minutes
+                                or card.quantity != candidate.quantity
+                            ):
+                                pending_issue = "invalid"
+                                break
+                    if pending_issue is None and question.kind in ("which_owned_line", "confirm_clear_own"):
+                        previous_index = -1
+                        for candidate in question.candidates:
+                            index = int(candidate.alias[1:]) - 1
+                            if index <= previous_index or index >= len(raw.own_lines):
+                                pending_issue = "invalid"
+                                break
+                            previous_index = index
+                            line = raw.own_lines[index]
+                            if (
+                                line.line_id != candidate.private_id
+                                or line.dish_id != candidate.dish_id
+                                or line.label != candidate.label
+                                or line.quantity != candidate.quantity
+                                or line.line_total != candidate.line_total
+                                or line.variant != candidate.variant
+                            ):
+                                pending_issue = "invalid"
+                                break
+                    if pending_issue is None and question.origin_line is not None:
+                        line = question.origin_line
+                        if not any(
+                            item.line_id == line.line_id
+                            and item.dish_id == line.dish_id
+                            and item.quantity == line.quantity
+                            and item.line_total == line.line_total
+                            and item.variant == line.variant
+                            for item in raw.own_lines
+                        ):
+                            pending_issue = "invalid"
+                    if pending_issue is None:
+                        pending = question
 
     # Typed focus pointer.
     focus = None
@@ -1430,6 +1939,38 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
         memory_enabled=raw.memory_enabled,
         memory_epoch=raw.memory_epoch,
     )
+    result_frame_digest = (
+        _digest_json(result.frame.to_legacy_dict())
+        if result is not None and result.frame is not None
+        else None
+    )
+    question = pending if isinstance(pending, ClarificationQuestionV3) else None
+    origin = OperationOrigin(
+        actor=raw.actor,
+        cart=raw.cart,
+        scope_key=raw.scope_key,
+        generation=raw.generation,
+        chat_revision=raw.chat_revision,
+        cart_revision=raw.cart_revision,
+        request_key=request_key,
+        payload_fingerprint=raw.payload_fingerprint,
+        policy_version=raw.policy_version,
+        profile_version=raw.profile_version,
+        membership_version=raw.membership_version,
+        memory_enabled=raw.memory_enabled,
+        memory_epoch=raw.memory_epoch,
+        now=raw.now,
+        result_id=result.id if result is not None else None,
+        result_origin_revision=result.origin_revision if result is not None else None,
+        result_expires=result.expires if result is not None else None,
+        result_frame_digest=result_frame_digest,
+        question_id=question.question_id if question is not None else None,
+        question_kind=question.kind if question is not None else None,
+        question_issue_revision=question.issue_turn_revision if question is not None else None,
+        question_created_at=question.created_at if question is not None else None,
+        question_expires_at=question.expires_at if question is not None else None,
+        question_request_digest=question.request_digest if question is not None else None,
+    )
 
     return ImmutableTurnContext(
         actor=raw.actor,
@@ -1440,8 +1981,14 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
         cart_revision=raw.cart_revision,
         now=raw.now,
         request_digest=request_digest,
+        request_key=request_key,
+        payload_fingerprint=raw.payload_fingerprint,
+        policy_version=raw.policy_version,
+        profile_version=raw.profile_version,
+        membership_version=raw.membership_version,
         memory_enabled=raw.memory_enabled,
         memory_epoch=raw.memory_epoch,
+        origin=origin,
         browse_context=browse,
         browse_issue=browse_issue,
         browse_personalization_epoch=browse_epoch,

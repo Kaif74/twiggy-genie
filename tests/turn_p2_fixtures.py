@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 
 from genie import turn_types as tt
+from genie.turn_context import question_id_for
 
 NOW = 1000.0
 REQUEST_DIGEST = "req-digest-1"
@@ -110,6 +111,9 @@ def result_set(
     expires=1200.0,
     result_id="rs-1",
     personalization_epoch=None,
+    actor="u1",
+    cart="u1",
+    scope_key="scope-a",
 ):
     value = {
         "id": result_id,
@@ -121,6 +125,9 @@ def result_set(
         "spend": spend,
         "frame": frame if frame is not None else {},
         "expires": expires,
+        "actor": actor,
+        "cart": cart,
+        "scope_key": scope_key,
     }
     if personalization_epoch is not None:
         value["personalization_epoch"] = personalization_epoch
@@ -341,7 +348,7 @@ def field_evidence(field="action", value="action=add", role="action"):
 def v3_raw(
     kind="which_card",
     *,
-    question_id="q3_" + "a" * 24,
+    question_id=None,
     actor="u1",
     cart="u1",
     view_scope_hash="scope-a",
@@ -362,6 +369,21 @@ def v3_raw(
     source_frame=None,
     request_digest=REQUEST_DIGEST,
 ):
+    fields_payload = fields_value if fields_value is not None else fields()
+    if question_id is None:
+        question_id = question_id_for(
+            actor=actor,
+            cart=cart,
+            scope_key=view_scope_hash,
+            generation=generation,
+            issue_turn_revision=issue_turn_revision,
+            cart_revision=expected_cart_revision,
+            request_digest=request_digest,
+            kind=kind,
+            requested_field=requested_field,
+            original_intent=original_intent,
+            fields=fields_payload,
+        )
     value = {
         "version": 3,
         "kind": kind,
@@ -377,7 +399,7 @@ def v3_raw(
         "history_epoch": history_epoch,
         "attempts": attempts,
         "original_intent": original_intent,
-        "fields": fields_value if fields_value is not None else fields(),
+        "fields": fields_payload,
         "field_evidence": (
             field_evidence_value
             if field_evidence_value is not None
@@ -405,6 +427,11 @@ def snapshot(
     memory_enabled=True,
     memory_epoch=0,
     request_digest=REQUEST_DIGEST,
+    request_key=None,
+    payload_fingerprint=None,
+    policy_version=1,
+    profile_version=1,
+    membership_version=1,
     state=None,
     visible_cards=None,
     own_lines=None,
@@ -420,6 +447,15 @@ def snapshot(
         "memory_enabled": memory_enabled,
         "memory_epoch": memory_epoch,
         "request_digest": request_digest,
+        "request_key": request_digest if request_key is None else request_key,
+        "payload_fingerprint": (
+            f"payload-{request_digest}"
+            if payload_fingerprint is None
+            else payload_fingerprint
+        ),
+        "policy_version": policy_version,
+        "profile_version": profile_version,
+        "membership_version": membership_version,
         "state": copy.deepcopy(state or {}),
         "visible_cards": copy.deepcopy(visible_cards or []),
         "own_lines": copy.deepcopy(own_lines or []),

@@ -483,7 +483,9 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         "turn_types.py": base_allowed,
         "turn_interpreter.py": base_allowed,
         "turn_context.py": base_allowed,
-        "state_resolver.py": base_allowed | {"dataclasses", "genie.turn_context"},
+        "state_resolver.py": base_allowed | {
+            "dataclasses", "genie.turn_context", "genie.turn_interpreter",
+        },
         "turn_compiler.py": base_allowed | {
             "dataclasses", "genie.turn_context", "genie.state_resolver",
         },
@@ -492,6 +494,10 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "asyncio", "os", "threading", "genie.turn_context",
             "genie.state_resolver", "genie.turn_compiler", "genie.turn_shadow",
             "genie.turn_interpreter",
+        },
+        "turn_scenarios.py": base_allowed | {
+            "random", "genie.turn_context", "genie.state_resolver",
+            "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
         },
     }
     for name, allowed in allowed_by_module.items():
