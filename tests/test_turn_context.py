@@ -635,12 +635,14 @@ def test_pure_p2_modules_have_no_forbidden_imports_or_production_references(monk
         "dataclasses",
         "hashlib",
         "json",
+        "math",
         "re",
         "typing",
         "unicodedata",
         "pydantic",
         "genie.turn_types",
         "genie.turn_context",
+        "genie.turn_interpreter",
     }
     for name in ("turn_context.py", "state_resolver.py"):
         path = ROOT / "genie" / name
