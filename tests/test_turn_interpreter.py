@@ -484,6 +484,9 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         "turn_interpreter.py": base_allowed,
         "turn_context.py": base_allowed,
         "state_resolver.py": base_allowed | {"dataclasses", "genie.turn_context"},
+        "turn_compiler.py": base_allowed | {
+            "dataclasses", "genie.turn_context", "genie.state_resolver",
+        },
     }
     for name, allowed in allowed_by_module.items():
         tree = ast.parse((ROOT / "genie" / name).read_text("utf8"))
@@ -505,5 +508,8 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         if path.name in pure_names:
             continue
         source = path.read_text("utf8")
-        for module in ("turn_types", "turn_interpreter", "turn_context", "state_resolver"):
+        for module in (
+            "turn_types", "turn_interpreter", "turn_context",
+            "state_resolver", "turn_compiler",
+        ):
             assert module not in source

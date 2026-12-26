@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import copy
-
 from genie import turn_compiler as tc
 from genie.turn_context import build_turn_context
 from tests.turn_p3_fixtures import (
@@ -202,10 +200,10 @@ def test_hard_cap_effective_budget_and_one_use_allowance_prevent_overspend():
     assert over_saved.new_total == 140
 
     one_use_not_capacity = compiled(
-        mutate("add", target_dish_id="D0522", quantity=1),
+        mutate("add", target_dish_id="D0522", quantity=2),
         ctx,
         facts(
-            original_text="add it",
+            original_text="add two of it",
             lines=[line("line-1", "D0505", line_total=92)],
             menu=menu,
             hard_cap=1000,
@@ -215,7 +213,7 @@ def test_hard_cap_effective_budget_and_one_use_allowance_prevent_overspend():
     )
     assert one_use_not_capacity.status == "blocked"
     assert one_use_not_capacity.blocked_reason == "effective_budget_exceeded"
-    assert one_use_not_capacity.new_total == 232
+    assert one_use_not_capacity.new_total == 372
 
     # 92 + 92 = 184 > hard 119; the basket stays untouched and no partial add occurs.
     atomic = compiled(
