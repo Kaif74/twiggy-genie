@@ -2,104 +2,8 @@
   "fixture_version": 1,
   "contract": "twiggy.genie.turn",
   "schema_version": 1,
-  "contract_sha256": "e08708cd3c656238d07427f1a6efbefb675fd5d87663ed6de05a42dd4557b4cb",
+  "contract_sha256": "7ef7805163e3e2a2aedbdc0d277df7372cd817fc2dfc0e99febcc290a351fe26",
   "cases": [
-    {
-      "id": "valid_browse_veg_max160",
-      "expect": "valid",
-      "text": "show me veg food under 160 rupees",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"browse\", \"subject\": {\"kind\": \"category\", \"category\": \"veg\"}, \"patches\": {\"money\": {\"kind\": \"set\", \"value\": {\"maximum\": 160}, \"evidence\": {\"quote\": \"under 160\", \"role\": \"money\"}}, \"diet\": {\"kind\": \"set\", \"value\": {\"diet\": \"veg\"}, \"evidence\": {\"quote\": \"veg\", \"role\": \"subject\"}}}, \"evidence\": {\"quote\": \"show me\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Browse proposal with scoped money and diet patch evidence.",
-      "expect_kind": "browse",
-      "expect_language": "en"
-    },
-    {
-      "id": "valid_refine_rating",
-      "expect": "valid",
-      "text": "only rating 4.5 and above",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"refine\", \"patches\": {\"rating\": {\"kind\": \"set\", \"value\": {\"minimum\": 4.5}, \"evidence\": {\"quote\": \"4.5\", \"role\": \"rating\"}}}, \"evidence\": {\"quote\": \"only rating 4.5\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Refine proposal setting a rating lower bound.",
-      "expect_kind": "refine",
-      "expect_language": "en"
-    },
-    {
-      "id": "valid_refine_clear_diet",
-      "expect": "valid",
-      "text": "actually no diet filter",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"refine\", \"patches\": {\"diet\": {\"kind\": \"clear\", \"evidence\": {\"quote\": \"no diet filter\", \"role\": \"correction\"}}}, \"evidence\": {\"quote\": \"actually no diet filter\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Explicit clear patch carries correction evidence.",
-      "expect_kind": "refine",
-      "expect_language": "en"
-    },
     {
       "id": "valid_add_two",
       "expect": "valid",
@@ -120,7 +24,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"add\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"add two\", \"role\": \"target\"}}, \"count\": {\"value\": 2, \"evidence\": {\"quote\": \"two\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"please add two\", \"role\": \"action\"}}]}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"add\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"it\", \"role\": \"target\"}}, \"count\": {\"value\": 2, \"evidence\": {\"quote\": \"two\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"please add two\", \"role\": \"action\"}}]}"
                   }
                 }
               ]
@@ -128,14 +32,14 @@
           }
         ]
       },
-      "note": "Add proposal with target, count and action evidence.",
+      "note": "Add proposal whose target evidence refers to the target reference ('it'), not the action wording.",
       "expect_kind": "add",
       "expect_language": "en"
     },
     {
-      "id": "valid_set_total",
+      "id": "valid_browse_veg_max160",
       "expect": "valid",
-      "text": "make it 2",
+      "text": "show me veg food under 160 rupees",
       "wire": {
         "id": "chatcmpl-fixture",
         "model": "fixture",
@@ -152,7 +56,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"set_total\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"it\", \"role\": \"target\"}}, \"count\": {\"value\": 2, \"evidence\": {\"quote\": \"2\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"make it 2\", \"role\": \"action\"}}]}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"browse\", \"subject\": {\"kind\": \"category\", \"category\": \"veg\"}, \"patches\": {\"money\": {\"kind\": \"set\", \"value\": {\"maximum\": 160, \"maximum_inclusive\": false}, \"evidence\": {\"quote\": \"under 160\", \"role\": \"money\"}}, \"diet\": {\"kind\": \"set\", \"value\": {\"diet\": \"veg\"}, \"evidence\": {\"quote\": \"veg\", \"role\": \"subject\"}}}, \"evidence\": {\"quote\": \"show me\", \"role\": \"action\"}}]}"
                   }
                 }
               ]
@@ -160,8 +64,40 @@
           }
         ]
       },
-      "note": "Set total proposal remains only a proposal.",
-      "expect_kind": "set_total",
+      "note": "Browse proposal with scoped exclusive money (<160), subject/diet evidence; structural validity only, not semantic acceptance.",
+      "expect_kind": "browse",
+      "expect_language": "en"
+    },
+    {
+      "id": "valid_budget_change",
+      "expect": "valid",
+      "text": "change my budget to 1000 rupees",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"budget_change\", \"scope\": \"unspecified\", \"change\": \"set\", \"amount\": {\"value\": 1000, \"currency\": \"INR\"}, \"amount_evidence\": {\"quote\": \"1000 rupees\", \"role\": \"money\"}, \"action_evidence\": {\"quote\": \"change my budget\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Budget change amount is structurally valid but scope is unspecified; the later resolver must clarify order hard cap vs saved budget.",
+      "expect_kind": "budget_change",
       "expect_language": "en"
     },
     {
@@ -229,9 +165,9 @@
       "expect_language": "en"
     },
     {
-      "id": "valid_budget_change",
+      "id": "valid_pending_answer",
       "expect": "valid",
-      "text": "change my budget to 1000 rupees",
+      "text": "yes use the first one",
       "wire": {
         "id": "chatcmpl-fixture",
         "model": "fixture",
@@ -248,7 +184,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"budget_change\", \"scope\": \"order_hard_cap\", \"change\": \"set\", \"amount\": {\"value\": 1000, \"currency\": \"INR\"}, \"amount_evidence\": {\"quote\": \"1000 rupees\", \"role\": \"money\"}, \"action_evidence\": {\"quote\": \"change my budget\", \"role\": \"action\"}}]}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"pending_answer\", \"decision\": \"accept\", \"evidence\": {\"quote\": \"yes use the first one\", \"role\": \"ack\"}}]}"
                   }
                 }
               ]
@@ -256,8 +192,104 @@
           }
         ]
       },
-      "note": "Budget change proposal with paired amount evidence.",
-      "expect_kind": "budget_change",
+      "note": "Nonfinancial pending answer references presentation wording only.",
+      "expect_kind": "pending_answer",
+      "expect_language": "en"
+    },
+    {
+      "id": "valid_read_history",
+      "expect": "valid",
+      "text": "order my usual again",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"mixed\", \"acts\": [{\"kind\": \"read_history\", \"scope\": \"usual\", \"evidence\": {\"quote\": \"my usual\", \"role\": \"scope\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Read history proposal with mixed language hint.",
+      "expect_kind": "read_history",
+      "expect_language": "mixed"
+    },
+    {
+      "id": "valid_refine_clear_diet",
+      "expect": "valid",
+      "text": "actually no diet filter",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"refine\", \"patches\": {\"diet\": {\"kind\": \"clear\", \"evidence\": {\"quote\": \"no diet filter\", \"role\": \"correction\"}}}, \"evidence\": {\"quote\": \"actually no diet filter\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Explicit clear patch carries correction evidence.",
+      "expect_kind": "refine",
+      "expect_language": "en"
+    },
+    {
+      "id": "valid_refine_rating",
+      "expect": "valid",
+      "text": "only rating 4.5 and above",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"refine\", \"patches\": {\"rating\": {\"kind\": \"set\", \"value\": {\"minimum\": 4.5}, \"evidence\": {\"quote\": \"4.5\", \"role\": \"rating\"}}}, \"evidence\": {\"quote\": \"only rating 4.5\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Refine proposal setting a rating lower bound.",
+      "expect_kind": "refine",
       "expect_language": "en"
     },
     {
@@ -325,9 +357,9 @@
       "expect_language": "en"
     },
     {
-      "id": "valid_pending_answer",
+      "id": "valid_set_total",
       "expect": "valid",
-      "text": "yes use the first one",
+      "text": "make Dosa 2",
       "wire": {
         "id": "chatcmpl-fixture",
         "model": "fixture",
@@ -344,7 +376,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"pending_answer\", \"decision\": \"accept\", \"evidence\": {\"quote\": \"yes use the first one\", \"role\": \"ack\"}}]}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"set_total\", \"target\": {\"kind\": \"named_own_line\", \"name\": \"Dosa\", \"alias\": \"L1\", \"evidence\": {\"quote\": \"Dosa\", \"role\": \"target\"}}, \"count\": {\"value\": 2, \"evidence\": {\"quote\": \"2\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"make Dosa 2\", \"role\": \"action\"}}]}"
                   }
                 }
               ]
@@ -352,105 +384,12 @@
           }
         ]
       },
-      "note": "Nonfinancial pending answer references presentation wording only.",
-      "expect_kind": "pending_answer",
+      "note": "Explicit owned-line target; 'make it 2' must not silently treat a visible card as an owned cart line without later deterministic resolution.",
+      "expect_kind": "set_total",
       "expect_language": "en"
     },
     {
-      "id": "valid_read_history",
-      "expect": "valid",
-      "text": "order my usual again",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"mixed\", \"acts\": [{\"kind\": \"read_history\", \"scope\": \"usual\", \"evidence\": {\"quote\": \"my usual\", \"role\": \"scope\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Read history proposal with mixed language hint.",
-      "expect_kind": "read_history",
-      "expect_language": "mixed"
-    },
-    {
-      "id": "invalid_wrong_function",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "interpret_meal",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Only propose_turn is accepted.",
-      "expected_code": "wrong_function"
-    },
-    {
-      "id": "invalid_wrong_function_missing_name",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Missing function name is a wrong function.",
-      "expected_code": "wrong_function"
-    },
-    {
-      "id": "invalid_multiple_tool_calls",
+      "id": "invalid_arguments_type",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -469,9 +408,34 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                    "arguments": 17
                   }
-                },
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Placeholder replaced below with integer arguments.",
+      "expected_code": "invalid_arguments"
+    },
+    {
+      "id": "invalid_content_list",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": [
+                "text"
+              ],
+              "tool_calls": [
                 {
                   "id": "call_fixture_1",
                   "type": "function",
@@ -485,8 +449,8 @@
           }
         ]
       },
-      "note": "Multiple tool calls are never merged or guessed.",
-      "expected_code": "multiple_tool_calls"
+      "note": "Unexpected non-string nonempty content is malformed envelope.",
+      "expected_code": "invalid_response"
     },
     {
       "id": "invalid_duplicate_key",
@@ -551,7 +515,7 @@
       "expected_code": "duplicate_key"
     },
     {
-      "id": "invalid_malformed_json",
+      "id": "invalid_empty_arguments",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -570,7 +534,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\":1"
+                    "arguments": ""
                   }
                 }
               ]
@@ -578,11 +542,11 @@
           }
         ]
       },
-      "note": "Truncated JSON text is malformed.",
-      "expected_code": "malformed_json"
+      "note": "Empty argument text is empty output.",
+      "expected_code": "empty_output"
     },
     {
-      "id": "invalid_malformed_not_json",
+      "id": "invalid_empty_tool_calls",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -595,25 +559,16 @@
             "message": {
               "role": "assistant",
               "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "not json at all"
-                  }
-                }
-              ]
+              "tool_calls": []
             }
           }
         ]
       },
-      "note": "Non-JSON argument text is malformed.",
-      "expected_code": "malformed_json"
+      "note": "Empty tool call list is empty output.",
+      "expected_code": "empty_output"
     },
     {
-      "id": "invalid_trailing_json",
+      "id": "invalid_envelope_role_user",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -624,7 +579,7 @@
             "index": 0,
             "finish_reason": "tool_calls",
             "message": {
-              "role": "assistant",
+              "role": "user",
               "content": null,
               "tool_calls": [
                 {
@@ -632,7 +587,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\":1} {\"extra\":2}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
                   }
                 }
               ]
@@ -640,42 +595,11 @@
           }
         ]
       },
-      "note": "Trailing JSON after the object is rejected.",
-      "expected_code": "trailing_json"
+      "note": "Only a single assistant propose_turn response is accepted.",
+      "expected_code": "invalid_response"
     },
     {
-      "id": "invalid_proposal_empty_acts",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": []}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "An empty act list violates the frozen contract.",
-      "expected_code": "invalid_proposal"
-    },
-    {
-      "id": "invalid_proposal_coercion",
+      "id": "invalid_evidence_nested_ungrounded",
       "expect": "invalid",
       "text": "make it 2",
       "wire": {
@@ -694,7 +618,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"set_total\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"it\", \"role\": \"target\"}}, \"count\": {\"value\": true, \"evidence\": {\"quote\": \"2\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"make it 2\", \"role\": \"action\"}}]}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"set_total\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"it\", \"role\": \"target\"}}, \"count\": {\"value\": 2, \"evidence\": {\"quote\": \"3\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"make it 2\", \"role\": \"action\"}}]}"
                   }
                 }
               ]
@@ -702,163 +626,8 @@
           }
         ]
       },
-      "note": "Boolean count is not coerced to an integer.",
-      "expected_code": "invalid_proposal"
-    },
-    {
-      "id": "invalid_proposal_extra_authority",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}], \"authorized\": true}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Extra authority field is forbidden.",
-      "expected_code": "invalid_proposal"
-    },
-    {
-      "id": "invalid_proposal_bad_target_kind",
-      "expect": "invalid",
-      "text": "add it",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"add\", \"target\": {\"kind\": \"raw_line_id\", \"id\": \"L1\"}, \"action_evidence\": {\"quote\": \"add it\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Raw private identifiers are not valid targets.",
-      "expected_code": "invalid_proposal"
-    },
-    {
-      "id": "invalid_proposal_nul_quote",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"bad\\u0000text\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "NUL in evidence is rejected even after JSON decoding.",
-      "expected_code": "invalid_proposal"
-    },
-    {
-      "id": "invalid_schema_version_number",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 2, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Unsupported schema version is typed separately.",
-      "expected_code": "invalid_schema_version"
-    },
-    {
-      "id": "invalid_schema_version_bool",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "tool_calls",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": true, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
-            }
-          }
-        ]
-      },
-      "note": "Boolean schema version is not coerced.",
-      "expected_code": "invalid_schema_version"
+      "note": "Nested count evidence must also be grounded.",
+      "expected_code": "evidence_not_grounded"
     },
     {
       "id": "invalid_evidence_not_grounded",
@@ -923,9 +692,9 @@
       "expected_code": "evidence_not_grounded"
     },
     {
-      "id": "invalid_evidence_nested_ungrounded",
+      "id": "invalid_extra_evidence_role",
       "expect": "invalid",
-      "text": "make it 2",
+      "text": "hello",
       "wire": {
         "id": "chatcmpl-fixture",
         "model": "fixture",
@@ -942,7 +711,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"set_total\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"it\", \"role\": \"target\"}}, \"count\": {\"value\": 2, \"evidence\": {\"quote\": \"3\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"make it 2\", \"role\": \"action\"}}]}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"approval\"}}]}"
                   }
                 }
               ]
@@ -950,11 +719,11 @@
           }
         ]
       },
-      "note": "Nested count evidence must also be grounded.",
-      "expected_code": "evidence_not_grounded"
+      "note": "Unknown evidence role is not an authorization grant.",
+      "expected_code": "invalid_proposal"
     },
     {
-      "id": "invalid_truncated_output",
+      "id": "invalid_finish_reason_unknown",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -963,7 +732,7 @@
         "choices": [
           {
             "index": 0,
-            "finish_reason": "length",
+            "finish_reason": "stop",
             "message": {
               "role": "assistant",
               "content": null,
@@ -981,11 +750,11 @@
           }
         ]
       },
-      "note": "Length finish reason is truncated output, not a proposal.",
-      "expected_code": "truncated_output"
+      "note": "Unknown or inconsistent finish_reason is malformed envelope.",
+      "expected_code": "invalid_response"
     },
     {
-      "id": "invalid_refusal_field",
+      "id": "invalid_huge_integer",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -1004,39 +773,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ],
-              "refusal": "Policy refusal"
-            }
-          }
-        ]
-      },
-      "note": "Assistant refusal is typed even if a tool call exists.",
-      "expected_code": "refusal"
-    },
-    {
-      "id": "invalid_refusal_content_filter",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": [
-          {
-            "index": 0,
-            "finish_reason": "content_filter",
-            "message": {
-              "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "function",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                    "arguments": "{\"schema_version\":1,\"language\":\"en\",\"acts\":[{\"kind\":\"greeting\",\"evidence\":{\"quote\":\"hello\",\"role\":\"action\"},\"value\":99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999}]}"
                   }
                 }
               ]
@@ -1044,11 +781,11 @@
           }
         ]
       },
-      "note": "Content filter finish reason maps to refusal.",
-      "expected_code": "refusal"
+      "note": "Unsupported integer range is a typed failure, never an uncaught parser ValueError.",
+      "expected_code": "number_too_large"
     },
     {
-      "id": "invalid_empty_arguments",
+      "id": "invalid_malformed_json",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -1067,7 +804,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": ""
+                    "arguments": "{\"schema_version\":1"
                   }
                 }
               ]
@@ -1075,11 +812,11 @@
           }
         ]
       },
-      "note": "Empty argument text is empty output.",
-      "expected_code": "empty_output"
+      "note": "Truncated JSON text is malformed.",
+      "expected_code": "malformed_json"
     },
     {
-      "id": "invalid_empty_tool_calls",
+      "id": "invalid_malformed_not_json",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -1092,18 +829,27 @@
             "message": {
               "role": "assistant",
               "content": null,
-              "tool_calls": []
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "not json at all"
+                  }
+                }
+              ]
             }
           }
         ]
       },
-      "note": "Empty tool call list is empty output.",
-      "expected_code": "empty_output"
+      "note": "Non-JSON argument text is malformed.",
+      "expected_code": "malformed_json"
     },
     {
-      "id": "invalid_no_tool_call",
+      "id": "invalid_missing_act_discriminator",
       "expect": "invalid",
-      "text": "hello",
+      "text": "add it",
       "wire": {
         "id": "chatcmpl-fixture",
         "model": "fixture",
@@ -1113,13 +859,23 @@
             "finish_reason": "tool_calls",
             "message": {
               "role": "assistant",
-              "content": "I cannot help with that."
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"add it\", \"role\": \"target\"}}, \"action_evidence\": {\"quote\": \"add it\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
             }
           }
         ]
       },
-      "note": "Plain assistant content is not a tool call.",
-      "expected_code": "no_tool_call"
+      "note": "Every discriminated act/patch/target/subject requires its kind discriminator.",
+      "expected_code": "invalid_proposal"
     },
     {
       "id": "invalid_missing_arguments",
@@ -1152,7 +908,7 @@
       "expected_code": "missing_arguments"
     },
     {
-      "id": "invalid_arguments_type",
+      "id": "invalid_multiple_tool_calls",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -1171,7 +927,15 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": 17
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                },
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
                   }
                 }
               ]
@@ -1179,11 +943,19 @@
           }
         ]
       },
-      "note": "Placeholder replaced below with integer arguments.",
-      "expected_code": "invalid_arguments"
+      "note": "Multiple tool calls are never merged or guessed.",
+      "expected_code": "multiple_tool_calls"
     },
     {
-      "id": "invalid_response_tool_type",
+      "id": "invalid_nesting_too_deep",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": "[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]",
+      "note": "Deeply nested JSON is rejected before schema validation.",
+      "expected_code": "nesting_too_deep"
+    },
+    {
+      "id": "invalid_no_tool_call",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -1195,35 +967,13 @@
             "finish_reason": "tool_calls",
             "message": {
               "role": "assistant",
-              "content": null,
-              "tool_calls": [
-                {
-                  "id": "call_fixture_1",
-                  "type": "weird",
-                  "function": {
-                    "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
-                  }
-                }
-              ]
+              "content": "I cannot help with that."
             }
           }
         ]
       },
-      "note": "Unknown tool call type is malformed envelope.",
-      "expected_code": "invalid_response"
-    },
-    {
-      "id": "invalid_response_empty_choices",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": {
-        "id": "chatcmpl-fixture",
-        "model": "fixture",
-        "choices": []
-      },
-      "note": "Missing choice is malformed envelope.",
-      "expected_code": "invalid_response"
+      "note": "Plain assistant content is not a tool call.",
+      "expected_code": "no_tool_call"
     },
     {
       "id": "invalid_non_finite_number",
@@ -1255,14 +1005,6 @@
       },
       "note": "NaN is rejected by strict JSON parsing.",
       "expected_code": "non_finite_number"
-    },
-    {
-      "id": "invalid_nesting_too_deep",
-      "expect": "invalid",
-      "text": "hello",
-      "wire": "[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]",
-      "note": "Deeply nested JSON is rejected before schema validation.",
-      "expected_code": "nesting_too_deep"
     },
     {
       "id": "invalid_non_object_json",
@@ -1327,7 +1069,69 @@
       "expected_code": "oversized_output"
     },
     {
-      "id": "invalid_extra_evidence_role",
+      "id": "invalid_proposal_bad_target_kind",
+      "expect": "invalid",
+      "text": "add it",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"add\", \"target\": {\"kind\": \"raw_line_id\", \"id\": \"L1\"}, \"action_evidence\": {\"quote\": \"add it\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Raw private identifiers are not valid targets.",
+      "expected_code": "invalid_proposal"
+    },
+    {
+      "id": "invalid_proposal_coercion",
+      "expect": "invalid",
+      "text": "make it 2",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"set_total\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"it\", \"role\": \"target\"}}, \"count\": {\"value\": true, \"evidence\": {\"quote\": \"2\", \"role\": \"quantity\"}}, \"action_evidence\": {\"quote\": \"make it 2\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Boolean count is not coerced to an integer.",
+      "expected_code": "invalid_proposal"
+    },
+    {
+      "id": "invalid_proposal_empty_acts",
       "expect": "invalid",
       "text": "hello",
       "wire": {
@@ -1346,7 +1150,7 @@
                   "type": "function",
                   "function": {
                     "name": "propose_turn",
-                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"approval\"}}]}"
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": []}"
                   }
                 }
               ]
@@ -1354,8 +1158,392 @@
           }
         ]
       },
-      "note": "Unknown evidence role is not an authorization grant.",
+      "note": "An empty act list violates the frozen contract.",
       "expected_code": "invalid_proposal"
+    },
+    {
+      "id": "invalid_proposal_extra_authority",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}], \"authorized\": true}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Extra authority field is forbidden.",
+      "expected_code": "invalid_proposal"
+    },
+    {
+      "id": "invalid_proposal_nul_quote",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"bad\\u0000text\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "NUL in evidence is rejected even after JSON decoding.",
+      "expected_code": "invalid_proposal"
+    },
+    {
+      "id": "invalid_refusal_content_filter",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "content_filter",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Content filter finish reason maps to refusal.",
+      "expected_code": "refusal"
+    },
+    {
+      "id": "invalid_refusal_field",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ],
+              "refusal": "Policy refusal"
+            }
+          }
+        ]
+      },
+      "note": "Assistant refusal is typed even if a tool call exists.",
+      "expected_code": "refusal"
+    },
+    {
+      "id": "invalid_response_empty_choices",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": []
+      },
+      "note": "Missing choice is malformed envelope.",
+      "expected_code": "invalid_response"
+    },
+    {
+      "id": "invalid_response_tool_type",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "weird",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Unknown tool call type is malformed envelope.",
+      "expected_code": "invalid_response"
+    },
+    {
+      "id": "invalid_schema_version_bool",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": true, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Boolean schema version is not coerced.",
+      "expected_code": "invalid_schema_version"
+    },
+    {
+      "id": "invalid_schema_version_number",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 2, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Unsupported schema version is typed separately.",
+      "expected_code": "invalid_schema_version"
+    },
+    {
+      "id": "invalid_trailing_json",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\":1} {\"extra\":2}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Trailing JSON after the object is rejected.",
+      "expected_code": "trailing_json"
+    },
+    {
+      "id": "invalid_truncated_output",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "length",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Length finish reason is truncated output, not a proposal.",
+      "expected_code": "truncated_output"
+    },
+    {
+      "id": "invalid_wrong_evidence_role",
+      "expect": "invalid",
+      "text": "add it 2",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "propose_turn",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"add\", \"target\": {\"kind\": \"current_single_result\", \"evidence\": {\"quote\": \"add it\", \"role\": \"target\"}}, \"count\": {\"value\": 2, \"evidence\": {\"quote\": \"2\", \"role\": \"money\"}}, \"action_evidence\": {\"quote\": \"add it\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Field-specific evidence roles are enforced (quantity evidence cannot use money role).",
+      "expected_code": "invalid_proposal"
+    },
+    {
+      "id": "invalid_wrong_function",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "name": "interpret_meal",
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Only propose_turn is accepted.",
+      "expected_code": "wrong_function"
+    },
+    {
+      "id": "invalid_wrong_function_missing_name",
+      "expect": "invalid",
+      "text": "hello",
+      "wire": {
+        "id": "chatcmpl-fixture",
+        "model": "fixture",
+        "choices": [
+          {
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+              "role": "assistant",
+              "content": null,
+              "tool_calls": [
+                {
+                  "id": "call_fixture_1",
+                  "type": "function",
+                  "function": {
+                    "arguments": "{\"schema_version\": 1, \"language\": \"en\", \"acts\": [{\"kind\": \"greeting\", \"evidence\": {\"quote\": \"hello\", \"role\": \"action\"}}]}"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "note": "Missing function name is a wrong function.",
+      "expected_code": "wrong_function"
     }
   ]
 }

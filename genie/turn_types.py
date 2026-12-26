@@ -67,6 +67,8 @@ BudgetScope = Literal[
 BudgetChange = Literal["set", "raise_by", "lower_by", "unspecified"]
 RankingMode = Literal["default", "cheapest", "highest_rating", "fastest"]
 HistoryScope = Literal["usual", "last", "untried", "favorite", "unspecified"]
+TopicStatus = Literal["resolved", "unavailable", "unresolved"]
+SpiceLevel = Literal["mild", "spicy", "any"]
 
 OptionAlias = str
 LineAlias = str
@@ -92,6 +94,12 @@ BrowseSlot = Literal[
     "diet",
     "venue",
     "ranking",
+    "cuisine",
+    "topic_status",
+    "spice",
+    "dish_rating",
+    "restaurant_rating",
+    "excluded_cheapest_price",
 ]
 ProvenanceSource = Literal["explicit", "inherited"]
 
@@ -111,6 +119,7 @@ FailureCode = Literal[
     "trailing_json",
     "duplicate_key",
     "non_finite_number",
+    "number_too_large",
     "nesting_too_deep",
     "invalid_encoding",
     "non_object_json",
@@ -148,24 +157,102 @@ def _safe_text(value: str, *, allow_blank: bool = False) -> str:
     return value
 
 
+def _as_tuple(value):
+    if isinstance(value, tuple):
+        return value
+    if isinstance(value, list):
+        return tuple(value)
+    raise ValueError("A JSON array is required.")
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         strict=True,
         frozen=True,
         allow_inf_nan=False,
+        revalidate_instances="always",
     )
 
 
-class Evidence(StrictModel):
+class _EvidenceBase(StrictModel):
     quote: str = Field(min_length=1, max_length=MAX_QUOTE_CHARS)
-    role: EvidenceRole
     occurrence: int | None = Field(default=None, ge=0, le=1000)
 
     @field_validator("quote")
     @classmethod
     def _valid_quote(cls, value: str) -> str:
         return _safe_text(value)
+
+
+class Evidence(_EvidenceBase):
+    role: EvidenceRole
+
+
+class ActionEvidence(_EvidenceBase):
+    role: Literal["action"]
+
+
+class TargetEvidence(_EvidenceBase):
+    role: Literal["target"]
+
+
+class QuantityEvidence(_EvidenceBase):
+    role: Literal["quantity"]
+
+
+class MoneyEvidence(_EvidenceBase):
+    role: Literal["money"]
+
+
+class TimeEvidence(_EvidenceBase):
+    role: Literal["time"]
+
+
+class RatingEvidence(_EvidenceBase):
+    role: Literal["rating"]
+
+
+class SubjectEvidence(_EvidenceBase):
+    role: Literal["subject", "target"]
+
+
+class SpiceEvidence(_EvidenceBase):
+    role: Literal["subject", "quantity"]
+
+
+class RankingEvidence(_EvidenceBase):
+    role: Literal["subject", "rating", "action", "scope"]
+
+
+class AckEvidence(_EvidenceBase):
+    role: Literal["ack", "action"]
+
+
+class DeclineEvidence(_EvidenceBase):
+    role: Literal["negation", "ack", "action"]
+
+
+class SafetyEvidence(_EvidenceBase):
+    role: Literal["subject", "action", "correction", "negation"]
+
+
+class ScopeEvidence(_EvidenceBase):
+    role: Literal["scope", "action"]
+
+
+class PendingAnswerEvidence(_EvidenceBase):
+    role: Literal[
+        "ack",
+        "scope",
+        "money",
+        "quantity",
+        "target",
+        "subject",
+        "action",
+        "correction",
+        "negation",
+    ]
 
 
 class InterpretationFailure(StrictModel):
@@ -181,11 +268,11 @@ class InterpretationFailure(StrictModel):
 
 
 class Keep(StrictModel):
-    kind: Literal["keep"] = "keep"
+    kind: Literal["keep"]
 
 
 class Clear(StrictModel):
-    kind: Literal["clear"] = "clear"
+    kind: Literal["clear"]
     evidence: Evidence
 
 
@@ -247,6 +334,50 @@ class RatingConstraint(StrictModel):
         return self
 
 
+class RatingBound(StrictModel):
+    minimum: float | None = Field(default=None, ge=0.0, le=5.0)
+    maximum: float | None = Field(default=None, ge=0.0, le=5.0)
+
+    @model_validator(mode="after")
+    def _bounds(self):
+        if self.minimum is None and self.maximum is None:
+            raise ValueError("At least one rating bound is required.")
+        if (
+            self.minimum is not None
+            and self.maximum is not None
+            and self.minimum > self.maximum
+        ):
+            raise ValueError("The rating minimum exceeds the maximum.")
+        return self
+
+
+class SpiceConstraint(StrictModel):
+    level: SpiceLevel | None = None
+    minimum: int | None = Field(default=None, ge=0, le=5)
+    maximum: int | None = Field(default=None, ge=0, le=5)
+
+    @model_validator(mode="after")
+    def _bounds(self):
+        if self.level is None and self.minimum is None and self.maximum is None:
+            raise ValueError("At least one spice constraint is required.")
+        if (
+            self.minimum is not None
+            and self.maximum is not None
+            and self.minimum > self.maximum
+        ):
+            raise ValueError("The spice minimum exceeds the maximum.")
+        return self
+
+
+class CuisineConstraint(StrictModel):
+    cuisine: str = Field(min_length=1, max_length=40)
+
+    @field_validator("cuisine")
+    @classmethod
+    def _valid_cuisine(cls, value: str) -> str:
+        return _safe_text(value)
+
+
 class DurationConstraint(StrictModel):
     minimum_minutes: int | None = Field(default=None, ge=0, le=1440)
     maximum_minutes: int | None = Field(default=None, ge=1, le=1440)
@@ -283,10 +414,17 @@ class DietConstraint(StrictModel):
 
 class RankingConstraint(StrictModel):
     mode: RankingMode = "default"
+    exclude_cheapest: bool | None = None
+
+    @model_validator(mode="after")
+    def _cheapest_semantics(self):
+        if self.mode == "cheapest" and self.exclude_cheapest is True:
+            raise ValueError("The cheapest mode cannot also exclude the cheapest item.")
+        return self
 
 
 class NamedSubject(StrictModel):
-    kind: Literal["named"] = "named"
+    kind: Literal["named"]
     name: str = Field(min_length=1, max_length=90)
 
     @field_validator("name")
@@ -296,7 +434,7 @@ class NamedSubject(StrictModel):
 
 
 class CategorySubject(StrictModel):
-    kind: Literal["category"] = "category"
+    kind: Literal["category"]
     category: str = Field(min_length=1, max_length=40)
 
     @field_validator("category")
@@ -306,11 +444,11 @@ class CategorySubject(StrictModel):
 
 
 class BroadSubject(StrictModel):
-    kind: Literal["broad_availability"] = "broad_availability"
+    kind: Literal["broad_availability"]
 
 
 class UnresolvedSubject(StrictModel):
-    kind: Literal["unresolved"] = "unresolved"
+    kind: Literal["unresolved"]
 
 
 SubjectSelector = Annotated[
@@ -320,51 +458,75 @@ SubjectSelector = Annotated[
 
 
 class SetMoney(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: MoneyConstraint
-    evidence: Evidence
+    evidence: MoneyEvidence
 
 
 class SetSubject(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: SubjectSelector
-    evidence: Evidence
+    evidence: SubjectEvidence
 
 
 class SetQuantity(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: QuantityConstraint
-    evidence: Evidence
+    evidence: QuantityEvidence
 
 
 class SetDuration(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: DurationConstraint
-    evidence: Evidence
+    evidence: TimeEvidence
 
 
 class SetRating(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: RatingConstraint
-    evidence: Evidence
+    evidence: RatingEvidence
 
 
 class SetVenue(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: VenueConstraint
-    evidence: Evidence
+    evidence: SubjectEvidence
 
 
 class SetDiet(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: DietConstraint
-    evidence: Evidence
+    evidence: SubjectEvidence
 
 
 class SetRanking(StrictModel):
-    kind: Literal["set"] = "set"
+    kind: Literal["set"]
     value: RankingConstraint
-    evidence: Evidence
+    evidence: RankingEvidence
+
+
+class SetCuisine(StrictModel):
+    kind: Literal["set"]
+    value: CuisineConstraint
+    evidence: SubjectEvidence
+
+
+class SetSpice(StrictModel):
+    kind: Literal["set"]
+    value: SpiceConstraint
+    evidence: SpiceEvidence
+
+
+class SetDishRating(StrictModel):
+    kind: Literal["set"]
+    value: RatingBound
+    evidence: RatingEvidence
+
+
+class SetRestaurantRating(StrictModel):
+    kind: Literal["set"]
+    value: RatingBound
+    evidence: RatingEvidence
 
 
 MoneyPatch = Annotated[Keep | Clear | SetMoney, Field(discriminator="kind")]
@@ -375,6 +537,25 @@ RatingPatch = Annotated[Keep | Clear | SetRating, Field(discriminator="kind")]
 VenuePatch = Annotated[Keep | Clear | SetVenue, Field(discriminator="kind")]
 DietPatch = Annotated[Keep | Clear | SetDiet, Field(discriminator="kind")]
 RankingPatch = Annotated[Keep | Clear | SetRanking, Field(discriminator="kind")]
+CuisinePatch = Annotated[Keep | Clear | SetCuisine, Field(discriminator="kind")]
+SpicePatch = Annotated[Keep | Clear | SetSpice, Field(discriminator="kind")]
+DishRatingPatch = Annotated[Keep | Clear | SetDishRating, Field(discriminator="kind")]
+RestaurantRatingPatch = Annotated[Keep | Clear | SetRestaurantRating, Field(discriminator="kind")]
+
+_CLEAR_ROLES = {
+    "money": {"money", "correction", "negation", "action"},
+    "subject": {"subject", "target", "correction", "negation", "action"},
+    "quantity": {"quantity", "correction", "negation", "action"},
+    "duration": {"time", "correction", "negation", "action"},
+    "rating": {"rating", "correction", "negation", "action"},
+    "venue": {"subject", "target", "correction", "negation", "action"},
+    "diet": {"subject", "target", "correction", "negation", "action"},
+    "ranking": {"subject", "rating", "scope", "correction", "negation", "action"},
+    "cuisine": {"subject", "target", "correction", "negation", "action"},
+    "spice": {"subject", "quantity", "correction", "negation", "action"},
+    "dish_rating": {"rating", "correction", "negation", "action"},
+    "restaurant_rating": {"rating", "correction", "negation", "action"},
+}
 
 
 class BrowsePatch(StrictModel):
@@ -386,14 +567,32 @@ class BrowsePatch(StrictModel):
     venue: VenuePatch | None = None
     diet: DietPatch | None = None
     ranking: RankingPatch | None = None
+    cuisine: CuisinePatch | None = None
+    spice: SpicePatch | None = None
+    dish_rating: DishRatingPatch | None = None
+    restaurant_rating: RestaurantRatingPatch | None = None
+
+    @model_validator(mode="after")
+    def _clear_evidence_roles(self):
+        for name in type(self).model_fields:
+            patch = getattr(self, name)
+            if (
+                patch is not None
+                and patch.kind == "clear"
+                and patch.evidence.role not in _CLEAR_ROLES[name]
+            ):
+                raise ValueError(
+                    f"The {name} clear evidence role is not allowed."
+                )
+        return self
 
 
 class NamedDishTarget(StrictModel):
-    kind: Literal["named_dish"] = "named_dish"
+    kind: Literal["named_dish"]
     name: str = Field(min_length=1, max_length=90)
     venue: str | None = Field(default=None, min_length=1, max_length=80)
     variant: str | None = Field(default=None, min_length=1, max_length=80)
-    evidence: Evidence
+    evidence: TargetEvidence
 
     @field_validator("name")
     @classmethod
@@ -407,33 +606,33 @@ class NamedDishTarget(StrictModel):
 
 
 class ExplicitCodeTarget(StrictModel):
-    kind: Literal["explicit_code"] = "explicit_code"
+    kind: Literal["explicit_code"]
     code: DishCode = Field(pattern=DISH_CODE_RE)
-    evidence: Evidence
+    evidence: TargetEvidence
 
 
 class DisplayedOrdinalTarget(StrictModel):
-    kind: Literal["displayed_ordinal"] = "displayed_ordinal"
+    kind: Literal["displayed_ordinal"]
     ordinal: int = Field(ge=1, le=3)
-    evidence: Evidence
+    evidence: TargetEvidence
 
 
 class CurrentSingleResultTarget(StrictModel):
-    kind: Literal["current_single_result"] = "current_single_result"
-    evidence: Evidence
+    kind: Literal["current_single_result"]
+    evidence: TargetEvidence
 
 
 class SingleOwnLineTarget(StrictModel):
-    kind: Literal["single_own_line"] = "single_own_line"
+    kind: Literal["single_own_line"]
     alias: LineAlias = Field(pattern=LINE_ALIAS_RE)
-    evidence: Evidence
+    evidence: TargetEvidence
 
 
 class NamedOwnLineTarget(StrictModel):
-    kind: Literal["named_own_line"] = "named_own_line"
+    kind: Literal["named_own_line"]
     name: str = Field(min_length=1, max_length=90)
     alias: LineAlias | None = Field(default=None, pattern=LINE_ALIAS_RE)
-    evidence: Evidence
+    evidence: TargetEvidence
 
     @field_validator("name")
     @classmethod
@@ -442,8 +641,8 @@ class NamedOwnLineTarget(StrictModel):
 
 
 class UnresolvedTarget(StrictModel):
-    kind: Literal["unresolved"] = "unresolved"
-    evidence: Evidence
+    kind: Literal["unresolved"]
+    evidence: TargetEvidence
 
 
 TargetSelector = Annotated[
@@ -460,25 +659,25 @@ TargetSelector = Annotated[
 
 class ExplicitCount(StrictModel):
     value: int = Field(ge=1, le=100)
-    evidence: Evidence
+    evidence: QuantityEvidence
 
 
 class FactorCount(StrictModel):
     value: int = Field(ge=2, le=100)
-    evidence: Evidence
+    evidence: QuantityEvidence
 
 
 class BrowseAct(StrictModel):
-    kind: Literal["browse"] = "browse"
+    kind: Literal["browse"]
     subject: SubjectSelector
     patches: BrowsePatch = Field(default_factory=BrowsePatch)
-    evidence: Evidence
+    evidence: ActionEvidence
 
 
 class RefineAct(StrictModel):
-    kind: Literal["refine"] = "refine"
+    kind: Literal["refine"]
     patches: BrowsePatch
-    evidence: Evidence
+    evidence: ActionEvidence
 
     @model_validator(mode="after")
     def _non_empty_patches(self):
@@ -491,43 +690,43 @@ class RefineAct(StrictModel):
 
 
 class GreetingAct(StrictModel):
-    kind: Literal["greeting"] = "greeting"
-    evidence: Evidence
+    kind: Literal["greeting"]
+    evidence: AckEvidence
 
 
 class AcknowledgeAct(StrictModel):
-    kind: Literal["acknowledge"] = "acknowledge"
-    evidence: Evidence
+    kind: Literal["acknowledge"]
+    evidence: AckEvidence
 
 
 class DeclineAct(StrictModel):
-    kind: Literal["decline"] = "decline"
-    evidence: Evidence
+    kind: Literal["decline"]
+    evidence: DeclineEvidence
 
 
 class UnsupportedAct(StrictModel):
-    kind: Literal["unsupported"] = "unsupported"
+    kind: Literal["unsupported"]
     reason: UnsupportedReason
-    evidence: Evidence
+    evidence: ActionEvidence
 
 
 class ReadCartAct(StrictModel):
-    kind: Literal["read_cart"] = "read_cart"
-    evidence: Evidence
+    kind: Literal["read_cart"]
+    evidence: ActionEvidence
 
 
 class ReadHistoryAct(StrictModel):
-    kind: Literal["read_history"] = "read_history"
+    kind: Literal["read_history"]
     scope: HistoryScope = "unspecified"
-    evidence: Evidence
+    evidence: ScopeEvidence
 
 
 class SafetyDeclarationAct(StrictModel):
-    kind: Literal["safety_declaration"] = "safety_declaration"
+    kind: Literal["safety_declaration"]
     subject: SafetySubject
     value: str = Field(min_length=1, max_length=80)
     stance: SafetyStance = "unspecified"
-    evidence: Evidence
+    evidence: SafetyEvidence
 
     @field_validator("value")
     @classmethod
@@ -536,10 +735,10 @@ class SafetyDeclarationAct(StrictModel):
 
 
 class SafetyQuestionAct(StrictModel):
-    kind: Literal["safety_question"] = "safety_question"
+    kind: Literal["safety_question"]
     subject: SafetySubject
     value: str = Field(min_length=1, max_length=80)
-    evidence: Evidence
+    evidence: SafetyEvidence
 
     @field_validator("value")
     @classmethod
@@ -548,11 +747,11 @@ class SafetyQuestionAct(StrictModel):
 
 
 class SafetyCorrectionAct(StrictModel):
-    kind: Literal["safety_correction"] = "safety_correction"
+    kind: Literal["safety_correction"]
     subject: SafetySubject
     value: str = Field(min_length=1, max_length=80)
     stance: SafetyStance = "unspecified"
-    evidence: Evidence
+    evidence: SafetyEvidence
 
     @field_validator("value")
     @classmethod
@@ -561,65 +760,65 @@ class SafetyCorrectionAct(StrictModel):
 
 
 class AddAct(StrictModel):
-    kind: Literal["add"] = "add"
+    kind: Literal["add"]
     target: TargetSelector
     count: ExplicitCount | None = None
-    action_evidence: Evidence
+    action_evidence: ActionEvidence
 
 
 class SetTotalAct(StrictModel):
-    kind: Literal["set_total"] = "set_total"
+    kind: Literal["set_total"]
     target: TargetSelector
     count: ExplicitCount
-    action_evidence: Evidence
+    action_evidence: ActionEvidence
 
 
 class IncrementAct(StrictModel):
-    kind: Literal["increment"] = "increment"
+    kind: Literal["increment"]
     target: TargetSelector
     delta: ExplicitCount
-    action_evidence: Evidence
+    action_evidence: ActionEvidence
 
 
 class DecrementAct(StrictModel):
-    kind: Literal["decrement"] = "decrement"
+    kind: Literal["decrement"]
     target: TargetSelector
     delta: ExplicitCount
-    action_evidence: Evidence
+    action_evidence: ActionEvidence
 
 
 class MultiplyAct(StrictModel):
-    kind: Literal["multiply"] = "multiply"
+    kind: Literal["multiply"]
     target: TargetSelector
     factor: FactorCount
-    action_evidence: Evidence
+    action_evidence: ActionEvidence
 
 
 class RemoveAct(StrictModel):
-    kind: Literal["remove"] = "remove"
+    kind: Literal["remove"]
     target: TargetSelector
-    action_evidence: Evidence
+    action_evidence: ActionEvidence
 
 
 class SwapAct(StrictModel):
-    kind: Literal["swap"] = "swap"
+    kind: Literal["swap"]
     target: TargetSelector
     replacement: TargetSelector
-    action_evidence: Evidence
+    action_evidence: ActionEvidence
 
 
 class ClearOwnAct(StrictModel):
-    kind: Literal["clear_own"] = "clear_own"
-    action_evidence: Evidence
+    kind: Literal["clear_own"]
+    action_evidence: ActionEvidence
 
 
 class BudgetChangeAct(StrictModel):
-    kind: Literal["budget_change"] = "budget_change"
+    kind: Literal["budget_change"]
     scope: BudgetScope
     change: BudgetChange
     amount: MoneyAmount | None = None
-    amount_evidence: Evidence | None = None
-    action_evidence: Evidence
+    amount_evidence: MoneyEvidence | None = None
+    action_evidence: ActionEvidence
 
     @model_validator(mode="after")
     def _paired_amount_evidence(self):
@@ -629,14 +828,14 @@ class BudgetChangeAct(StrictModel):
 
 
 class ReviewRequestAct(StrictModel):
-    kind: Literal["review_request"] = "review_request"
-    evidence: Evidence
+    kind: Literal["review_request"]
+    evidence: ActionEvidence
 
 
 class PendingAnswerAct(StrictModel):
-    kind: Literal["pending_answer"] = "pending_answer"
+    kind: Literal["pending_answer"]
     decision: PendingAnswerDecision
-    evidence: Evidence
+    evidence: PendingAnswerEvidence
 
 
 ProposedAct = Annotated[
@@ -669,7 +868,12 @@ ProposedAct = Annotated[
 class ProposedTurnV1(StrictModel):
     schema_version: Literal[1]
     language: Language
-    acts: list[ProposedAct] = Field(min_length=1, max_length=3)
+    acts: tuple[ProposedAct, ...] = Field(min_length=1, max_length=3)
+
+    @field_validator("acts", mode="before")
+    @classmethod
+    def _acts_tuple(cls, value):
+        return _as_tuple(value)
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -684,25 +888,75 @@ class SlotProvenance(StrictModel):
     source: ProvenanceSource
 
 
+class LegacyBrowseResidual(StrictModel):
+    spend: int | None = Field(default=None, ge=0, le=MAX_MONEY)
+    add_on: bool | None = None
+    lowest_total: int | None = Field(default=None, ge=0, le=MAX_MONEY)
+    minutes: int | None = Field(default=None, ge=0, le=1440)
+    rating_pending: Literal["dish", "restaurant", "unspecified"] | None = None
+    city: str | None = Field(default=None, max_length=60)
+    excluded_dish: str | None = Field(default=None, max_length=90)
+    history_mode: Literal["usual", "last", "untried", "favorite"] | None = None
+    exclude_last: bool | None = None
+    venues: tuple[str, ...] = Field(default=(), max_length=3)
+    language: Literal["en", "hi"] | None = None
+    restaurant_id: str | None = Field(default=None, max_length=12)
+    excluded_restaurant: str | None = Field(default=None, max_length=80)
+
+    @field_validator("venues", mode="before")
+    @classmethod
+    def _venues_tuple(cls, value):
+        if value is None:
+            return ()
+        return _as_tuple(value)
+
+    @field_validator("venues")
+    @classmethod
+    def _valid_venues(cls, value):
+        for item in value:
+            if type(item) is not str or len(item) > 80 or not item.strip():
+                raise ValueError("Invalid venue name.")
+        return value
+
+    @field_validator("city", "excluded_dish", "restaurant_id", "excluded_restaurant")
+    @classmethod
+    def _valid_optional_text(cls, value):
+        return None if value is None else _safe_text(value)
+
+
 class BrowseContext(StrictModel):
     query: str = Field(default="", max_length=90)
+    cuisine: str | None = Field(default=None, min_length=1, max_length=40)
+    topic_status: TopicStatus = "resolved"
     money: MoneyConstraint | None = None
     quantity: int | None = Field(default=None, ge=1, le=100)
     duration: DurationConstraint | None = None
     rating: RatingConstraint | None = None
+    dish_rating: RatingBound | None = None
+    restaurant_rating: RatingBound | None = None
+    spice: SpiceConstraint | None = None
     diet: Diet | None = None
     venue: str | None = Field(default=None, min_length=1, max_length=80)
     ranking: RankingConstraint | None = None
-    provenance: list[SlotProvenance] = Field(default_factory=list, max_length=8)
+    excluded_cheapest_price: int | None = Field(default=None, ge=0, le=MAX_MONEY)
+    legacy: LegacyBrowseResidual | None = None
+    provenance: tuple[SlotProvenance, ...] = Field(default=(), max_length=16)
+
+    @field_validator("provenance", mode="before")
+    @classmethod
+    def _provenance_tuple(cls, value):
+        if value is None:
+            return ()
+        return _as_tuple(value)
 
     @field_validator("query")
     @classmethod
     def _valid_query(cls, value: str) -> str:
         return _safe_text(value, allow_blank=True)
 
-    @field_validator("venue")
+    @field_validator("cuisine", "venue")
     @classmethod
-    def _valid_venue(cls, value):
+    def _valid_optional_text(cls, value):
         return None if value is None else _safe_text(value)
 
     @model_validator(mode="after")
@@ -754,9 +1008,23 @@ class PendingHint(StrictModel):
 class MinimalTurnContext(StrictModel):
     language_hint: Language = "und"
     browse: BrowseContext | None = None
-    visible_options: list[VisibleOption] = Field(default_factory=list, max_length=3)
-    visible_own_lines: list[VisibleOwnLine] = Field(default_factory=list, max_length=20)
+    visible_options: tuple[VisibleOption, ...] = Field(default=(), max_length=3)
+    visible_own_lines: tuple[VisibleOwnLine, ...] = Field(default=(), max_length=20)
     pending: PendingHint | None = None
+
+    @field_validator("visible_options", mode="before")
+    @classmethod
+    def _options_tuple(cls, value):
+        if value is None:
+            return ()
+        return _as_tuple(value)
+
+    @field_validator("visible_own_lines", mode="before")
+    @classmethod
+    def _lines_tuple(cls, value):
+        if value is None:
+            return ()
+        return _as_tuple(value)
 
     @model_validator(mode="after")
     def _unique_aliases(self):

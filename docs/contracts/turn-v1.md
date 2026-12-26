@@ -1,10 +1,10 @@
-# Twiggy Genie Turn Contract v1 (P0/P1 freeze)
+# Twiggy Genie Turn Contract v1 (P0/P1 freeze, review-corrected)
 
 - Contract name: `twiggy.genie.turn`
 - Schema version: `1`
 - Tool/function name: `propose_turn`
 - Canonical schema: [`turn-v1.schema.json`](./turn-v1.schema.json)
-- Canonical schema SHA-256: `e08708cd3c656238d07427f1a6efbefb675fd5d87663ed6de05a42dd4557b4cb`
+- Canonical schema SHA-256: `7ef7805163e3e2a2aedbdc0d277df7372cd817fc2dfc0e99febcc290a351fe26`
 - Fixture protocol: [`turn-v1.examples.json`](./turn-v1.examples.json) (`fixture_version: 1`)
 - Pure contract module: `genie/turn_types.py`
 - Pure decoder/interpreter adapter: `genie/turn_interpreter.py`
@@ -27,6 +27,17 @@ proposal may affect state. Existing server-owned `Chat.state`, pending v2 state,
 budget authority, food safety/allergen policy, revisions, receipts and replay
 remain authoritative. P0/P1 adds no route imports, default behavior change,
 migration, provider configuration or deployment.
+
+### Structural proposal validity vs semantic acceptance
+
+All `valid` fixtures and local model acceptance mean structural proposal validity
+only: the JSON shape, discriminators, bounds, field-specific evidence roles and
+evidence grounding against the original text hold. They do not mean the
+action is semantically correct, negated, grounded in a current referent, an
+authorized edit or accepted by the server. Full semantic grounding, negation,
+amount correctness, referent freshness, policy/commerce authorization and
+execution remain deterministic P2/P3+ responsibilities. P1 deliberately does not
+build a second language grammar.
 
 ## Proposal shape
 
@@ -51,20 +62,44 @@ migration, provider configuration or deployment.
 }
 ```
 
-- All models are strict, frozen and `extra="forbid"`; booleans, floats and strings
-  are never coerced into integers, and non-finite numbers are rejected.
+- All models are strict, frozen, `extra="forbid"` and revalidate nested instances
+  (`revalidate_instances="always"`). Collections are tuples after validation for
+  deep immutability; model/list mutation bypasses fail closed.
+- Every discriminated act, patch, target, subject and pending kind **requires**
+  its `kind` discriminator in local validation and in the published schema.
 - `schema_version` must be the exact integer `1` (not `true`, `1.0`, `"1"` or `2`).
 - `language` is one of `en`, `hi`, `mixed`, `und`.
 - `acts` has 1–3 discriminated acts; an unknown `kind` is rejected.
 
-### Evidence
+### Evidence and role families
 
-Every act and every changed slot uses typed `Evidence`:
+Every act and every changed slot uses typed evidence with a field-specific role
+family. Wrong roles (for example quantity evidence claiming `money`, action
+evidence claiming `target`, money evidence claiming `quantity`, rating evidence
+claiming `money`, duration evidence claiming `rating`, or budget amount evidence
+claiming `quantity`) are rejected by models, decoder and schema:
 
-- `quote`: 1–160 non-blank characters, no NUL, control characters or surrogates.
-- `role`: `action`, `subject`, `target`, `quantity`, `money`, `time`, `rating`,
-  `scope`, `negation`, `ack` or `correction`.
-- `occurrence`: optional 0-based non-negative integer (max 1000).
+| Field | Typed evidence family | Allowed role(s) |
+|---|---|---|
+| Target selector (`named_dish`, `explicit_code`, ordinal, card/line, unresolved) | `TargetEvidence` | `target` only |
+| Count / delta / factor evidence | `QuantityEvidence` | `quantity` only |
+| `action_evidence` on cart/budget acts | `ActionEvidence` | `action` only |
+| `SetMoney.evidence`, `BudgetChangeAct.amount_evidence` | `MoneyEvidence` | `money` only |
+| `SetDuration.evidence` | `TimeEvidence` | `time` only |
+| `SetRating`, `SetDishRating`, `SetRestaurantRating`, clear rating patches | `RatingEvidence` / role family | `rating` only for set; correction/negation/rating/action for clear |
+| `SetSubject` / `SetVenue` / `SetDiet` / `SetCuisine` | `SubjectEvidence` | `subject` or `target` |
+| `SetSpice` | `SpiceEvidence` | `subject` or `quantity` |
+| `SetRanking` | `RankingEvidence` | `subject`, `rating`, `action`, `scope` |
+| Browse/Refine/Unsupported/ReadCart/ReviewRequest actions | `ActionEvidence` | `action` only |
+| Greeting/Acknowledge evidence | `AckEvidence` | `ack` or `action` |
+| Decline evidence | `DeclineEvidence` | `negation`, `ack` or `action` |
+| ReadHistory evidence | `ScopeEvidence` | `scope` or `action` |
+| Safety declaration/question/correction | `SafetyEvidence` | `subject`, `action`, `correction`, `negation` |
+| Pending answer evidence | `PendingAnswerEvidence` | `ack`, `scope`, `money`, `quantity`, `target`, `subject`, `action`, `correction`, `negation` |
+| Clear patches (any slot) | `Evidence` plus slot validator | bounded slot-specific correction/negation family |
+
+Evidence bounds remain: `quote` 1–160 non-blank characters with no NUL,
+control characters or surrogates; optional 0-based `occurrence` up to 1000.
 
 Evidence is verified against the **original user text** (NFKC Unicode normalization
 plus case folding, occurrence-aware substring matching). Every nested evidence
@@ -86,16 +121,58 @@ Supported discriminated act kinds:
   only; the server must still validate current revision/epoch, scope, policy,
   authority and atomic receipt/replay.
 
-### Browse refinements and patches
+### Browse refinements, patches and legacy mapping
 
-`BrowsePatch` has eight nullable slots: `money`, `subject`, `quantity`, `duration`,
-`rating`, `venue`, `diet`, `ranking`. Each slot patch is one of:
+`BrowsePatch` represents explicit slot changes; each present patch has a required
+discriminator (`keep`, `clear`, `set`):
 
+- Read slots: `money`, `subject`, `quantity`, `duration`, `rating` (single
+  legacy shorthand), `dish_rating`, `restaurant_rating`, `spice`, `diet`,
+  `venue`, `cuisine`, `ranking`.
 - `{"kind": "keep"}`: leave inherited context unchanged.
-- `{"kind": "clear", "evidence": {...}}`: explicit slot relaxation, evidence required.
-- `{"kind": "set", "value": ..., "evidence": {...}}`: replace the slot.
+- `{"kind": "clear", "evidence": {...}}`: explicit slot relaxation, evidence
+  required with a permitted slot role family.
+- `{"kind": "set", "value": ..., "evidence": {...}}`: replace the slot with the
+  slot-appropriate typed evidence family.
 
 `RefineAct` requires at least one non-null patch; absent slots are not cleared.
+
+Mapping against current legacy `BrowseTask` behavior (no existing filter is
+silently dropped):
+
+| Legacy `BrowseTask` field | Frozen contract representation |
+|---|---|
+| `query` | `BrowseContext.query`; `SetSubject` named/unresolved |
+| `topic_status` (`resolved`/`unavailable`/`unresolved`) | `BrowseContext.topic_status` |
+| `cuisine` | `BrowseContext.cuisine`; `SetCuisine`; `SetSubject` category |
+| `restaurant` / `venues` | `BrowseContext.venue` / `SetVenue`; legacy displayed `venues` retained in `LegacyBrowseResidual.venues` |
+| `spend` | `BrowseContext.money` total maximum; raw legacy value retained in `LegacyBrowseResidual.spend` |
+| `money` (`minimum`, `maximum`, `scope`) | `BrowseContext.money` / `SetMoney` with inclusivity and scope |
+| `add_on` | `money.scope="remaining"`; raw legacy flag retained in `LegacyBrowseResidual.add_on` |
+| `quantity` | `BrowseContext.quantity` / `SetQuantity` |
+| `spice` (coarse mild/spicy/any) | `SpiceConstraint.level` |
+| `min_spice` / `max_spice` | `SpiceConstraint.minimum` / `.maximum` (0..5 coherent bounds); mapped together in `BrowseContext.spice` / `SetSpice` |
+| `min_dish_rating` | Independent `BrowseContext.dish_rating` / `SetDishRating` (`RatingBound`) |
+| `min_restaurant_rating` | Independent `BrowseContext.restaurant_rating` / `SetRestaurantRating` (`RatingBound`) |
+| `rating_pending` | Server clarification state retained in `LegacyBrowseResidual.rating_pending` |
+| `exclude_cheapest` | `RankingConstraint.exclude_cheapest` (distinct from `mode`; contradictory `mode="cheapest"` + `exclude_cheapest=true` rejected) |
+| `excluded_cheapest_price` | `BrowseContext.excluded_cheapest_price` (server-derived comparison floor) |
+| `lowest_total` | Derived result floor retained in `LegacyBrowseResidual.lowest_total` |
+| `minutes` | `DurationConstraint.maximum_minutes` for valid 1..1440; raw legacy value (including legacy 0) retained in `LegacyBrowseResidual.minutes` |
+| `diet` | `BrowseContext.diet` / `SetDiet` |
+| `city` | `LegacyBrowseResidual.city` |
+| `restaurant_id` / `excluded_restaurant` | Preserved losslessly in `LegacyBrowseResidual.restaurant_id` / `.excluded_restaurant` for server-side resolution; not executable authority |
+| `excluded_dish` | `LegacyBrowseResidual.excluded_dish` |
+| `history_mode` | `LegacyBrowseResidual.history_mode`; `read_history.scope` for history requests |
+| `exclude_last` | `LegacyBrowseResidual.exclude_last` |
+| `language` | `MinimalTurnContext.language_hint` / `LegacyBrowseResidual.language` |
+| `provenance` map | `BrowseContext.provenance` typed slot/source list; legacy keys map to corresponding contract slots (for example `min_spice`/`max_spice` to `spice`, `min_dish_rating` to `dish_rating`, `min_restaurant_rating` to `restaurant_rating`, `exclude_cheapest` to `ranking`) |
+
+The single `rating` slot is retained as a bounded legacy single-subject shorthand;
+independent `dish_rating` and `restaurant_rating` slots preserve both legacy
+bounds without collapsing one into the other. `LegacyBrowseResidual` is typed,
+strict and bounded (no arbitrary dictionary/grammar) for lossless projection of
+remaining legacy read-state fields; it is not executable authority.
 
 ### Typed domains
 
@@ -103,63 +180,95 @@ Supported discriminated act kinds:
 - Multiply factor: integer `2..100`.
 - Money: INR only (currency defaults to/only `INR`), bounds `0..1,000,000`,
   at least one bound, `minimum <= maximum`, equal strict bounds rejected. Scope is
-  `total`, `unit` or `remaining`.
+  `total`, `unit` or `remaining`. “under 160” maps to `maximum=160` with
+  `maximum_inclusive=false`.
+- Spice constraints: optional `level` (`mild`/`spicy`/`any`) and numeric
+  `minimum`/`maximum` `0..5`, at least one present, ordered when both given.
+- Independent rating bounds: `minimum`/`maximum` `0..5` finite numbers, at least
+  one bound, ordered.
 - Budget changes: scope `order_hard_cap`, `saved_profile`, `group_limit`,
   `browse_filter`, `unspecified`; change `set`, `raise_by`, `lower_by`,
   `unspecified`; optional `amount` (INR integer) and `amount_evidence` must be
-  paired; `action_evidence` is required.
+  paired; `action_evidence` is required. “change my budget to 1000 rupees”
+  structurally maps to `scope="unspecified"`; P2/P3 must clarify scope later.
 - Rating bounds: `0..5` (finite numbers; no strings/booleans/non-finite values).
 - Duration: `minimum_minutes` `0..1440`, `maximum_minutes` `1..1440`, coherent.
 - Targets (public presentation aliases only): `named_dish`, `explicit_code`
   (`D` + exactly four digits), `displayed_ordinal` (`1..3`), `current_single_result`,
-  `single_own_line` (`L1..L20`), `named_own_line`, `unresolved`.
+  `single_own_line` (`L1..L20`), `named_own_line`, `unresolved`. `make it 2` is
+  not treated as an owned cart line; line mutations require an explicit owned-line
+  target or later deterministic resolution.
 
 ### Minimal turn context (server-owned input)
 
 `MinimalTurnContext` is a bounded, presentation-only snapshot supplied by the
-server; it is never persisted or model-authored:
+server; it is never persisted or model-authored. The adapter receives a freshly
+validated defensive copy; invalid/corrupted instances with extra nested fields or
+duplicate aliases are rejected as `invalid_input` before any adapter call, and an
+adapter cannot mutate the caller's original collections.
 
 - `language_hint`: `en`, `hi`, `mixed`, `und`.
-- `browse`: query (max 90 chars), constrained slots, and slot provenance from
-  `explicit` or `inherited` over the eight read slots; provenance slots unique.
+- `browse`: query (max 90 chars), cuisine/topic status, constrained slots,
+  independent `dish_rating`/`restaurant_rating`, `spice`, cheapest-exclusion
+  ranking semantics, legacy residual state, and slot provenance from `explicit`
+  or `inherited` over the extended browse slots; provenance slots unique.
 - `visible_options`: at most 3 (`O1..O3`), label, restaurant, unit price, ETA,
-  quantity, INR.
-- `visible_own_lines`: at most 20 (`L1..L20`), label, quantity, line total, INR.
+  quantity, INR as a tuple.
+- `visible_own_lines`: at most 20 (`L1..L20`), label, quantity, line total, INR
+  as a tuple.
 - `pending`: optional nonfinancial pending kind and safe `missing_field` name.
 
-Private IDs, tokens, keys and unknown fields are forbidden.
+Private actor/cart/view/result identifiers, capability tokens, API keys, provider
+configuration and unknown fields are forbidden.
 
 ## Strict decoding and failure taxonomy
 
-`decode_wire_output` accepts an OpenAI-shaped response object, raw JSON text or
-UTF-8 bytes. `decode_proposal_json` accepts strict proposal JSON. Invalid provider
-output never raises and never falls back to another parser or provider.
+`decode_wire_output` accepts an OpenAI-shaped response envelope as raw JSON text
+or UTF-8 bytes (the untrusted provider representation) or as an explicit
+pre-parsed mapping/typed adapter representation used by local adapters/tests.
+Raw JSON/bytes enforce duplicate-key rejection, bounded size, valid UTF-8,
+non-finite rejection, integer range bounds and bounded depth. Pre-parsed
+mappings/instances cannot carry duplicate keys (that ambiguity is structurally
+absent) and are still checked for the same size, depth, finite-number,
+integer-range, JSON-compatible shape/cycle and model-invalidation rules. Typed
+instances (including `model_construct`/`model_copy` results) are never trusted by
+class identity and are fully revalidated.
 
-Parser rules: bounded size, valid UTF-8, strict JSON only, no duplicate keys at any
-depth, no `NaN`/`Infinity`/overflowing numbers, bounded nesting depth, no trailing
-JSON content, object root only, single function call named exactly `propose_turn`,
-and valid arguments.
+Envelope rules: exactly one assistant choice (`role="assistant"`, `index` absent
+or 0), known consistent `finish_reason` (`tool_calls`, `content_filter`, `length`),
+only absent/`null`/empty-string content in a tool-call response, no refusal, one
+`function` tool call named exactly `propose_turn`, with string or mapping
+arguments. `content_filter` maps to `refusal`; `length` to `truncated_output`;
+other unknown/inconsistent/role-mismatched/non-string nonempty content envelopes
+map to `invalid_response` (nonempty plain assistant text remains `no_tool_call`).
+
+`decode_proposal_json`/`decode_wire_output` accept strict proposal JSON and
+return `ProposedTurnV1` or a sanitized `InterpretationFailure`; invalid provider
+output never raises and never falls back to another parser or provider.
 
 Failure codes are typed on `InterpretationFailure(code, stage, http_status, message)`:
 `invalid_input`, `configuration`, `timeout`, `provider_auth`,
 `provider_rate_limited`, `provider_bad_request`, `provider_unavailable`,
 `provider_http_error`, `adapter_error`, `replay_miss`, `empty_output`,
 `malformed_json`, `trailing_json`, `duplicate_key`, `non_finite_number`,
-`nesting_too_deep`, `invalid_encoding`, `non_object_json`, `oversized_output`,
-`invalid_proposal`, `invalid_schema_version`, `wrong_function`,
-`multiple_tool_calls`, `missing_arguments`, `invalid_arguments`,
-`invalid_response`, `no_tool_call`, `refusal`, `truncated_output`,
-`evidence_not_grounded`.
+`number_too_large`, `nesting_too_deep`, `invalid_encoding`, `non_object_json`,
+`oversized_output`, `invalid_proposal`, `invalid_schema_version`,
+`wrong_function`, `multiple_tool_calls`, `missing_arguments`,
+`invalid_arguments`, `invalid_response`, `no_tool_call`, `refusal`,
+`truncated_output`, `evidence_not_grounded`.
 
 Failure messages are fixed safe strings; raw provider bodies, exception messages
-and hostile utterance/evidence text are never echoed. Reported HTTP failures keep
-only bounded status mapping (401/403 auth, 408 timeout, 429 rate limit, 400/422 bad
-request, 5xx unavailable, other valid statuses generic HTTP error; invalid status
-values drop the status).
+and hostile utterance/evidence text are never echoed. A malformed typed failure
+object (unknown code/stage/status or unexpected field) fails safely as
+`invalid_response` without leaking its message; `make_failure` sanitizes unknown
+codes. Reported HTTP failures keep only bounded status mapping (401/403 auth,
+408 timeout, 429 rate limit, 400/422 bad request, 5xx unavailable, other valid
+statuses generic HTTP error; invalid status values drop the status).
 
 ## Injectable pure adapter protocol
 
-`interpret_turn(current_text, minimal_context, adapter)` validates input, calls
+`interpret_turn(current_text, minimal_context, adapter)` validates input,
+revalidates any typed context/proposal/failure defensively, calls
 `adapter.propose(AdapterRequest(current_text, minimal_context))` exactly once with
 no automatic retry, decodes the single `propose_turn` call, ground-checks evidence
 against the original text, and returns `ProposedTurnV1` or `InterpretationFailure`.
@@ -183,7 +292,11 @@ references these P0/P1 modules.
 `expect_language`) and must decode to `ProposedTurnV1`; invalid cases carry
 `expected_code` and must decode to `InterpretationFailure` with that code. The suite
 includes at least 8 valid act kinds and at least 20 invalid cases covering each
-contracted failure class.
+contracted failure class, including huge integers, missing discriminators, wrong
+evidence roles and invalid/mixed envelopes. Valid fixtures now distinguish
+structural validity from semantic acceptance: `under 160` is exclusive, budget
+scope stays `unspecified` for later clarification, and line targets remain
+explicit rather than assuming a result card is an owned cart line.
 
 ## Scope stop line
 

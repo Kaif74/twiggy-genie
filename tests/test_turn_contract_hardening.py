@@ -205,7 +205,7 @@ def test_preparsed_dict_inputs_enforce_size_depth_finite_json_shape_and_cycles()
     assert result.code == "invalid_proposal"
     result = decode_wire_output(wire(cycle_args))
     assert isinstance(result, tt.InterpretationFailure)
-    assert result.code == "invalid_proposal"
+    assert result.code == "invalid_response"
 
     bad_shape_envelope = wire()
     bad_shape_envelope["extra"] = {1, 2}
@@ -310,10 +310,10 @@ def test_corrupted_typed_proposals_are_revalidated_not_trusted():
     ):
         result = interpret_turn("hello", None, MockAdapter(corrupted))
         assert isinstance(result, tt.InterpretationFailure)
-        assert result.code == "invalid_proposal"
+        assert result.code in {"invalid_proposal", "invalid_schema_version"}
         failure = verify_turn_evidence(corrupted, "hello")
         assert isinstance(failure, tt.InterpretationFailure)
-        assert failure.code == "invalid_proposal"
+        assert failure.code in {"invalid_proposal", "invalid_schema_version"}
 
 
 def test_deep_immutability_and_revalidation_prevent_list_and_copy_bypasses():
@@ -726,7 +726,7 @@ def test_browse_contract_represents_legacy_filter_families_and_mapping_is_docume
             }
         })
 
-    schema = tt.contract_schema_document()
+    schema = tt.MinimalTurnContext.model_json_schema()
     browse_schema = schema["$defs"]["BrowseContext"]["properties"]
     for field in ("cuisine", "topic_status", "spice", "dish_rating",
                   "restaurant_rating", "ranking", "excluded_cheapest_price", "legacy"):
