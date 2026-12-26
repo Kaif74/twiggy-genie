@@ -13,14 +13,10 @@ from genie import turn_reads as tr
 from genie.state_resolver import ReadPlanDecision, Resolution
 from genie.turn_context import BrowseState, build_turn_context
 from tests.turn_p2_fixtures import (
-    ack,
     browse_raw,
-    budget_question_raw,
-    decline,
     pending_answer,
     proposal,
     read_offer_raw,
-    result_set,
     snapshot,
 )
 from tests.turn_p3_fixtures import mutate

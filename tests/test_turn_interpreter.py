@@ -493,6 +493,9 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "genie.state_resolver", "genie.turn_compiler", "genie.turn_shadow",
             "genie.turn_interpreter",
         },
+        "turn_reads.py": base_allowed | {
+            "os", "genie.turn_context", "genie.state_resolver",
+        },
     }
     for name, allowed in allowed_by_module.items():
         tree = ast.parse((ROOT / "genie" / name).read_text("utf8"))
@@ -517,6 +520,7 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         for module in (
             "turn_types", "turn_interpreter", "turn_context",
             "state_resolver", "turn_compiler", "turn_shadow", "turn_integration",
+            "turn_reads",
         ):
             if path.name == "agent.py" and module == "turn_integration":
                 continue
