@@ -198,11 +198,6 @@ _NEGATIVE_DISH_PREFIX = re.compile(
 _NEGATIVE_DISH_HI = re.compile(
     r"^(.+?)\s+(?:nahi|nahin|mat)\s+(?:chahiye|add|order|karo|karna)\b"
 )
-_TIME_PATTERN = re.compile(
-    r"(?:(?P<comparison>under|below|less than|within|in|at most|up to)\s+)?"
-    r"(?P<minutes>\d+)\s*(?:minutes?|mins?|मिनट)\b"
-    r"(?:\s+(?P<suffix>ke andar|ke bhitar|mein|me|tak|se kam|se neeche|में))?"
-)
 
 
 def surface(text):
@@ -416,12 +411,7 @@ def resolve_browse(frame, text, inferred=None):
     any_venue = bool(_ANY_VENUE.search(source))
     requested_qty = quantity.quantity if quantity.explicit else literal.quantity
     quantity_explicit = quantity.explicit
-    times = []
-    for match in _TIME_PATTERN.finditer(source):
-        strict = match["comparison"] in ("under", "below", "less than") or match["suffix"] in ("se kam", "se neeche")
-        eta = int(match["minutes"]) - int(strict)
-        times.append(eta)
-    explicit_eta = min(times) if times else literal.minutes
+    explicit_eta = literal.minutes
     explicit_money = price.money
     explicit_add_on = additional_browse(source)
     explicit_spice = literal.spice != "any" or "any spice" in source
@@ -466,6 +456,13 @@ def resolve_browse(frame, text, inferred=None):
         return BrowseResolution(parsed, None, "action")
     generic_read = bool(_FRESH_GENERIC_READ.fullmatch(topic_source.strip()))
     has_current_topic = bool(explicit_query or explicit_cuisine or venue.name or history or generic_read)
+    # "30 min mein chahiye" refines the visible options. It doesn't select one.
+    if (
+        frame and explicit_eta is not None and not has_current_topic and action == "order"
+        and re.search(r"\bchahiye\b", source)
+        and not re.search(r"\b(?:order|add|get me)\b", source)
+    ):
+        action = "search"
     filter_patch = (
         explicit_eta is not None or explicit_money is not None or explicit_spice or explicit_diet
         or quantity_explicit or bool(explicit_city) or bool(literal.allergens)

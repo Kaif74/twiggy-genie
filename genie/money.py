@@ -82,6 +82,7 @@ _OTHER_UNITS = (
 )
 _TIME_AFTER = re.compile(rf"\s*(?:{_OTHER_UNITS})\b")
 _NON_MONEY_BEFORE = re.compile(rf"\b(?:{_OTHER_UNITS}|eta|delivery time)\s*$")
+_DURATION_BEFORE = re.compile(r"\b\d+\s*(?:mins?|minutes?|मिनट)\s*$")
 _GENERIC_READ_PRICE_SUBJECT = re.compile(
     r"^(?:(?:please|now)\s+)?(?:show|find|list|suggest|recommend)\s+"
     r"(?:(?:me|us)\s+)?(?:(?:some|any|available)\s+)?(?:dishes|items)\s*$"
@@ -201,12 +202,18 @@ def _unresolved_comparison(subject, spans):
         before = remainder[max(0, match.start() - 48) : match.start()]
         after = remainder[match.end() :]
         cue = match.group().strip()
-        # Numeric '30 min' is a time unit in an explicit ETA phrase, not
-        # an incomplete minimum-price comparison. Keep 'min ₹180' and
-        # any unconsumed price operand on the fail-closed money path.
-        if (cue == "min" and re.search(r"\b\d+\s*$", before)
-                and re.match(r"^\s*(?:$|[.!?,;]|(?:mein|me|within|ke andar|tak)\b|में(?:\s|$))", after)):
+        # After removing prices, a number immediately before 'min' marks
+        # minutes regardless of the following language. A prefix such as
+        # 'min ₹180' still needs a valid amount. Never skip a separate cue.
+        if cue == "min" and re.search(r"\b\d+\s*$", before):
             continue
+        if _DURATION_BEFORE.search(before):
+            # A time suffix ("30min se kam") qualifies the duration.
+            # A separate unresolved price prefix must still be clarified.
+            if any(re.fullmatch(pattern, cue) for _, pattern in _SUFFIX):
+                continue
+            if not _OTHER_OPERAND.match(after):
+                return True
         if _non_money_before(before) or _OTHER_OPERAND.match(after):
             continue
         if cue in {"price range", "budget"} and re.match(r"\s*\x00", after):
@@ -517,7 +524,7 @@ def parse_money(text: str) -> MoneyParse:
         fragment = match.group()
         return not _CURRENCY_RE.search(fragment) and (
             _TIME_AFTER.match(subject[match.end() :])
-            or _non_money_before(before)
+            or (_non_money_before(before) and not _DURATION_BEFORE.search(before))
         )
 
     def commit(match, bounds, *, comparator=True):

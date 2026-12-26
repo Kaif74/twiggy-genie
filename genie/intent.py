@@ -754,6 +754,24 @@ def requested_action(subject):
     return "search"
 
 
+_ETA = re.compile(
+    r"(?:(?P<strict>\b(?:under|below|less than|before))\s*)?"
+    r"(?<!\d)(?P<amount>\d+)\s*(?:minutes?|mins?|मिनट)\b"
+    r"(?:\s+(?P<earlier>se\s+(?:bhi\s+)?(?:kam|neeche|pehle|pahle)|से कम|से पहले)"
+    r"(?!\w|\s+(?:nahi|nahin|नहीं)))?",
+    re.IGNORECASE,
+)
+
+
+def eta_limit(text):
+    """Return the tightest explicit delivery ceiling in whole minutes."""
+    limits = [
+        int(m["amount"]) - int(bool(m["strict"] or m["earlier"]))
+        for m in _ETA.finditer(text)
+    ]
+    return max(0, min(limits)) if limits else None
+
+
 def order_constraints(text):
     """Only explicit basket directives can change an existing checkout."""
     s = text.casefold().strip(" .!?")
@@ -769,10 +787,7 @@ def order_constraints(text):
     # as an instruction to change the quantity to 500.
     subject = re.sub(r"^(?:please )?(?:make|change|set) ", "", s)
     parsed = parse(re.sub(r"\bbudget (?:is|to) ", "budget ", subject), Intent())
-    eta = parsed.minutes
-    if eta and re.search(r"(?:under|below|less than)\s*\d+\s*min", s):
-        eta -= 1
-    values = {"diet": parsed.diet, "max_total": parsed.spend, "max_eta": eta}
+    values = {"diet": parsed.diet, "max_total": parsed.spend, "max_eta": parsed.minutes}
     return {key: value for key, value in values.items() if value is not None}
 
 
@@ -819,8 +834,8 @@ def parse(text, ai):
     ai.money = price.money
     # Unit/remaining bounds do not authorize a different whole-order cap.
     ai.spend = price.money.maximum if price.money and price.money.scope == "total" else None
-    if m := find(r"(\d+)\s*(?:mins?|minutes?|minute)\b"):
-        ai.minutes = int(m[1])
+    if (minutes := eta_limit(s)) is not None:
+        ai.minutes = minutes
     if m := find(
         r"(?:order|add|make it|get me|want|for)\s+(" + _QUANTITY_PATTERN + r")\b(?!\s*(?:min|rupee))"
     ):
