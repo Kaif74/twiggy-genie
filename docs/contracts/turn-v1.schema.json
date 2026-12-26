@@ -1,0 +1,1800 @@
+{
+  "$defs": {
+    "AcknowledgeAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "acknowledge",
+          "default": "acknowledge",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "AddAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "count": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExplicitCount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kind": {
+          "const": "add",
+          "default": "add",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "BroadSubject": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "broad_availability",
+          "default": "broad_availability",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "BrowseAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "browse",
+          "default": "browse",
+          "type": "string"
+        },
+        "patches": {
+          "$ref": "#/$defs/BrowsePatch"
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedSubject"
+            },
+            {
+              "$ref": "#/$defs/CategorySubject"
+            },
+            {
+              "$ref": "#/$defs/BroadSubject"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedSubject"
+            }
+          ]
+        }
+      },
+      "required": [
+        "subject",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "BrowsePatch": {
+      "additionalProperties": false,
+      "properties": {
+        "diet": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetDiet"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "duration": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetDuration"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "money": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetMoney"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quantity": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetQuantity"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ranking": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetRanking"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rating": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetRating"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetSubject"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "venue": {
+          "anyOf": [
+            {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Keep"
+                },
+                {
+                  "$ref": "#/$defs/Clear"
+                },
+                {
+                  "$ref": "#/$defs/SetVenue"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "BudgetChangeAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "amount": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MoneyAmount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "amount_evidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Evidence"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "change": {
+          "enum": [
+            "set",
+            "raise_by",
+            "lower_by",
+            "unspecified"
+          ],
+          "type": "string"
+        },
+        "kind": {
+          "const": "budget_change",
+          "default": "budget_change",
+          "type": "string"
+        },
+        "scope": {
+          "enum": [
+            "order_hard_cap",
+            "saved_profile",
+            "group_limit",
+            "browse_filter",
+            "unspecified"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "scope",
+        "change",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "CategorySubject": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "maxLength": 40,
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "const": "category",
+          "default": "category",
+          "type": "string"
+        }
+      },
+      "required": [
+        "category"
+      ],
+      "type": "object"
+    },
+    "Clear": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "clear",
+          "default": "clear",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ClearOwnAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "clear_own",
+          "default": "clear_own",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "CurrentSingleResultTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "current_single_result",
+          "default": "current_single_result",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "DeclineAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "decline",
+          "default": "decline",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "DecrementAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "delta": {
+          "$ref": "#/$defs/ExplicitCount"
+        },
+        "kind": {
+          "const": "decrement",
+          "default": "decrement",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "delta",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "DietConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "diet": {
+          "enum": [
+            "veg",
+            "nonveg",
+            "eggetarian",
+            "jain"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "diet"
+      ],
+      "type": "object"
+    },
+    "DisplayedOrdinalTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "displayed_ordinal",
+          "default": "displayed_ordinal",
+          "type": "string"
+        },
+        "ordinal": {
+          "maximum": 3,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ordinal",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "DurationConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "maximum_minutes": {
+          "anyOf": [
+            {
+              "maximum": 1440,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "minimum_minutes": {
+          "anyOf": [
+            {
+              "maximum": 1440,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "Evidence": {
+      "additionalProperties": false,
+      "properties": {
+        "occurrence": {
+          "anyOf": [
+            {
+              "maximum": 1000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "quote": {
+          "maxLength": 160,
+          "minLength": 1,
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "action",
+            "subject",
+            "target",
+            "quantity",
+            "money",
+            "time",
+            "rating",
+            "scope",
+            "negation",
+            "ack",
+            "correction"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "quote",
+        "role"
+      ],
+      "type": "object"
+    },
+    "ExplicitCodeTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "pattern": "^D\\d{4}$",
+          "type": "string"
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "explicit_code",
+          "default": "explicit_code",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ExplicitCount": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "value": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "FactorCount": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "value": {
+          "maximum": 100,
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "GreetingAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "greeting",
+          "default": "greeting",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "IncrementAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "delta": {
+          "$ref": "#/$defs/ExplicitCount"
+        },
+        "kind": {
+          "const": "increment",
+          "default": "increment",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "delta",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "Keep": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "keep",
+          "default": "keep",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "MoneyAmount": {
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "const": "INR",
+          "default": "INR",
+          "type": "string"
+        },
+        "value": {
+          "maximum": 1000000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "MoneyConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "const": "INR",
+          "default": "INR",
+          "type": "string"
+        },
+        "maximum": {
+          "anyOf": [
+            {
+              "maximum": 1000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "maximum_inclusive": {
+          "default": true,
+          "type": "boolean"
+        },
+        "minimum": {
+          "anyOf": [
+            {
+              "maximum": 1000000,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "minimum_inclusive": {
+          "default": true,
+          "type": "boolean"
+        },
+        "scope": {
+          "default": "total",
+          "enum": [
+            "total",
+            "unit",
+            "remaining"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "MultiplyAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "factor": {
+          "$ref": "#/$defs/FactorCount"
+        },
+        "kind": {
+          "const": "multiply",
+          "default": "multiply",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "factor",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "NamedDishTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "named_dish",
+          "default": "named_dish",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 90,
+          "minLength": 1,
+          "type": "string"
+        },
+        "variant": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "venue": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "name",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "NamedOwnLineTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "alias": {
+          "anyOf": [
+            {
+              "pattern": "^L(?:[1-9]|1\\d|20)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "named_own_line",
+          "default": "named_own_line",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 90,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "NamedSubject": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "named",
+          "default": "named",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 90,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "PendingAnswerAct": {
+      "additionalProperties": false,
+      "properties": {
+        "decision": {
+          "enum": [
+            "accept",
+            "decline",
+            "fill_slot",
+            "unclear"
+          ],
+          "type": "string"
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "pending_answer",
+          "default": "pending_answer",
+          "type": "string"
+        }
+      },
+      "required": [
+        "decision",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "QuantityConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "value": {
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "RankingConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "default": "default",
+          "enum": [
+            "default",
+            "cheapest",
+            "highest_rating",
+            "fastest"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "RatingConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "maximum": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "minimum": {
+          "anyOf": [
+            {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "subject": {
+          "anyOf": [
+            {
+              "enum": [
+                "dish",
+                "restaurant"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "ReadCartAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "read_cart",
+          "default": "read_cart",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "ReadHistoryAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "read_history",
+          "default": "read_history",
+          "type": "string"
+        },
+        "scope": {
+          "default": "unspecified",
+          "enum": [
+            "usual",
+            "last",
+            "untried",
+            "favorite",
+            "unspecified"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "RefineAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "refine",
+          "default": "refine",
+          "type": "string"
+        },
+        "patches": {
+          "$ref": "#/$defs/BrowsePatch"
+        }
+      },
+      "required": [
+        "patches",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "RemoveAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "remove",
+          "default": "remove",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "ReviewRequestAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "review_request",
+          "default": "review_request",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SafetyCorrectionAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "safety_correction",
+          "default": "safety_correction",
+          "type": "string"
+        },
+        "stance": {
+          "default": "unspecified",
+          "enum": [
+            "avoid",
+            "include",
+            "unspecified"
+          ],
+          "type": "string"
+        },
+        "subject": {
+          "enum": [
+            "ingredient",
+            "diet",
+            "allergen",
+            "dietary_restriction",
+            "cross_contact"
+          ],
+          "type": "string"
+        },
+        "value": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject",
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SafetyDeclarationAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "safety_declaration",
+          "default": "safety_declaration",
+          "type": "string"
+        },
+        "stance": {
+          "default": "unspecified",
+          "enum": [
+            "avoid",
+            "include",
+            "unspecified"
+          ],
+          "type": "string"
+        },
+        "subject": {
+          "enum": [
+            "ingredient",
+            "diet",
+            "allergen",
+            "dietary_restriction",
+            "cross_contact"
+          ],
+          "type": "string"
+        },
+        "value": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject",
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SafetyQuestionAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "safety_question",
+          "default": "safety_question",
+          "type": "string"
+        },
+        "subject": {
+          "enum": [
+            "ingredient",
+            "diet",
+            "allergen",
+            "dietary_restriction",
+            "cross_contact"
+          ],
+          "type": "string"
+        },
+        "value": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "subject",
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetDiet": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/DietConstraint"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetDuration": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/DurationConstraint"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetMoney": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/MoneyConstraint"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetQuantity": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/QuantityConstraint"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetRanking": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/RankingConstraint"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetRating": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/RatingConstraint"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetSubject": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedSubject"
+            },
+            {
+              "$ref": "#/$defs/CategorySubject"
+            },
+            {
+              "$ref": "#/$defs/BroadSubject"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedSubject"
+            }
+          ]
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SetTotalAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "count": {
+          "$ref": "#/$defs/ExplicitCount"
+        },
+        "kind": {
+          "const": "set_total",
+          "default": "set_total",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "count",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "SetVenue": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "set",
+          "default": "set",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/VenueConstraint"
+        }
+      },
+      "required": [
+        "value",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SingleOwnLineTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "alias": {
+          "pattern": "^L(?:[1-9]|1\\d|20)$",
+          "type": "string"
+        },
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "single_own_line",
+          "default": "single_own_line",
+          "type": "string"
+        }
+      },
+      "required": [
+        "alias",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "SwapAct": {
+      "additionalProperties": false,
+      "properties": {
+        "action_evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "swap",
+          "default": "swap",
+          "type": "string"
+        },
+        "replacement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NamedDishTarget"
+            },
+            {
+              "$ref": "#/$defs/ExplicitCodeTarget"
+            },
+            {
+              "$ref": "#/$defs/DisplayedOrdinalTarget"
+            },
+            {
+              "$ref": "#/$defs/CurrentSingleResultTarget"
+            },
+            {
+              "$ref": "#/$defs/SingleOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/NamedOwnLineTarget"
+            },
+            {
+              "$ref": "#/$defs/UnresolvedTarget"
+            }
+          ]
+        }
+      },
+      "required": [
+        "target",
+        "replacement",
+        "action_evidence"
+      ],
+      "type": "object"
+    },
+    "UnresolvedSubject": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "unresolved",
+          "default": "unresolved",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "UnresolvedTarget": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "unresolved",
+          "default": "unresolved",
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "UnsupportedAct": {
+      "additionalProperties": false,
+      "properties": {
+        "evidence": {
+          "$ref": "#/$defs/Evidence"
+        },
+        "kind": {
+          "const": "unsupported",
+          "default": "unsupported",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "ambiguous",
+            "outside_domain",
+            "missing_target",
+            "unsupported_relative",
+            "invalid_scope"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "evidence"
+      ],
+      "type": "object"
+    },
+    "VenueConstraint": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "acts": {
+      "items": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/BrowseAct"
+          },
+          {
+            "$ref": "#/$defs/RefineAct"
+          },
+          {
+            "$ref": "#/$defs/GreetingAct"
+          },
+          {
+            "$ref": "#/$defs/AcknowledgeAct"
+          },
+          {
+            "$ref": "#/$defs/DeclineAct"
+          },
+          {
+            "$ref": "#/$defs/UnsupportedAct"
+          },
+          {
+            "$ref": "#/$defs/ReadCartAct"
+          },
+          {
+            "$ref": "#/$defs/ReadHistoryAct"
+          },
+          {
+            "$ref": "#/$defs/SafetyDeclarationAct"
+          },
+          {
+            "$ref": "#/$defs/SafetyQuestionAct"
+          },
+          {
+            "$ref": "#/$defs/SafetyCorrectionAct"
+          },
+          {
+            "$ref": "#/$defs/AddAct"
+          },
+          {
+            "$ref": "#/$defs/SetTotalAct"
+          },
+          {
+            "$ref": "#/$defs/IncrementAct"
+          },
+          {
+            "$ref": "#/$defs/DecrementAct"
+          },
+          {
+            "$ref": "#/$defs/MultiplyAct"
+          },
+          {
+            "$ref": "#/$defs/RemoveAct"
+          },
+          {
+            "$ref": "#/$defs/SwapAct"
+          },
+          {
+            "$ref": "#/$defs/ClearOwnAct"
+          },
+          {
+            "$ref": "#/$defs/BudgetChangeAct"
+          },
+          {
+            "$ref": "#/$defs/ReviewRequestAct"
+          },
+          {
+            "$ref": "#/$defs/PendingAnswerAct"
+          }
+        ]
+      },
+      "maxItems": 3,
+      "minItems": 1,
+      "type": "array"
+    },
+    "language": {
+      "enum": [
+        "en",
+        "hi",
+        "mixed",
+        "und"
+      ],
+      "type": "string"
+    },
+    "schema_version": {
+      "const": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "language",
+    "acts"
+  ],
+  "type": "object"
+}
