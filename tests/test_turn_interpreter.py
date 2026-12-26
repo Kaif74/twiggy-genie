@@ -504,6 +504,13 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "genie.turn_context", "genie.state_resolver", "genie.turn_compiler",
             "genie.turn_shadow", "genie.turn_interpreter",
         },
+        "turn_reads.py": base_allowed | {
+            "os", "genie.turn_context", "genie.state_resolver", "genie.cart_actions",
+            "genie.browse_ranking", "genie.duration", "genie.money", "genie.read_topics",
+        },
+        # Exact transitive parser allowlists; no production or network import.
+        "browse_ranking.py": {"math", "re", "unicodedata", "dataclasses", "typing"},
+        "read_topics.py": {"re", "unicodedata", "dataclasses", "typing"},
         "turn_scenarios.py": base_allowed | {
             "random", "genie.turn_context", "genie.state_resolver",
             "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
@@ -542,7 +549,7 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         source = path.read_text("utf8")
         for module in (
             "turn_types", "turn_interpreter", "turn_context",
-            "state_resolver", "turn_compiler", "turn_shadow", "turn_integration",
+            "state_resolver", "turn_compiler", "turn_shadow", "turn_integration", "turn_reads",
         ):
             if path.name in {"agent.py", "chat_replay.py"} and module == "turn_integration":
                 continue
