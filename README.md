@@ -2,7 +2,7 @@
 
 Twiggy Genie is a simulated food-ordering app. React chat, REST and eight typed MCP tools share one checkout policy. FastAPI serves the UI and API, the official MCP Python SDK handles Streamable HTTP, and LangGraph drives the chat agent.
 
-[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Agent UAT](docs/UAT.md) | [Walkthrough](docs/WALKTHROUGH.md) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
+[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Walkthrough](docs/WALKTHROUGH.md) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
 
 Connect to `https://twiggy-genie-a4yq.onrender.com/mcp` with a [per-user bearer token](#evaluation-token). The Render service follows `main` with manual releases. Allow time for a cold start.
 
@@ -31,14 +31,14 @@ The optional call has a four-second deadline and no retries. Missing configurati
 
 ## Evaluation results
 
-The [runner](evaluate.py) creates a fresh identity per case and checks persisted carts and orders. The 40 supplied rows contain 13 distinct prompts with different profiles. They are preserved in source order. The 60 companion cases include 12 existing conversations, 12 diet and allergy checks, 10 budget and approval checks, eight injected restaurant records, ten multi-turn edits and eight authentication or replay probes. Ten cases exercise protocol operations directly.
+The [runner](evaluate.py) creates a fresh identity per case and checks persisted carts and orders. The 40 baseline cases contain 13 distinct prompts with different profiles. They are preserved in source order. The 60 companion cases include 12 existing conversations, 12 diet and allergy checks, 10 budget and approval checks, eight injected restaurant records, ten multi-turn edits and eight authentication or replay probes. Ten cases exercise protocol operations directly.
 
 **26 December 2026 · [tested code](https://github.com/Kaif74/twiggy-genie/commit/159bfbb9fa45be9f0284b2871b164412ff92894e) · [machine-readable results](docs/evaluation-2026-12-26.json)**
 
 | In-process SQLite run | Passed | Catalogue gaps | Failed | Violations | Tools/case | Median | p95 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Local rules, all | 94/100 | 6 | 0 | 0 | 4.35 | 792 ms | 1,757 ms |
-| DeepSeek, supplied | 34/40 | 6 | 0 | 0 | 4.15 | 1,733 ms | 3,778 ms |
+| DeepSeek, baseline | 34/40 | 6 | 0 | 0 | 4.15 | 1,733 ms | 3,778 ms |
 | DeepSeek, companion | 60/60 | 0 | 0 | 0 | 4.48 | 1,029 ms | 3,350 ms |
 | **DeepSeek, all** | **94/100** | **6** | **0** | **0** | **4.35** | **1,517 ms** | **3,778 ms** |
 
@@ -46,7 +46,7 @@ Both runs started all 100 cases. The live run made 66 direct `deepseek-flash` re
 
 The local run used $0 in model calls. The live run used 65,311 input and 4,916 output tokens. Estimated off-peak cost was **$0.0031–$0.0128** depending on cache hits. This is a range from [published Flash rates](https://api-docs.deepseek.com/quick_start/pricing/). Exact billing was unavailable. See [verification notes](docs/VERIFICATION.md) for the calculation and prior failures.
 
-Supplied cases 5, 6, 15, 20, 29 and 34 have no eligible catalogue match. They count separately from passes. For example, case 15 needs Delhi chicken biryani under INR 500. A different dish at a restaurant with biryani in its name cannot satisfy that request.
+Baseline cases 5, 6, 15, 20, 29 and 34 have no eligible catalogue match. They count separately from passes. For example, case 15 needs Delhi chicken biryani under INR 500. A different dish at a restaurant with biryani in its name cannot satisfy that request.
 
 ## Prerequisites and clean local setup
 
@@ -67,7 +67,7 @@ $env:SIM_SPEED = "1"
 .\.venv\Scripts\python.exe -m uvicorn genie.app:app --host 127.0.0.1 --port 8031 --no-access-log
 ```
 
-Open `http://127.0.0.1:8031`. Raw dataset JSON, local databases, `.env`, `.local/`, `test-results/` and the handoff ZIP are gitignored and must not be committed. Copy `.env.example` to `.env` for local secrets/model settings; leave model fields unset for local rules.
+Open `http://127.0.0.1:8031`. Raw dataset JSON, local databases, `.env`, `.local/`, `test-results/` and ZIP archives are gitignored and must not be committed. Copy `.env.example` to `.env` for local secrets/model settings; leave model fields unset for local rules.
 
 For PostgreSQL, create a dedicated database, set a secret-injected `DATABASE_URL` such as `postgresql+psycopg://user:password@host:5432/twiggy`, and run `alembic upgrade head` against that same database before starting the service. Never point development tests at a user database.
 
@@ -150,13 +150,13 @@ $env:WEATHER = "off"
 & $py -m alembic upgrade head
 & $py evaluate.py --output .local/evaluation.json
 
-# Optional paid run. Only use an approved ledger with sufficient balance.
+# Optional paid run. Check the remaining request allowance before running.
 # The initial budget is read when a new ledger is first used.
 $env:MODEL_REQUEST_BUDGET = "100"
 & $py evaluate.py --live --max-requests 90 --output .local/live-evaluation.json
 
 # Quick regression subset without inference
-& $py evaluate.py --ids M01,M02,M03,M04,S08 --output .local/p0.json
+& $py evaluate.py --ids M01,M02,M03,M04,S08 --output .local/regression.json
 
 # Evaluator against a running HTTP server backed by PostgreSQL
 $env:TEST_URL = "http://127.0.0.1:8031"
@@ -174,9 +174,9 @@ $env:DATABASE_URL = "postgresql+psycopg://user:password@127.0.0.1:5432/twiggy_ch
 
 `evaluate.py` never enables live inference unless `--live` is passed and model settings are present. The cumulative ledger (`MODEL_LEDGER`, default `.local/model-requests.json`) defaults to 57 requests across runs; local rules remain separate and are reported as `live_model_calls: 0`. CI (`.github/workflows/ci.yml`) runs lint, all pytest suites, the local evaluation baseline, browser/voice checks and a PostgreSQL concurrency job without paid services.
 
-See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-test matrix and exact verification classification.
+See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the test coverage matrix and verification methods.
 
-## Bonus and extended flows
+## Feature coverage
 
 | Flow | Status in this revision |
 | --- | --- |
@@ -189,9 +189,8 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the Appendix B scenario-to-
 | Weather preference with timeout/cache fallback | Mocked HTTP tests pass; `WEATHER=off` is the default |
 | Voice input, transcript correction, spoken output and denied-microphone fallback | Controlled browser API mocks pass; no physical microphone or real speech service was tested |
 
-## Limitations and outstanding access
+## Model quotas and testing limits
 
 - **Chat quotas** default to 1,000 attempts across the deployment per UTC day (`MODEL_DAILY_LIMIT`), 50 per account per UTC day (`MODEL_USER_DAILY_LIMIT`) and five per account per clock minute (`MODEL_USER_MINUTE_LIMIT`). Set these server environment variables to adjust the limits. Zero or invalid values disable calls for that scope. Run `alembic upgrade head` before serving requests. Limits survive restarts with a persistent shared database. Each guest account has its own allowance, so the global limit protects against repeated guest creation.
 - **Fallback** keeps local suggestions available. The UI distinguishes global and account limits, timeouts, configuration errors and provider failures. Failed outbound attempts count. Blocked requests, checkout commands that bypass inference and cached replays cost no model quota. Request counts cannot guarantee a dollar cap. `MODEL_REQUEST_BUDGET` applies only to the evaluator.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
-- **Hidden tests are unavailable:** no claim is made about them. Six original prompts remain catalogue-unreachable and are reported explicitly.
