@@ -490,11 +490,6 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "dataclasses", "genie.turn_context", "genie.state_resolver",
             "genie.cart_actions", "genie.money", "genie.duration",
         },
-        "turn_shadow.py": base_allowed | {"genie.turn_compiler", "genie.turn_context"},
-        "turn_scenarios.py": base_allowed | {
-            "random", "genie.turn_context", "genie.state_resolver",
-            "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
-        },
         # Only the exact deterministic helpers used by P3. Their own import
         # allowlists close the transitive purity boundary.
         "cart_actions.py": {"re", "dataclasses", "enum", "genie.money"},
@@ -503,6 +498,16 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
             "typing", "pydantic", "genie.duration",
         },
         "duration.py": {"re", "unicodedata", "dataclasses", "decimal"},
+        "turn_shadow.py": base_allowed | {"genie.turn_compiler", "genie.turn_context"},
+        "turn_integration.py": base_allowed | {
+            "asyncio", "collections", "os", "queue", "threading", "time",
+            "genie.turn_context", "genie.state_resolver", "genie.turn_compiler",
+            "genie.turn_shadow", "genie.turn_interpreter",
+        },
+        "turn_scenarios.py": base_allowed | {
+            "random", "genie.turn_context", "genie.state_resolver",
+            "genie.turn_compiler", "genie.turn_shadow", "genie.turn_interpreter",
+        },
     }
     for name, allowed in allowed_by_module.items():
         tree = ast.parse((ROOT / "genie" / name).read_text("utf8"))
@@ -537,6 +542,8 @@ def test_no_network_or_production_imports_in_pure_modules(monkeypatch):
         source = path.read_text("utf8")
         for module in (
             "turn_types", "turn_interpreter", "turn_context",
-            "state_resolver", "turn_compiler",
+            "state_resolver", "turn_compiler", "turn_shadow", "turn_integration",
         ):
+            if path.name in {"agent.py", "chat_replay.py"} and module == "turn_integration":
+                continue
             assert module not in source

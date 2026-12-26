@@ -669,11 +669,16 @@ def test_pure_p2_modules_have_no_forbidden_imports_or_production_references(monk
     pure_names = {
         "turn_types.py", "turn_interpreter.py", "turn_context.py",
         "state_resolver.py", "turn_compiler.py", "turn_shadow.py",
-        "turn_scenarios.py",
+        "turn_integration.py", "turn_scenarios.py",
     }
     for path in (ROOT / "genie").glob("*.py"):
         if path.name in pure_names:
             continue
         source = path.read_text("utf8")
-        for module in ("turn_context", "state_resolver", "turn_compiler", "turn_shadow"):
+        for module in (
+            "turn_context", "state_resolver", "turn_compiler",
+            "turn_shadow", "turn_integration",
+        ):
+            if path.name in {"agent.py", "chat_replay.py"} and module == "turn_integration":
+                continue
             assert module not in source, (path.name, module)
