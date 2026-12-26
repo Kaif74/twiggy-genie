@@ -296,7 +296,7 @@ def test_set_total_question_then_remove_does_not_inherit_quantity_or_consume_old
     assert result.pending_action == "clear"
 
 
-def test_memory_consent_blocks_all_history_and_inherited_history():
+def test_memory_consent_blocks_personalization_not_ordinary_same_chat_inheritance():
     for mode in ("usual", "untried", "favorite", "last", "unspecified"):
         refused(resolve(
             {"kind": "read_history", "scope": mode, "evidence": p.ev("history", "scope")},
@@ -307,8 +307,16 @@ def test_memory_consent_blocks_all_history_and_inherited_history():
         memory_enabled=False,
         state={"browse_context": p.browse_raw(query="dosa", provenance={"query": "inherited"})},
     )
-    assert inherited.browse_context is None
-    assert inherited.browse_issue == "disabled_memory"
+    assert inherited.browse_context is not None
+    assert inherited.browse_context.query == "dosa"
+    assert inherited.browse_issue is None
+    personalized = context(
+        memory_enabled=False,
+        state={"browse_context": p.browse_raw(query="dosa", provenance={"query": "inherited"}),
+               "browse_personalization_epoch": 0},
+    )
+    assert personalized.browse_context is None
+    assert personalized.browse_issue == "disabled_memory"
     history = context(
         memory_enabled=False,
         state={"browse_context": p.browse_raw(history_mode="usual")},
@@ -336,3 +344,127 @@ def test_acknowledgment_carry_forward_preserves_pending_lineage_across_one_turn(
     )
     assert next_ctx.pending is not None
     assert next_ctx.pending_issue is None
+
+@pytest.mark.parametrize("text,claims", [
+    ("set limit 1000", ("order_hard_cap", "set", 1000)),
+    ("change my budget to 1,000", (None, "set", 1000)),
+    ("increase my order limit by ₹50", ("order_hard_cap", "raise_by", 50)),
+    ("for this order", ("order_hard_cap", None, None)),
+    ("200 rupees", (None, None, 200)),
+    ("set saved budget to 1,00,000", ("saved_profile", "set", 100000)),
+    ("show order budget options under ₹500", (None, None, None)),
+    ("I might increase order limit by 50 later", (None, None, None)),
+    ("set order limit 10 and add dosa", (None, None, None)),
+    ("do not set order limit 500", (None, None, None)),
+    ("change my order limit to 1,00", (None, None, None)),
+    ("set group budget to $500", (None, None, None)),
+])
+def test_literal_budget_commands_and_exact_partial_answers(text, claims):
+    assert tc.literal_budget_claims(text) == claims
+
+
+def test_distinct_three_turn_budget_provenance_and_tampered_value():
+    first_ctx = context(request_key="key-one", request_digest="request-one")
+    first = resolve(p.budget_act(quote="change my budget"), first_ctx, "change my budget")
+    question = first.proposed_question
+    assert question is not None
+    second_ctx = context(state={"pending": question.model_dump(mode="json")},
+                         chat_revision=6, now=1001, request_key="key-two", request_digest="request-two")
+    second = resolve(p.pending_answer("fill_slot", "for this order"), second_ctx, "for this order")
+    assert second.proposed_question is not None
+    raw = second.proposed_question.model_dump(mode="json")
+    assert "for this order" not in second.proposed_question.model_dump_json()
+    assert len(second.proposed_question.proof_chain) == 2
+    assert {item.request_digest for item in second.proposed_question.field_evidence} == {"request-one", "request-two"}
+    current = context(state={"pending": raw}, chat_revision=7, now=1002,
+                      request_key="key-three", request_digest="request-three")
+    third = resolve(p.pending_answer("fill_slot", "200 rupees"), current, "200 rupees")
+    assert third.decision.kind == "would_mutate"
+    assert third.decision.budget_amount == 200
+    assert third.decision.budget_scope == "order_hard_cap"
+    assert third.context_digest == current.admission_digest
+    assert third.origin == current.origin
+    assert len(third.decision.pending_lineage) == 2
+    # Alter a field value independently of persisted proof. Even a recomputed
+    # consistency digest cannot make conflicting evidence satisfy the contract.
+    raw["fields"]["budget_scope"] = "saved_profile"
+    raw["proof_digest"] = tc.pending_proof_digest(raw)
+    corrupted = context(state={"pending": raw}, chat_revision=7, now=1002,
+                        request_key="key-three", request_digest="request-three")
+    assert corrupted.pending is None
+    refused(resolve(p.pending_answer("fill_slot", "200 rupees"), corrupted, "200 rupees"))
+
+
+@pytest.mark.parametrize("updates", [
+    {"actor": "u-other"}, {"cart": "other"}, {"scope_key": "other"},
+    {"generation": 2}, {"chat_revision": 6}, {"cart_revision": 3},
+    {"memory_enabled": False}, {"memory_epoch": 1}, {"request_key": "foreign"},
+])
+def test_copied_typed_context_cannot_authorize_stale_card(updates):
+    current = context(state={"result_set": p.result_set(options=("D0505",))},
+                      visible_cards=[p.card()])
+    copied = current.model_copy(update=updates)
+    refused(resolve(p.add_act(p.target_current()), copied, "add it"))
+
+
+def test_exact_alias_and_pending_line_venue_variant():
+    lines = [
+        p.own_line("line-one", label="Vada Pav (Regular)", variant="Regular", restaurant="Cafe A"),
+        p.own_line("line-two", dish_id="D0522", label="Vada Pav (Large)", variant="Large", restaurant="Cafe B"),
+    ]
+    current = context(own_lines=lines)
+    for text in ("remove L10", "remove L2"):
+        refused(resolve(p.remove_act(p.target_single_line("L1", quote=text), quote=text), current, text))
+    text = "remove Vada Pav"
+    refused(resolve(p.remove_act(p.target_named_line("Vada Pav", alias="L1", quote="Vada Pav"), quote=text), current, text))
+    ambiguous = resolve(p.remove_act(p.target_named_line("Vada Pav", quote="Vada Pav"), quote=text), current, text)
+    q = ambiguous.proposed_question
+    assert q is not None
+    following = context(state={"pending": q.model_dump(mode="json")}, own_lines=lines,
+                        chat_revision=6, request_digest="second", now=1001)
+    bad = "remove Regular Vada Pav from Cafe B"
+    refused(resolve(p.remove_act(p.target_named_dish("Vada Pav", venue="Cafe B", variant="Regular", quote=bad), quote=bad), following, bad))
+    good = "remove Large Vada Pav from Cafe B"
+    result = resolve(p.remove_act(p.target_named_dish("Vada Pav", venue="Cafe B", variant="Large", quote=good), quote=good), following, good)
+    assert result.decision.kind == "would_mutate" and result.decision.target_line_id == "line-two"
+
+
+def test_invalid_money_and_future_legacy_pending_fail_typed():
+    current = context(state={"browse_context": p.browse_raw(money={})})
+    assert current.browse_context is None and current.browse_issue == "invalid"
+    current = context(state={"pending": p.budget_question_raw(expires_at=9999.0)})
+    assert current.pending is None and current.pending_issue == "invalid"
+
+@pytest.mark.parametrize("act,text", [
+    (p.remove_act(p.target_ordinal(1, "second"), quote="remove"), "remove second"),
+    (p.remove_act(p.target_named_line("Vada Pav", quote="Masala Dosa"), quote="remove"), "remove Masala Dosa"),
+    (p.remove_act(p.target_explicit("D0505", quote="D0522"), quote="remove"), "remove D0522"),
+    (p.remove_act(p.target_single_line("L1", "first"), quote="remove"), "remove second, not first"),
+    (p.remove_act(p.target_single_line("L1", "first"), quote="remove"), "remove first or second"),
+    (p.remove_act(p.target_single_line("L1", "first"), quote="remove"), "do not remove first"),
+])
+def test_conflicting_line_selector_is_never_grounded(act, text):
+    current = context(own_lines=[
+        p.own_line("line-a", "D0505", "Vada Pav"), p.own_line("line-b", "D0522", "Masala Dosa"),
+    ])
+    refused(resolve(act, current, text))
+
+
+@pytest.mark.parametrize("act,text", [
+    (p.add_act(p.target_ordinal(1, "second"), count=1, quote="add"), "add 1 second"),
+    (p.add_act(p.target_named_dish("Vada Pav", quote="Masala Dosa"), count=1, quote="add"), "add 1 Masala Dosa"),
+    (p.add_act(p.target_explicit("D0505", quote="D0522"), count=1, quote="add"), "add 1 D0522"),
+])
+def test_conflicting_card_selector_is_never_grounded(act, text):
+    current = context(state={"result_set": p.two_card_result()}, visible_cards=p.two_cards())
+    refused(resolve(act, current, text))
+
+
+def test_copied_personalized_context_cannot_project_private_card():
+    current = context(state={"result_set": p.result_set(options=("D0505",), personalization_epoch=0)},
+                      visible_cards=[p.card(label="PRIVATE-HISTORY-LABEL")])
+    assert "PRIVATE-HISTORY-LABEL" in current.minimal_context().model_dump_json()
+    stale = current.model_copy(update={"actor": "foreign", "cart": "foreign", "scope_key": "other",
+                                       "memory_enabled": False, "memory_epoch": 1})
+    with pytest.raises(ValueError, match="Invalid admitted context"):
+        stale.minimal_context()

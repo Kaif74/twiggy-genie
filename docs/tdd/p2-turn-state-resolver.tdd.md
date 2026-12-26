@@ -119,3 +119,42 @@ Implementation added:
   without mutation`).
 - **Not merged, not deployed, not activated, default OFF/no integration.**
   P3–P7 remain unstarted and require separate explicit approval.
+
+## P2 correction freeze (independent review findings)
+
+- Exact prior #34 canonical tree: `5e8ae725abc1d18fcbc37335179ce43fd0a8ccb0`.
+- Fixed obsolete derived ranking floor on clear/mode change, empty persisted
+  money bounds, far-future v2 expiry, token-bound exact own-line aliases,
+  and complete variant/venue identity for pending line candidates.
+- Ordinary same-chat inheritance survives personalization opt-out; actual
+  epoch-bound personalization/history is stripped or rejected.
+- Admitted contexts now carry a full canonical consistency digest and
+  revalidate immutable actor/cart/scope/request/revision/epoch bindings.
+  A digest inside this trusted server boundary is not authentication or
+  permission to call commerce; authoritative admission remains upstream.
+- Generated v3 questions retain a bounded typed turn lineage, distinct
+  request keys/digests, exact normalized field provenance, and integrity
+  digest. An unsealed imported question cannot authorize a hypothetical
+  mutation. Pending answers for budget use an anchored whole-command or
+  exact missing-field grammar; model-supplied scope/amount cannot invent
+  authority. Original raw utterances are not persisted in questions.
+- Every valid resolution binds the canonical proposal, admitted origin and
+  context digest, and utterance hash. The optional ephemeral utterance is
+  excluded from serialized output; downstream telemetry must not serialize
+  whole proposals or private evidence.
+- Focused P0–P2 regression run: **296 passed**. Before the final small
+  scope/version hardening, prior reproduced S probes 41/41 passed, I
+  successor probes 9/9 passed, original I 27/28 (P15 lacked current
+  visible-card proof; safe rejection is expected, and S01 with fresh
+  visible proof passed). Ruff passed. Exact candidate requires independent
+  S/I re-review; no activation, merge, deployment or live provider use.
+
+### Follow-up independent S/I corrections
+The successor also checks literal ordinal, alias, code and name role evidence
+against the original utterance. Contradictory/multiple selectors and model
+translations to a different card or owned line clarify safely. The provider
+minimal-context projection now revalidates the exact admitted context before
+serialization and fails without exposing stale personalized labels.
+Focused P0–P2 regressions: **306 passed**; previous S supplemental 23 cases
+passed, I targeted 11 cases passed (including copied minimal projection
+privacy); Ruff passed. Exact successor awaits independent re-review.

@@ -322,6 +322,8 @@ class BrowseMoney(StrictModel):
 
     @model_validator(mode="after")
     def _ordered(self):
+        if self.minimum is None and self.maximum is None:
+            raise ValueError("Money bounds cannot both be absent.")
         if (
             self.minimum is not None
             and self.maximum is not None
@@ -1074,6 +1076,91 @@ class FieldProvenance(StrictModel):
         return _safe_text(value)
 
 
+class PendingProofTurn(StrictModel):
+    request_digest: str = Field(min_length=1, max_length=128)
+    text_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    origin: OperationOrigin
+    fields: tuple[FieldProvenance, ...] = Field(default=(), max_length=12)
+
+    @field_validator("fields", mode="before")
+    @classmethod
+    def _fields_tuple(cls, value):
+        return _as_tuple(value)
+
+
+_BUDGET_SCOPE = (
+    r"order(?: hard)? (?:limit|cap|budget)|cart (?:limit|cap|budget)|"
+    r"group (?:limit|cap|budget)|saved(?: profile)? budget|profile budget|"
+    r"default budget|browse (?:budget|limit|filter)|search (?:budget|limit|filter)|budget limit|limit|cap|budget"
+)
+_BUDGET_NUMBER = r"(?:(?:₹|rs\.?|inr)\s*)?\d[\d,]*(?:\.0+)?(?:\s+(?:rupees?|rs\.?|inr))?"
+_BUDGET_COMMAND = re.compile(
+    r"(?:(?:please|actually|now)\s+)*(?:can you\s+|could you\s+)?"
+    r"(?P<verb>set|change|update|adjust|raise|increase|lower|decrease|reduce)\s+"
+    r"(?:(?:my|the|this)\s+)?(?P<scope>" + _BUDGET_SCOPE + r")"
+    r"(?P<order>\s+for this order)?"
+    r"(?:\s+(?:(?P<relation>to|by)\s+)?(?P<amount>" + _BUDGET_NUMBER + r"))?"
+    r"(?: please)?[?]?"
+)
+
+
+def _literal_money(text: str) -> int | None:
+    if not re.fullmatch(_BUDGET_NUMBER, text):
+        return None
+    raw = re.search(r"\d[\d,]*", text).group()
+    if not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})", raw):
+        return None
+    digits = raw.replace(",", "")
+    return int(digits) if len(digits) <= 7 and int(digits) <= MAX_MONEY else None
+
+
+def _budget_scope(text: str) -> str | None:
+    if text.startswith(("saved", "profile", "default")) or text == "future orders":
+        return "saved_profile"
+    if text.startswith("group"):
+        return "group_limit"
+    if text.startswith(("browse", "search")):
+        return "browse_filter"
+    if text.startswith(("order", "cart")) or text in ("limit", "cap", "this order", "this order only"):
+        return "order_hard_cap"
+    return None
+
+
+def literal_budget_claims(text: str) -> tuple[str | None, str | None, int | None]:
+    """One supported complete budget command or an exact missing-field answer.
+
+    Literal values are authoritative only inside admitted context and the
+    current/validated pending decision; this parser never grants write access.
+    """
+    text = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+    match = _BUDGET_COMMAND.fullmatch(text)
+    if match:
+        scope = _budget_scope(match["scope"])
+        if match["order"]:
+            if scope not in (None, "order_hard_cap"):
+                return None, None, None
+            scope = "order_hard_cap"
+        verb, relation = match["verb"], match["relation"]
+        if relation == "by":
+            change = "raise_by" if verb in ("raise", "increase") else "lower_by" if verb in ("lower", "decrease", "reduce") else None
+        elif verb in ("raise", "increase", "lower", "decrease", "reduce") and relation != "to":
+            change = None
+        else:
+            change = "set"
+        amount = _literal_money(match["amount"]) if match["amount"] else None
+        if change is None or (match["amount"] is not None and amount is None):
+            return None, None, None
+        return scope, change, amount
+    partial = re.sub(r"^(?:for|only for) ", "", text)
+    partial = re.sub(r" please[?]?$|[?]$", "", partial)
+    if partial not in ("limit", "cap", "budget", "budget limit") and re.fullmatch(
+        r"(?:this order(?: only)?|future orders|" + _BUDGET_SCOPE + r")", partial,
+    ):
+        return _budget_scope(partial), None, None
+    amount = _literal_money(partial)
+    return None, None, amount
+
+
 class CardCandidate(StrictModel):
     kind: Literal["card"] = "card"
     alias: str = Field(pattern=OPTION_ALIAS_RE)
@@ -1098,12 +1185,13 @@ class LineCandidate(StrictModel):
     private_id: str = Field(min_length=1, max_length=128)
     dish_id: str = Field(pattern=DISH_CODE_RE)
     label: str = Field(min_length=1, max_length=90)
+    restaurant: str | None = Field(default=None, min_length=1, max_length=80)
     variant: str | None = Field(default=None, min_length=1, max_length=80)
     quantity: int = Field(ge=1, le=100)
     line_total: int = Field(ge=0, le=MAX_MONEY)
     currency: Literal["INR"] = "INR"
 
-    @field_validator("label", "variant")
+    @field_validator("label", "restaurant", "variant")
     @classmethod
     def _safe_candidate_text(cls, value):
         return None if value is None else _safe_text(value)
@@ -1150,6 +1238,13 @@ class ClarificationQuestionV3(StrictModel):
     origin_result: ResultSetState | None = None
     origin_line: OwnLineSnapshot | None = None
     source_frame: BrowseState | None = None
+    proof_chain: tuple[PendingProofTurn, ...] = Field(default=(), max_length=12)
+    proof_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("proof_chain", mode="before")
+    @classmethod
+    def _proof_tuple(cls, value):
+        return _as_tuple(value)
 
     @field_validator("version", mode="before")
     @classmethod
@@ -1278,7 +1373,57 @@ class ClarificationQuestionV3(StrictModel):
                 raise ValueError("Clear confirmation cannot carry partial action fields.")
             if self.origin_result is not None or self.origin_line is not None:
                 raise ValueError("Clear confirmation cannot carry card proof.")
+        if self.proof_chain:
+            if self.proof_digest != pending_proof_digest(self):
+                raise ValueError("Question proof digest mismatch.")
+            first = self.proof_chain[0]
+            if first.request_digest != self.request_digest or first.origin.chat_revision != self.issue_turn_revision:
+                raise ValueError("Question proof origin mismatch.")
+            seen_requests = set()
+            seen_keys = set()
+            previous_revision = -1
+            previous_at = self.created_at
+            combined = []
+            for entry in self.proof_chain:
+                origin = entry.origin
+                if (origin.actor, origin.cart, origin.scope_key, origin.generation, origin.cart_revision) != (
+                    self.actor, self.cart, self.view_scope_hash, self.generation, self.expected_cart_revision,
+                ) or (self.history_epoch is not None and origin.memory_epoch != self.history_epoch):
+                    raise ValueError("Question proof authority mismatch.")
+                if (entry.request_digest in seen_requests or origin.request_key in seen_keys
+                        or origin.chat_revision <= previous_revision or not previous_at <= origin.now < self.expires_at):
+                    raise ValueError("Question proof lineage must advance.")
+                if origin.chat_revision > (self.lineage_revision if self.lineage_revision is not None else self.issue_turn_revision):
+                    raise ValueError("Question proof occurs after its lineage.")
+                seen_requests.add(entry.request_digest)
+                seen_keys.add(origin.request_key)
+                previous_revision = origin.chat_revision
+                previous_at = origin.now
+                for field in entry.fields:
+                    if field.request_digest != entry.request_digest:
+                        raise ValueError("Field proof request mismatch.")
+                    combined.append(field)
+            if tuple(combined) != self.field_evidence:
+                raise ValueError("Question field lineage mismatch.")
+        elif self.proof_digest is not None:
+            raise ValueError("Question digest requires proof lineage.")
+        budget_fields = {
+            "budget_scope": ("scope", "scope", fields.budget_scope),
+            "budget_change": ("change", "action", fields.budget_change),
+            "budget_amount": ("amount", "money", fields.budget_amount),
+        }
+        for field_name, (prefix, role, value) in budget_fields.items():
+            proofs = [entry for entry in self.field_evidence if entry.field == field_name]
+            if proofs and (value is None or any(entry.value != f"{prefix}={value}" or entry.role != role for entry in proofs)):
+                raise ValueError("Budget field proof contradicts its value.")
+            if self.proof_chain and value is not None and not proofs:
+                raise ValueError("Filled budget field requires proof.")
         return self
+
+
+def pending_proof_digest(question) -> str:
+    data = question.model_dump(mode="json", exclude={"proof_digest"}) if isinstance(question, BaseModel) else {k: v for k, v in question.items() if k != "proof_digest"}
+    return _digest_json(data)
 
 
 PendingQuestionState = Annotated[
@@ -1411,7 +1556,93 @@ class ImmutableTurnContext(StrictModel):
     reply_personalization_epoch: int | None = Field(default=None, ge=0)
     require_explicit_dish: bool = False
 
+    admission_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("visible_options", "visible_own_lines", "retired_dish_ids", mode="before")
+    @classmethod
+    def _context_tuple(cls, value):
+        return _as_tuple(value)
+
+    @model_validator(mode="after")
+    def _admitted_binding(self):
+        if self.admission_digest != _digest_json(self.model_dump(mode="json", exclude={"admission_digest"})):
+            raise ValueError("Context no longer matches admitted snapshot.")
+        for field in (
+            "actor", "cart", "scope_key", "generation", "chat_revision", "cart_revision",
+            "request_key", "payload_fingerprint", "policy_version", "profile_version",
+            "membership_version", "memory_enabled", "memory_epoch", "now",
+        ):
+            if getattr(self, field) != getattr(self.origin, field):
+                raise ValueError("Context origin mismatch.")
+        if self.memory_enabled and self.memory_epoch is None:
+            raise ValueError("Enabled memory requires an epoch.")
+        for epoch in (self.browse_personalization_epoch, self.pending_personalization_epoch, self.reply_personalization_epoch):
+            if epoch is not None and (not self.memory_enabled or epoch != self.memory_epoch):
+                raise ValueError("Context personalization epoch mismatch.")
+        result = self.result_set
+        expected_result = (
+            result.id, result.origin_revision, result.expires,
+            _digest_json(result.frame.to_legacy_dict()) if result.frame is not None else None,
+        ) if result is not None else (None, None, None, None)
+        if expected_result != (
+            self.origin.result_id, self.origin.result_origin_revision,
+            self.origin.result_expires, self.origin.result_frame_digest,
+        ):
+            raise ValueError("Context result origin mismatch.")
+        if result is not None and (
+            (result.actor, result.cart, result.scope_key, result.generation, result.cart_revision)
+            != (self.actor, self.cart, self.scope_key, self.generation, self.cart_revision)
+            or not 0 <= self.chat_revision - result.origin_revision <= 1
+            or not self.now < result.expires <= self.now + RESULT_TTL_SECONDS
+            or (result.personalization_epoch is not None
+                and (not self.memory_enabled or result.personalization_epoch != self.memory_epoch))
+            or (not self.memory_enabled and _history_dependent_browse(result.frame))
+        ):
+            raise ValueError("Context result is stale.")
+        if self.visible_options and (
+            result is None or tuple(item.dish_id for item in self.visible_options) != result.options
+            or any(item.alias != f"O{i}" or item.quantity != result.quantity
+                   for i, item in enumerate(self.visible_options, 1))
+        ):
+            raise ValueError("Context visible result mismatch.")
+        if len({item.line_id for item in self.visible_own_lines}) != len(self.visible_own_lines) or any(
+            item.alias != f"L{i}" for i, item in enumerate(self.visible_own_lines, 1)
+        ):
+            raise ValueError("Context visible owned-line mismatch.")
+        question = self.pending if isinstance(self.pending, ClarificationQuestionV3) else None
+        expected_question = (
+            question.question_id, question.kind, question.issue_turn_revision, question.created_at,
+            question.expires_at, question.request_digest,
+        ) if question is not None else (None, None, None, None, None, None)
+        if expected_question != (
+            self.origin.question_id, self.origin.question_kind, self.origin.question_issue_revision,
+            self.origin.question_created_at, self.origin.question_expires_at, self.origin.question_request_digest,
+        ):
+            raise ValueError("Context question origin mismatch.")
+        if question is not None and (
+            (question.actor, question.cart, question.view_scope_hash, question.generation, question.expected_cart_revision)
+            != (self.actor, self.cart, self.scope_key, self.generation, self.cart_revision)
+            or question.created_at > self.now or not self.now < question.expires_at <= self.now + PENDING_TTL_SECONDS
+            or not 0 <= self.chat_revision - (question.lineage_revision if question.lineage_revision is not None else question.issue_turn_revision) <= 1
+            or (question.history_epoch is not None and (not self.memory_enabled or question.history_epoch != self.memory_epoch))
+        ):
+            raise ValueError("Context question is stale.")
+        if self.pending is not None and isinstance(self.pending, PendingV2Base) and (
+            (self.pending.actor, self.pending.cart, self.pending.revision) != (self.actor, self.cart, self.cart_revision)
+            or not self.now < self.pending.expires_at <= self.now + PENDING_TTL_SECONDS
+        ):
+            raise ValueError("Context legacy question is stale.")
+        return self
+
     def minimal_context(self) -> tt.MinimalTurnContext:
+        """Revalidate the admitted projection before any provider-visible copy."""
+        try:
+            validated = validate_internal(ImmutableTurnContext, self)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid admitted context.") from None
+        return validated._minimal_from_admitted()
+
+    def _minimal_from_admitted(self) -> tt.MinimalTurnContext:
         browse = self.browse_context.to_minimal() if self.browse_context else None
         language_hint = "und"
         if self.browse_context is not None:
@@ -1502,7 +1733,6 @@ def _strip_history_fields(browse: BrowseState) -> BrowseState:
     if (
         browse.history_mode is None
         and not browse.exclude_last
-        and not any(entry.source == "inherited" for entry in browse.provenance)
     ):
         return browse
     data = browse.model_dump(mode="json")
@@ -1512,7 +1742,6 @@ def _strip_history_fields(browse: BrowseState) -> BrowseState:
         entry.slot: entry.source
         for entry in browse.provenance
         if entry.slot not in {"history_mode", "exclude_last"}
-        and entry.source != "inherited"
     }
     return BrowseState.model_validate(data)
 
@@ -1523,7 +1752,6 @@ def _history_dependent_browse(browse: BrowseState | None) -> bool:
         and (
             browse.history_mode is not None
             or browse.exclude_last
-            or any(entry.source == "inherited" for entry in browse.provenance)
         )
     )
 
@@ -1697,6 +1925,8 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                         pending_issue = "invalid"
                     elif question.expires_at <= raw.now:
                         pending_issue = "expired"
+                    elif question.expires_at > raw.now + PENDING_TTL_SECONDS:
+                        pending_issue = "invalid"
                     elif question.revision != raw.cart_revision:
                         pending_issue = "stale_cart_revision"
                     else:
@@ -1711,13 +1941,17 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                             pending_epoch = epoch
                             pending = question
             else:
+                if all(type(raw_pending.get(field)) is str for field in ("actor", "cart", "view_scope_hash")) and (
+                    raw_pending["actor"], raw_pending["cart"], raw_pending["view_scope_hash"]
+                ) != (raw.actor, raw.cart, raw.scope_key):
+                    pending_issue = "stale_scope"
                 try:
                     question = ClarificationQuestionV3.model_validate(
                         copy.deepcopy(raw_pending)
                     )
                 except (ValidationError, ValueError, TypeError):
                     question = None
-                    pending_issue = "invalid"
+                    pending_issue = pending_issue or "invalid"
                 if question is not None:
                     lineage_revision = (
                         question.lineage_revision
@@ -1802,12 +2036,18 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                         )
                         if question.question_id != expected_id:
                             pending_issue = "invalid"
-                        for entry in question.field_evidence:
+                        for entry in question.field_evidence if not question.proof_chain else ():
                             if entry.request_digest not in {
                                 question.request_digest, request_digest, request_key,
                             }:
                                 pending_issue = "invalid"
                                 break
+                    if pending_issue is None and question.proof_chain and any(
+                        (turn.origin.policy_version, turn.origin.profile_version, turn.origin.membership_version)
+                        != (raw.policy_version, raw.profile_version, raw.membership_version)
+                        for turn in question.proof_chain
+                    ):
+                        pending_issue = "invalid"
                     if pending_issue is None and origin_result is not None:
                         if len(raw.visible_cards) != len(origin_result.options):
                             pending_issue = "invalid"
@@ -1856,6 +2096,7 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                                 or line.quantity != candidate.quantity
                                 or line.line_total != candidate.line_total
                                 or line.variant != candidate.variant
+                                or line.restaurant != candidate.restaurant
                             ):
                                 pending_issue = "invalid"
                                 break
@@ -1867,6 +2108,8 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
                             and item.quantity == line.quantity
                             and item.line_total == line.line_total
                             and item.variant == line.variant
+                            and item.restaurant == line.restaurant
+                            and item.label == line.label
                             for item in raw.own_lines
                         ):
                             pending_issue = "invalid"
@@ -1968,7 +2211,7 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
         question_request_digest=question.request_digest if question is not None else None,
     )
 
-    return ImmutableTurnContext(
+    projected = ImmutableTurnContext.model_construct(
         actor=raw.actor,
         cart=raw.cart,
         scope_key=raw.scope_key,
@@ -2001,3 +2244,6 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
         reply_personalization_epoch=reply_epoch,
         require_explicit_dish=state.get("require_explicit_dish") is True,
     )
+    data = projected.model_dump(mode="json", exclude={"admission_digest"})
+    data["admission_digest"] = _digest_json(data)
+    return ImmutableTurnContext.model_validate(data)

@@ -8,6 +8,8 @@ their final streamed answer was lost. The client must reconcile current state.
 """
 
 import json
+import os
+import re
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -53,6 +55,8 @@ class Admission:
     memory_enabled: bool = False
     memory_epoch: int | None = None
     profile_version: int | None = None
+    # In-memory shadow-only observation envelope; never persisted or used by commerce.
+    shadow: dict | None = None
 
 
 def hash_object(value):
@@ -244,6 +248,300 @@ def validate_selection(db, user, chat, c, text, selection):
     return None
 
 
+# Shadow facts are advisory observations of the existing locked admission and
+# completion. The observer never receives a DB/session, capability, raw lease,
+# user/profile object, or an executable operation. Failures drop observation.
+_SHADOW_LINES = 20
+_SHADOW_MENU = 32
+_SHADOW_DISH_CODE = re.compile(r"(?<![A-Za-z0-9])D[0-9]{4}(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def _shadow_variant(name):
+    # The authoritative catalog encodes variants in the final name suffix;
+    # no separate variant column exists. Preserve the exact known suffix.
+    match = re.search(r"\(([^()]+)\)$", name)
+    return match.group(1) if match else None
+
+
+def _shadow_lines(db, c):
+    rows = list(db.scalars(
+        select(d.Line).where(d.Line.cart == c.id).order_by(d.Line.id).limit(_SHADOW_LINES + 1)
+    ))
+    if len(rows) > _SHADOW_LINES:
+        raise ValueError("Shadow line snapshot exceeds bound.")
+    return [
+        {
+            "line_id": line.id, "dish_id": line.dish,
+            "label": d.DISH[line.dish]["name"],
+            "variant": _shadow_variant(d.DISH[line.dish]["name"]),
+            "quantity": line.quantity, "contributor": line.contributor,
+            "shared": bool(line.shared),
+            "line_total": line.quantity * d.DISH[line.dish]["price"],
+            "restaurant": d.REST[d.DISH[line.dish]["restaurant_id"]]["name"],
+        }
+        for line in rows
+    ]
+
+
+def _shadow_order_count(db, c):
+    return db.scalar(select(func.count()).select_from(d.Order).join(
+        d.Preview, d.Order.checkout == d.Preview.id
+    ).where(d.Preview.cart == c.id))
+
+
+def _shadow_state(db, c, owner, memory, lines):
+    # No confirmation/challenge tokens or profile/address data enter this
+    # detached envelope. Capture only bounded semantic state and account limit.
+    pending = memory.get("pending") if isinstance(memory, dict) else None
+    kind = pending.get("kind") if isinstance(pending, dict) else None
+    if kind not in (
+        "checkout_first", "checkout_second", "budget_challenge", "read_offer",
+        "quantity_line", "swap_line", "which_card", "which_owned_line",
+        "which_quantity", "which_quantity_operation", "which_budget_scope",
+        "which_budget_amount", "confirm_clear_own",
+    ):
+        kind = None
+    return {
+        "cart_revision": c.revision,
+        "total": sum(line["line_total"] for line in lines),
+        "lines": lines,
+        "hard_cap": c.rules.get("max_total"),
+        "saved_budget": owner.profile["budget"],
+        "extra_budget": c.extra,
+        "closed": bool(c.closed),
+        "order_count": _shadow_order_count(db, c),
+        "group": bool(c.group),
+        "pending_kind": kind,
+        "read_browse": (
+            memory.get("browse_context") if isinstance(memory, dict) else None
+        ),
+        "challenge_present": bool(c.challenge),
+        "rules": {
+            key: value for key, value in c.rules.items()
+            if key in {"diet", "allergens", "max_total", "max_eta", "unverified_food_restriction"}
+        },
+    }
+
+
+def _shadow_cards(db, chat, c, user, now):
+    """Prove the *previous displayed* cards from its scoped durable reply.
+
+    Legacy result_set does not carry actor/cart/scope fields. Only a matching,
+    unexpired last completed request under the admitted lock can supply them.
+    Do not manufacture result identity from free text or current menu rows.
+    """
+    shown = chat.state.get("result_set") if isinstance(chat.state, dict) else None
+    if not isinstance(shown, dict):
+        return None, []
+    old = db.get(d.ChatRequest, chat.last_id) if chat.last_id else None
+    marker = old.reply.get("result_set") if old and isinstance(old.reply, dict) else None
+    options = old.reply.get("options") if old and isinstance(old.reply, dict) else None
+    ids = shown.get("options")
+    fields = {"actor": user.id, "cart": c.id, "scope_key": chat.id}
+    if (
+        old is None or old.status != "done" or old.owner != user.id
+        or old.cart != c.id or old.chat_scope != chat.id
+        or old.generation != chat.generation or old.revision != chat.revision
+        or old.cart_revision != c.revision
+        or old.reply_expires is None or old.reply_expires <= now
+        or shown.get("generation") != chat.generation
+        or shown.get("origin_revision") != chat.revision
+        or shown.get("cart_revision") != c.revision
+        or type(shown.get("expires")) not in (int, float) or shown["expires"] <= now
+        or not isinstance(marker, dict) or marker.get("id") != shown.get("id")
+        or marker.get("cart_revision") != c.revision
+        or marker.get("expires") != shown["expires"]
+        or not isinstance(ids, list) or not 1 <= len(ids) <= 3
+        or len(set(ids)) != len(ids)
+        or not isinstance(options, list) or len(options) != len(ids)
+        or any(shown.get(key, value) != value for key, value in fields.items())
+    ):
+        return None, []
+    epoch = shown.get("personalization_epoch")
+    if epoch is not None and not memory_epoch_matches(user.preferences, epoch):
+        return None, []
+    cards = []
+    for did, option in zip(ids, options, strict=True):
+        if not isinstance(option, dict) or option.get("id") != did or did not in d.DISH:
+            return None, []
+        cards.append({
+            "dish_id": did, "label": option["name"],
+            "restaurant": option["restaurant"], "unit_price": option["price"],
+            "variant": _shadow_variant(d.DISH[did]["name"]),
+            "eta_minutes": option["eta_minutes"], "quantity": shown["quantity"],
+        })
+    return {**shown, **fields}, cards
+
+
+def _shadow_policy(db, c, people, actor):
+    from .catalog import combine
+
+    host = people[c.owner]
+    member_rules = {
+        member_id: restrictions or {}
+        for member_id, restrictions in db.execute(
+            select(d.Member.user, d.Member.restrictions).where(d.Member.cart == c.id)
+        )
+    } if c.group else {}
+    combined = dict(c.rules)
+    diets = []
+    for member_id, person in people.items():
+        declared = member_rules.get(member_id, {})
+        combined = combine(combined, {
+            "allergens": person.profile["allergens"] + declared.get("allergens", [])
+        })
+        if declared.get("unverified_food_restriction"):
+            combined["unverified_food_restriction"] = True
+        own = combine({"diet": person.profile["diet"]}, {"diet": declared.get("diet")})["diet"]
+        diets.append({"actor": member_id, "diet": own})
+    # The legacy host profile diet and cart policy govern all lines. Private
+    # guest diets bind that contributor; shared lines use all member diets.
+    combined = combine(combined, {"diet": host.profile["diet"]})
+    actor_diet = next(item["diet"] for item in diets if item["actor"] == actor)
+    return combined, diets, actor_diet
+
+
+def _shadow_admission(db, c, chat, user, rid, payload, text):
+    from . import turn_integration as observer
+    from .catalog import open_ids, travel
+
+    if not observer.observer_can_accept():
+        return None
+    now = d.now()
+    # co.members refreshes and locks only users belonging to this cart under
+    # the existing cart lock; no unrelated profile ever enters the envelope.
+    people = co.members(db, c)
+    if len(people) > 20 or user.id not in people:
+        return None
+    actor = people[user.id]
+    owner = people[c.owner]
+    lines = _shadow_lines(db, c)
+    if any(line["contributor"] not in people for line in lines):
+        return None
+    proven_result, cards = _shadow_cards(db, chat, c, actor, now)
+    memory = dict(chat.state)
+    if proven_result is not None:
+        memory["result_set"] = proven_result
+    # These are actual known rows, not a claim about the complete menu.
+    # Include all cart lines, all proven visible options and explicit exact
+    # catalogue code/name matches. If this set is too large, skip, not truncate.
+    dish_ids = {line["dish_id"] for line in lines} | {card["dish_id"] for card in cards}
+    dish_ids.update(match.group().upper() for match in _SHADOW_DISH_CODE.finditer(text) if match.group().upper() in d.DISH)
+    folded = text.casefold()
+    for did, dish in d.DISH.items():
+        if d.REST[dish["restaurant_id"]]["city"] == owner.profile["city"] and dish["name"].casefold() in folded:
+            dish_ids.add(did)
+            if len(dish_ids) > _SHADOW_MENU:
+                return None
+    if len(dish_ids) > _SHADOW_MENU:
+        return None
+    opened = open_ids(db)
+    menu = []
+    for did in sorted(dish_ids):
+        dish = d.DISH[did]
+        rest = d.REST[dish["restaurant_id"]]
+        row = {
+            "dish_id": did, "name": dish["name"], "restaurant": rest["name"],
+            "restaurant_id": dish["restaurant_id"], "unit_price": dish["price"],
+            "variant": _shadow_variant(dish["name"]),
+            "veg_type": dish["veg_type"], "allergens": dish["allergens"],
+            "jain_friendly": dish["jain_friendly"], "spice_level": dish["spice_level"],
+            "rating": dish["rating"], "restaurant_rating": rest["rating"],
+            "available": rest["city"] == owner.profile["city"],
+            "open": dish["restaurant_id"] in opened,
+            "eta_minutes": travel(owner.profile, rest) + dish["prep_minutes"],
+        }
+        row["city"] = rest["city"]
+        row["cuisine"] = rest["cuisine"]
+        menu.append(row)
+    rules, diets, actor_diet = _shadow_policy(db, c, people, actor.id)
+    prefs = actor.preferences if isinstance(actor.preferences, dict) else {}
+    enabled = prefs.get("enabled", True) is True
+    epoch = memory_epoch(prefs) if enabled else None
+    # This schema has one cart revision, bumped on membership, policy, and
+    # member-profile changes. Do not invent independent version counters.
+    origin = {
+        "actor": actor.id, "cart": c.id, "scope_key": chat.id,
+        "generation": chat.generation, "chat_revision": chat.revision + 1,
+        "cart_revision": c.revision, "policy_version": c.revision,
+        "profile_version": actor.version, "membership_version": c.revision,
+    }
+    own_lines = [{
+        key: value for key, value in line.items() if key not in {"contributor", "shared"}
+    } for line in lines if line["contributor"] == actor.id]
+    # Retain only an ordinary read/clarification snapshot. Existing financial
+    # authority stays in the original graph and is explicitly a shadow skip.
+    pre = _shadow_state(db, c, owner, memory, lines)
+    pre["preferences_epoch"] = memory_epoch(actor.preferences)
+    financial_pending = pre["pending_kind"] in {"checkout_first", "checkout_second", "budget_challenge"}
+    if financial_pending:
+        question = load_pending(memory.get("pending"), actor.id, c.id)
+        pre["financial_pending_current"] = bool(
+            question and question.expires_at > now and (
+                checkout_capability_current(db, question, chat_scope=chat.id)
+                if isinstance(question, (CheckoutFirst, CheckoutSecond))
+                else isinstance(question, BudgetQuestion)
+                and budget_capability_current(db, question, chat_scope=chat.id)
+            )
+        )
+    snap = observer.build_admitted_snapshot(
+        **origin, now=now, memory=memory, request_key=rid, request_digest=rid,
+        payload_fingerprint=payload, memory_enabled=enabled, memory_epoch=epoch,
+        visible_cards=cards, own_lines=own_lines,
+    )
+    facts = {
+        **origin, "is_group": bool(c.group), "is_host": c.owner == actor.id,
+        "is_member": True, "closed": bool(c.closed), "original_text": text,
+        "rules": {
+            "diet": rules.get("diet"),
+            "allergens": rules.get("allergens", []),
+            "unverified_food_restriction": bool(rules.get("unverified_food_restriction")),
+            "max_eta_minutes": rules.get("max_eta"),
+        },
+        "actor_diet": actor_diet, "saved_budget": owner.profile["budget"],
+        "hard_cap": c.rules.get("max_total"), "extra_budget": c.extra,
+        "lines": lines, "menu": menu,
+        "group_member_diets": [item["diet"] for item in diets] if c.group else [],
+    }
+    facts["menu_complete"] = False
+    facts["delivery_city"] = owner.profile["city"]
+    facts["member_diets_by_actor"] = diets
+    facts = observer.bound_facts(facts)
+    return {
+        "snapshot": snap, "facts": facts, "pre": pre,
+        "financial_pending": financial_pending, "dispatches": [],
+    }
+
+
+def _shadow_completion(db, admission, c, record, memory, reply, retain):
+    from . import turn_integration as observer
+
+    owner = db.get(d.User, c.owner)
+    lines = _shadow_lines(db, c)
+    post = _shadow_state(db, c, owner, memory, lines)
+    post["preferences_epoch"] = memory_epoch(db.get(d.User, admission.owner).preferences)
+    if "read_offer" in admission.shadow:
+        post["read_offer"] = admission.shadow["read_offer"]
+    # Preserve only operation/outcome and proof-presence booleans, never raw
+    # capability digests or tokens. The original fenced record proves receipt
+    # ownership; the snapshot is collected before releasing the cart lock.
+    receipts = list(db.execute(select(
+        d.ChatActionReceipt.operation, d.ChatActionReceipt.outcome,
+        d.ChatActionReceipt.capability_kind,
+    ).where(d.ChatActionReceipt.request == record.id).limit(33)))
+    if len(receipts) > 32:
+        return
+    admission.shadow["outcome"] = observer.materialize_legacy_outcome(
+        reply=reply, pre_state=admission.shadow["pre"], post_state=post,
+        actor=admission.owner, dispatches=admission.shadow["dispatches"],
+        receipts=[tuple(item) for item in receipts],
+        quote_authorized=retain is not None and retain[0] == "checkout",
+        challenge_authorized=retain is not None and retain[0] == "budget",
+        guard_state="ok", replay_state="ok",
+        evidence_complete=admission.shadow.get("dispatch_complete", True),
+    )
+
+
 def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selection=None):
     # Separate committed expiration cleanup from raising conflict/recovery.
     # The scope transaction locks cart then chat; creation of either row for
@@ -300,6 +598,15 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
                 reply_expires=d.now() + REPLY_SECONDS,
             ))
             return problem
+        shadow = None
+        if os.getenv("GENIE_TURN_OBSERVER", "legacy").strip().lower() == "shadow":
+            try:
+                # Keep any observation-side query/validation error inside a
+                # savepoint, particularly PostgreSQL transaction-abort errors.
+                with db.begin_nested():
+                    shadow = _shadow_admission(db, c, chat, user, rid, payload, text)
+            except Exception:  # noqa: BLE001 - never alter legacy admission
+                shadow = None
         # A new turn supersedes this visible scope, not other tabs.
         discard_visible_reply(db, chat)
         chat.busy = d.now() + LEASE_SECONDS
@@ -313,12 +620,12 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
             )
         )
         preferences = user.preferences if isinstance(user.preferences, dict) else {}
-        enabled = preferences.get("enabled") is True
+        enabled = preferences.get("enabled", True) is True
         return Admission(
             user.id, c.id, key, rid, chat.revision, chat.generation,
             raw_lease, dict(chat.state), view_id, selection, c.revision,
             payload, enabled, memory_epoch(preferences) if enabled else None,
-            getattr(user, "version", None),
+            getattr(user, "version", None), shadow,
         )
 
 
@@ -507,6 +814,12 @@ def complete(admission, memory, reply, raw):
             record.reply_expires = d.now() + REPLY_SECONDS
             record.cart_revision = c.revision
             record.lease = None
+            if admission.shadow is not None:
+                try:
+                    with db.begin_nested():
+                        _shadow_completion(db, admission, c, record, memory, reply, retain)
+                except Exception:  # noqa: BLE001 - observation must not alter completion
+                    admission.shadow.pop("outcome", None)
         return True
 
 
