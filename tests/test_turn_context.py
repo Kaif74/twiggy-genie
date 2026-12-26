@@ -109,11 +109,14 @@ def test_build_turn_context_projects_legacy_state_immutably_and_minimal_context_
     minimal = ctx.minimal_context()
     assert isinstance(minimal, tt.MinimalTurnContext)
     assert minimal.browse is not None
-    assert minimal.browse.query == "Desserts"
+    assert minimal.browse.query == ""
+    assert minimal.browse.cuisine == "Desserts"
+    assert minimal.browse.topic_status == "resolved"
     assert minimal.browse.money.maximum == 99
     assert minimal.browse.quantity == 2
     assert minimal.browse.duration.maximum_minutes == 30
-    assert minimal.browse.rating.minimum == 4.5
+    assert minimal.browse.dish_rating.minimum == 4.5
+    assert minimal.browse.rating is None
     assert minimal.browse.diet == "veg"
     assert minimal.visible_options[0].alias == "O1"
     assert minimal.visible_options[0].label == "Vada Pav"

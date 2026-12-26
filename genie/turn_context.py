@@ -113,6 +113,7 @@ class BrowseMoney(StrictModel):
 LegacyBrowseSlot = Literal[
     "query",
     "cuisine",
+    "topic_status",
     "restaurant",
     "spend",
     "money",
@@ -122,9 +123,13 @@ LegacyBrowseSlot = Literal[
     "min_spice",
     "max_spice",
     "min_dish_rating",
+    "max_dish_rating",
     "min_restaurant_rating",
+    "max_restaurant_rating",
     "rating_pending",
     "exclude_cheapest",
+    "ranking",
+    "excluded_cheapest_price",
     "minutes",
     "diet",
     "city",
@@ -156,9 +161,14 @@ class BrowseState(StrictModel):
     min_spice: int | None = Field(default=None, ge=0, le=5)
     max_spice: int | None = Field(default=None, ge=0, le=5)
     min_dish_rating: float | None = Field(default=None, ge=0, le=5)
+    max_dish_rating: float | None = Field(default=None, ge=0, le=5, exclude=True)
     min_restaurant_rating: float | None = Field(default=None, ge=0, le=5)
+    max_restaurant_rating: float | None = Field(default=None, ge=0, le=5, exclude=True)
     rating_pending: Literal["dish", "restaurant", "unspecified"] | None = None
     exclude_cheapest: bool = False
+    ranking_mode: Literal["default", "cheapest", "highest_rating", "fastest"] | None = Field(
+        default=None, exclude=True
+    )
     excluded_cheapest_price: int | None = Field(default=None, ge=0, le=MAX_MONEY)
     diet: Literal["veg", "nonveg", "eggetarian", "jain"] | None = None
     city: str | None = Field(default=None, max_length=60)
@@ -200,7 +210,11 @@ class BrowseState(StrictModel):
                 raise ValueError("Invalid venue name.")
         return value
 
-    @field_validator("min_dish_rating", "min_restaurant_rating", mode="before")
+    @field_validator(
+        "min_dish_rating", "max_dish_rating",
+        "min_restaurant_rating", "max_restaurant_rating",
+        mode="before",
+    )
     @classmethod
     def _rating_float(cls, value):
         return _as_optional_float(value)
@@ -233,9 +247,14 @@ class BrowseState(StrictModel):
 
     def to_minimal(self) -> tt.BrowseContext:
         slots = []
-        query = self.query or self.cuisine
-        if query:
-            slots.append(("query", self._source("query", "cuisine")))
+        if self.query:
+            slots.append(("query", self._source("query")))
+        if self.cuisine:
+            slots.append(("cuisine", self._source("cuisine")))
+        if self.topic_status != "resolved" or any(
+            entry.slot == "topic_status" for entry in self.provenance
+        ):
+            slots.append(("topic_status", self._source("topic_status")))
         money = None
         if self.money is not None:
             money = tt.MoneyConstraint(
@@ -261,24 +280,41 @@ class BrowseState(StrictModel):
         if self.minutes is not None and 1 <= self.minutes <= 1440:
             duration = tt.DurationConstraint(maximum_minutes=self.minutes)
             slots.append(("duration", self._source("minutes")))
-        rating = None
-        if self.min_dish_rating is not None or self.min_restaurant_rating is not None:
-            if self.min_dish_rating is not None and self.min_restaurant_rating is not None:
-                subject = None
-                minimum = min(self.min_dish_rating, self.min_restaurant_rating)
-            elif self.min_dish_rating is not None:
-                subject = "dish"
-                minimum = self.min_dish_rating
-            else:
-                subject = "restaurant"
-                minimum = self.min_restaurant_rating
-            rating = tt.RatingConstraint(minimum=float(minimum), subject=subject)
+        dish_rating = None
+        if self.min_dish_rating is not None or self.max_dish_rating is not None:
+            dish_rating = tt.RatingBound(
+                minimum=self.min_dish_rating,
+                maximum=self.max_dish_rating,
+            )
             slots.append((
-                "rating",
+                "dish_rating",
+                self._source("dish_rating", "min_dish_rating", "max_dish_rating"),
+            ))
+        restaurant_rating = None
+        if self.min_restaurant_rating is not None or self.max_restaurant_rating is not None:
+            restaurant_rating = tt.RatingBound(
+                minimum=self.min_restaurant_rating,
+                maximum=self.max_restaurant_rating,
+            )
+            slots.append((
+                "restaurant_rating",
                 self._source(
-                    "min_dish_rating", "min_restaurant_rating", "rating_pending"
+                    "restaurant_rating", "min_restaurant_rating", "max_restaurant_rating"
                 ),
             ))
+        spice = None
+        if (
+            self.spice in ("mild", "spicy")
+            or self.min_spice is not None
+            or self.max_spice is not None
+        ):
+            level = self.spice if self.spice in ("mild", "spicy") else None
+            spice = tt.SpiceConstraint(
+                level=level,
+                minimum=self.min_spice,
+                maximum=self.max_spice,
+            )
+            slots.append(("spice", self._source("spice", "min_spice", "max_spice")))
         diet = None
         if self.diet is not None:
             diet = self.diet
@@ -286,19 +322,54 @@ class BrowseState(StrictModel):
         venue = self.restaurant or None
         if venue is not None:
             slots.append(("venue", self._source("restaurant")))
+        ranking = None
+        if self.ranking_mode is not None or self.exclude_cheapest:
+            mode = self.ranking_mode or "default"
+            exclude = True if self.exclude_cheapest and mode != "cheapest" else None
+            ranking = tt.RankingConstraint(mode=mode, exclude_cheapest=exclude)
+            slots.append(("ranking", self._source("ranking", "exclude_cheapest")))
+        if self.excluded_cheapest_price is not None:
+            slots.append(("excluded_cheapest_price", self._source("excluded_cheapest_price")))
+        legacy = None
+        legacy_values = {
+            "spend": self.spend,
+            "add_on": self.add_on if (self.add_on or any(e.slot == "add_on" for e in self.provenance)) else None,
+            "lowest_total": self.lowest_total,
+            "minutes": self.minutes,
+            "rating_pending": self.rating_pending,
+            "city": self.city,
+            "excluded_dish": self.excluded_dish,
+            "history_mode": self.history_mode,
+            "exclude_last": self.exclude_last if (self.exclude_last or any(e.slot == "exclude_last" for e in self.provenance)) else None,
+            "venues": self.venues,
+            "language": self.language if (self.language != "en" or any(e.slot == "language" for e in self.provenance)) else None,
+            "restaurant_id": self.restaurant_id,
+            "excluded_restaurant": self.excluded_restaurant,
+        }
+        if any(
+            value not in (None, (), False)
+            for value in legacy_values.values()
+        ):
+            legacy = tt.LegacyBrowseResidual(**legacy_values)
         provenance = [
             tt.SlotProvenance(slot=slot, source=source)
             for slot, source in dict(slots).items()
         ]
         return tt.BrowseContext(
-            query=query,
+            query=self.query,
+            cuisine=self.cuisine or None,
+            topic_status=self.topic_status,
             money=money,
             quantity=quantity,
             duration=duration,
-            rating=rating,
+            dish_rating=dish_rating,
+            restaurant_rating=restaurant_rating,
+            spice=spice,
             diet=diet,
             venue=venue,
-            ranking=None,
+            ranking=ranking,
+            excluded_cheapest_price=self.excluded_cheapest_price,
+            legacy=legacy,
             provenance=provenance,
         )
 

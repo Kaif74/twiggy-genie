@@ -318,7 +318,7 @@ def _reject(reason) -> Resolution:
 
 
 def _iter_evidence(value):
-    if isinstance(value, tt.Evidence):
+    if isinstance(value, tt._EvidenceBase):
         yield value
         return
     if isinstance(value, tt.ProposedTurnV1):
@@ -678,18 +678,38 @@ def _apply_patch_subject(data: dict, patch) -> None:
 
 def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches) -> Resolution | BrowseState:
     data = base.model_dump(mode="json") if base is not None else BrowseState().model_dump(mode="json")
-    if (
-        base is not None
-        and base.money is not None
-        and isinstance(data.get("money"), dict)
-    ):
-        data["money"]["minimum_inclusive"] = base.money.minimum_inclusive
-        data["money"]["maximum_inclusive"] = base.money.maximum_inclusive
+    if base is not None:
+        if base.money is not None and isinstance(data.get("money"), dict):
+            data["money"]["minimum_inclusive"] = base.money.minimum_inclusive
+            data["money"]["maximum_inclusive"] = base.money.maximum_inclusive
+        for field in ("max_dish_rating", "max_restaurant_rating", "ranking_mode"):
+            value = getattr(base, field)
+            if value is not None:
+                data[field] = value
     provenance = data.setdefault("provenance", {})
     if patches is None:
         return BrowseState.model_validate(data)
     if patches.subject is not None:
         _apply_patch_subject(data, patches.subject)
+    if patches.cuisine is not None:
+        patch = patches.cuisine
+        data["cuisine"] = "" if patch.kind == "clear" else patch.value.cuisine
+        provenance["cuisine"] = "explicit"
+    if patches.spice is not None:
+        patch = patches.spice
+        if patch.kind == "clear":
+            data["spice"] = "any"
+            data["min_spice"] = None
+            data["max_spice"] = None
+        elif patch.kind == "set":
+            patch_value = patch.value
+            if patch_value.level is not None:
+                data["spice"] = patch_value.level
+            data["min_spice"] = patch_value.minimum
+            data["max_spice"] = patch_value.maximum
+        provenance["spice"] = "explicit"
+        provenance["min_spice"] = "explicit"
+        provenance["max_spice"] = "explicit"
     if patches.money is not None:
         patch = patches.money
         if patch.kind == "clear":
@@ -749,6 +769,26 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
                 provenance["min_dish_rating"] = "explicit"
             data["rating_pending"] = None
         provenance["rating_pending"] = "explicit"
+    if patches.dish_rating is not None:
+        patch = patches.dish_rating
+        if patch.kind == "clear":
+            data["min_dish_rating"] = None
+            data["max_dish_rating"] = None
+        elif patch.kind == "set":
+            data["min_dish_rating"] = patch.value.minimum
+            data["max_dish_rating"] = patch.value.maximum
+        provenance["min_dish_rating"] = "explicit"
+        provenance["max_dish_rating"] = "explicit"
+    if patches.restaurant_rating is not None:
+        patch = patches.restaurant_rating
+        if patch.kind == "clear":
+            data["min_restaurant_rating"] = None
+            data["max_restaurant_rating"] = None
+        elif patch.kind == "set":
+            data["min_restaurant_rating"] = patch.value.minimum
+            data["max_restaurant_rating"] = patch.value.maximum
+        provenance["min_restaurant_rating"] = "explicit"
+        provenance["max_restaurant_rating"] = "explicit"
     if patches.venue is not None:
         patch = patches.venue
         if patch.kind == "clear":
@@ -765,10 +805,15 @@ def _apply_patches(ctx: ImmutableTurnContext, base: BrowseState | None, patches)
         provenance["diet"] = "explicit"
     if patches.ranking is not None:
         patch = patches.ranking
-        if patch.kind == "clear" or (
-            patch.kind == "set" and patch.value.mode == "default"
-        ):
+        if patch.kind == "clear":
             data["exclude_cheapest"] = False
+            data["ranking_mode"] = None
+        elif patch.kind == "set":
+            data["ranking_mode"] = patch.value.mode
+            if patch.value.exclude_cheapest is not None:
+                data["exclude_cheapest"] = patch.value.exclude_cheapest
+            elif patch.value.mode == "cheapest":
+                data["exclude_cheapest"] = False
         provenance["exclude_cheapest"] = "explicit"
     try:
         return BrowseState.model_validate(data)
@@ -781,6 +826,13 @@ def _browse_refine_money(ctx, amount, change):
     if change not in ("set", "unspecified"):
         return _clarify("ambiguous_relative", required_field="amount")
     data = base.model_dump(mode="json")
+    if base.money is not None and isinstance(data.get("money"), dict):
+        data["money"]["minimum_inclusive"] = base.money.minimum_inclusive
+        data["money"]["maximum_inclusive"] = base.money.maximum_inclusive
+    for field in ("max_dish_rating", "max_restaurant_rating", "ranking_mode"):
+        value = getattr(base, field)
+        if value is not None:
+            data[field] = value
     existing = base.money
     minimum = existing.minimum if existing is not None else None
     scope = existing.scope if existing is not None else "total"

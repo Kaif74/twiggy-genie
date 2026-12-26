@@ -663,7 +663,7 @@ def evidence_quotes(value):
         else:
             for item in value.values():
                 found.extend(evidence_quotes(item))
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for item in value:
             found.extend(evidence_quotes(item))
     return found
