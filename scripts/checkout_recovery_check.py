@@ -1,5 +1,6 @@
 """Browser regressions for interrupted checkout receipts, local simulations only."""
 
+import json
 from urllib.parse import urlparse
 
 from playwright.sync_api import expect
@@ -11,6 +12,8 @@ def check_interrupted_checkout(browser, url):
     )
     for mode in ("postcommit", "unavailable", "precommit", "eof"):
         check_mode(browser, url, mode)
+    for mode in ("postcommit", "precommit", "unavailable", "scope_mismatch", "malformed"):
+        check_cart_recovery(browser, url, mode)
 
 
 def check_mode(browser, url, mode):
@@ -111,5 +114,102 @@ def check_mode(browser, url, mode):
         assert len(history) == 1 and history[0]["status"] == "CANCELLED"
         assert not errors, errors
         print("PASS interrupted checkout:", mode, flush=True)
+    finally:
+        page.close()
+
+
+def check_cart_recovery(browser, url, mode):
+    """A refreshed current-state summary never claims receipt or replays an add."""
+    assert urlparse(url).hostname in {"127.0.0.1", "localhost", "::1"}
+    page = browser.new_page(viewport={"width": 390, "height": 844})
+    errors, sends = [], []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    try:
+        page.goto(url)
+        page.get_by_text("Bengaluru", exact=True).first.wait_for()
+        field = page.get_by_role("textbox", name="Message Genie")
+        footer = page.locator("footer")
+        review = footer.get_by_role("button", name="Review current cart", exact=True)
+        status = footer.get_by_role("status")
+
+        def fail_history(route):
+            route.fulfill(status=503, json={"message": "Synthetic unavailable history"})
+
+        def wrong_cart(route):
+            response = route.fetch(timeout=30000)
+            assert response.ok
+            body = response.json()
+            if mode == "scope_mismatch":
+                body.update(cart_id="synthetic-wrong-cart", total=99999)
+            else:
+                # Same scoped ID, but not a complete typed basket. Never
+                # render an unknown total, missing blockers or invalid quantity.
+                body.pop("blockers", None)
+                body.update(total="unknown")
+                body["items"][0]["quantity"] = -2
+            route.fulfill(status=200, json=body)
+
+        def lost_reply(route):
+            body = route.request.post_data_json
+            sends.append(body["text"])
+            if len(sends) > 1:
+                assert body["text"] == "Review cart"
+                route.continue_()
+                return
+            assert body["text"] == "add 2 pani puri special"
+            if mode == "precommit":
+                route.abort("failed")
+                return
+            response = route.fetch(timeout=60000)
+            assert response.ok
+            events = [json.loads(line) for line in response.text().splitlines() if line]
+            receipt = next(event["done"] for event in events if "done" in event)
+            assert receipt["kind"] == "preview" and receipt["cart"]["total"] == 184
+            if mode == "unavailable":
+                page.route("**/api/orders", fail_history)
+            elif mode in {"scope_mismatch", "malformed"}:
+                page.route("**/api/cart", wrong_cart)
+            # Actual cart mutation committed; browser sees EOF without the final receipt.
+            route.fulfill(status=200, content_type="application/x-ndjson", body="".join(
+                json.dumps(event) + "\n" for event in events if "done" not in event
+            ))
+
+        page.route("**/api/chat", lost_reply)
+        field.fill("add 2 pani puri special")
+        page.get_by_role("button", name="Send", exact=True).click()
+        expect(page.get_by_text("The reply was interrupted.", exact=False)).to_be_visible(timeout=45000)
+        if mode in {"unavailable", "scope_mismatch", "malformed"}:
+            expect(status).to_contain_text("Could not verify the last action.", timeout=45000)
+            expect(status).not_to_contain_text("Order history and cart refreshed.")
+            expect(status).not_to_contain_text("99999")
+            expect(review).to_have_count(0)
+            expect(field).to_be_disabled()
+            if mode == "unavailable":
+                page.unroute("**/api/orders", fail_history)
+            else:
+                page.unroute("**/api/cart", wrong_cart)
+            footer.get_by_role("button", name="Retry status check").click()
+        expect(status).to_contain_text("Order history and cart refreshed.", timeout=45000)
+        expect(status).to_contain_text("This does not confirm the interrupted action.")
+        expect(field).to_be_disabled()
+        assert sends == ["add 2 pani puri special"], "Readback must not replay an action"
+        assert page.request.get(url + "/api/orders").json() == []
+        basket = page.request.get(url + "/api/cart").json()
+        if mode == "precommit":
+            expect(status).to_contain_text("Your current cart is empty.")
+            expect(review).to_have_count(0)
+            assert basket["total"] == 0 and basket["items"] == []
+        else:
+            expect(status).to_contain_text("Your current cart has 2 items totaling ₹184.")
+            expect(review).to_be_enabled()
+            assert basket["total"] == 184 and [(item["dish_id"], item["quantity"]) for item in basket["items"]] == [("D2721", 2)]
+            review.click()
+            expect(page.get_by_text("Place this order for ₹184?", exact=False)).to_be_visible(timeout=45000)
+            assert sends == ["add 2 pani puri special", "Review cart"]
+            after = page.request.get(url + "/api/cart").json()
+            assert after["revision"] == basket["revision"] and after["items"] == basket["items"]
+            assert page.request.get(url + "/api/orders").json() == []
+        assert not errors, errors
+        print("PASS interrupted cart:", mode, flush=True)
     finally:
         page.close()
