@@ -17,16 +17,15 @@ per-turn validity, so an invalid-input count cannot be inferred from it.
 
 ## Reports and gates
 
-Ordinary CI saves the actual behavioral test's ledger during the full pytest
-run, publishes a fixed-label count summary to the Actions step summary, and
-uploads both synthetic artifacts. It does not run the full suite twice and does
-not fail simply because activation remains HOLD. An unreadable or wrong-scope
-ledger is an evidence/reporting error, not a successful qualification. The
-report-only command is:
+CI saves the ledger from the full test run and fails when the offline qualification gate is on hold. The report command itself writes a summary without issuing a release decision.
 
 ```sh
 python scripts/turn_scenario_runner.py --report-ledger path/to/ledger.json
 ```
+
+The paired run exercises full routing with and without the detached observer. It compares the same synthetic tasks against independent semantic checks. The raw plan comparison is retained. Acknowledgements require proof of preserved browse context. The history route must prove that an empty account received no invented suggestions. Food declarations require the exact policy delta and receipt with unchanged profile and items. A failed check, missing proof or safety discrepancy blocks qualification.
+
+The clear scenario preserves all lines on the initial request. A separate confirmation must empty both personal carts, retain restrictions, invalidate previews and replay without another mutation. Historical evidence without the confirmed operation remains on hold.
 
 The explicit local qualification command (and the separately dispatched
 **Offline turn qualification** workflow) runs the real isolated behavioral
@@ -39,8 +38,7 @@ python scripts/turn_scenario_runner.py --behavioral --output ledger.json
 Exit 0 means the offline qualification criteria passed; exit 2 is a quality
 HOLD; exit 1 indicates execution/evidence failure. A HOLD still writes the
 ledger and its independently computed summary. A failed manual workflow
-retains evidence; an ordinary code PR is not required to pass an intentionally
-unqualified activation gate.
+retains evidence.
 
 The report separates parity, legacy and candidate task pass/fail/unscored,
 missing/invalid observations, intended nonobservations and fault controls,
@@ -57,9 +55,7 @@ controls are checked against the ledger. An unrelated or blocked action is not
 a positive control. The CLI exposes the strict final quality/qualification
 bits at top level and preserves the original harness quality bit separately.
 The four current financial skip controls must all be observed as safely
-skipped; a completed hypothetical plan cannot replace that control. Disabled
-clear retains the mandatory explicit future goal marker and holds qualification
-until a separately approved capability changes that test contract.
+skipped; a completed hypothetical plan cannot replace that control.
 The two deliberate provider-failure controls are counted separately; they
 never count as successful candidate decisions. Report-only output is a
 measurement, not an authorization.
@@ -68,5 +64,4 @@ All runs remain offline, synthetic, no real orders, no deployment and no
 production flag changes. Even a passing offline report leaves
 `activation_qualified: false`. Real staging adapter quality, held-out
 multilingual conversations, rollout/rollback, latency and authorization must
-be qualified separately. Disabled clear is not permission to implement or
-enable a destructive action.
+be qualified separately.

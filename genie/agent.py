@@ -415,6 +415,8 @@ class Turn:
 
     async def route(self, state):
         s = self.s
+        clear_request = self.mem.pop("clear_request", None)
+        full = os.getenv("GENIE_CONVERSATION_MODE") == "full"
         self.mem.pop("limit_question", None)
         self.active = getattr(self.admission, "active", None) if self.live and not self.cart_id else None
         self.swap_answer = None
@@ -423,6 +425,13 @@ class Turn:
         self.init_pending()
         if self.invalidate_stale_personalization():
             return result("Preference memory changed. Ask for fresh options or review your current cart.", "clarify")
+        if full:
+            self.usage["conversation_path"] = "policy"
+        if full and s in {"clear my cart", "empty my cart", "clear cart", "confirm clear"}:
+            return await self.clear_personal(clear_request)
+        if full and clear_request and s in YES:
+            self.discard_question()
+            return result("Nothing was cleared or ordered. Say ‘clear my cart’ to start again.", "clarify")
         if s in DECLINE:
             self.discard_question()
             self.retire_options()
@@ -499,6 +508,13 @@ class Turn:
             self.discard_question()
             self.retire_options()
             return problem
+        if full and re.search(
+            r"\b(?:add|order|remove|swap|replace|increase|decrease|make)\b.*\b(?:and|aur|then)\s+"
+            r"(?:(?:then|also|please) )?(?:add|remove|order|swap|replace|double|make|increase|decrease|isko|ise)\b", s,
+        ):
+            self.discard_question()
+            self.retire_options()
+            return result("Please ask for one cart change at a time. I haven’t changed any items.", "clarify")
         if line_question:
             selected = matching_line(line_question, s)
             if selected:
@@ -653,6 +669,35 @@ class Turn:
                 self.mem.pop("require_explicit_dish", None)
             return {"phase": "choice"}
         return {"phase": "discover"}
+
+    async def clear_personal(self, pending):
+        from .commerce import clear_personal_lines
+
+        self.discard_question()
+        self.retire_options()
+        if self.cart_id or not self.admission:
+            return result("Only personal carts can be cleared here.", "clarify")
+        if self.s != "confirm clear":
+            cart = await self.tool("view_cart", **self.scope)
+            if not cart["ok"] or cart.get("group") or not cart["items"]:
+                return result("There are no personal items to clear.", "clarify")
+            self.mem["clear_request"] = {
+                "cart": cart["cart_id"], "revision": cart["revision"],
+                "turn": self.admission.revision, "expires": d.now() + 90,
+            }
+            return result("Remove all items from your personal cart? Reply ‘confirm clear’ within 90 seconds. Your restrictions will stay.", "clarify")
+        if (not isinstance(pending, dict) or pending.get("cart") != self.user.id
+                or pending.get("turn") != self.admission.revision - 1
+                or pending.get("revision") != self.admission.cart_revision
+                or pending.get("expires", 0) <= d.now()):
+            return result("No current clear request. Review the cart first.", "clarify")
+        try:
+            cart = self.direct_write("clear_personal_lines", {"revision": pending["revision"]},
+                lambda db, actor: clear_personal_lines(db, actor, pending["revision"]))
+        except d.Problem as exc:
+            return result(str(exc), "blocked")
+        self.mem.pop("browse_context", None)
+        return result("Your cart is empty. I kept your order restrictions.", "cart", cart=cart)
 
     async def interpret_candidate(self):
         from .conversation_runtime import verified_turn
@@ -1208,7 +1253,12 @@ class Turn:
                     ai = await model_intent(self.text, self.usage, user_id=None if self.evaluation else self.user.id)
                 ai = parse(source, ai)
             else:
-                resolution = resolve_browse(frame, source)
+                full = os.getenv("GENIE_CONVERSATION_MODE") == "full"
+                if full:
+                    from .conversation_runtime import route_search
+                    resolution = route_search(frame, source, None, self.usage)
+                else:
+                    resolution = resolve_browse(frame, source)
                 if resolution.kind == "ack":
                     if frame:
                         self.mem["browse_context"] = frame.model_dump()
@@ -1221,7 +1271,10 @@ class Turn:
                 if history_request and explicit_history and explicit_history.excluded_dish and not history_request.excluded_dish:
                     history_request = HistoryQuery(history_request.mode, history_request.restaurant_id, history_request.excluded_restaurant,
                                                    explicit_history.excluded_dish, history_request.exclude_last)
-                if self.active and self.active["kind"] == "read" and history_request is None:
+                if full and self.usage.get("conversation_path") == "catalogue_constraints":
+                    # Model guesses cannot broaden exclusions or replace an absent dish.
+                    pass
+                elif self.active and self.active["kind"] == "read" and history_request is None:
                     resolution = await self.interpret_candidate() or resolution
                 elif self.live and history_request is None:
                     kwargs = {"user_id": None if self.evaluation else self.user.id}
@@ -1231,7 +1284,8 @@ class Turn:
                     # Use only a bounded, evidence-grounded semantic read
                     # proposal. resolve_browse independently recomputes all
                     # explicit filter slots; cart authorization stays typed.
-                    resolution = resolve_browse(frame, source, inferred)
+                    resolution = (route_search(frame, source, inferred, self.usage)
+                                  if full else resolve_browse(frame, source, inferred))
                 if resolution.kind == "ambiguous":
                     if resolution.task:
                         self.mem["browse_context"] = resolution.task.model_dump()

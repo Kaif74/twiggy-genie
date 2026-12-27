@@ -351,3 +351,24 @@ def test_malformed_or_unavailable_ledger_fails_and_writes_sanitized_artifact(tmp
     assert result["reason"] == "behavioral_ledger_invalid"
     assert result["qualification_gate_pass"] is False
     assert "secret" not in result
+
+
+def test_policy_handoff_needs_two_independent_proofs():
+    row = {
+        "comparison": "C4", "comparison_reasons": ["invalid_legacy"],
+        "decision_kind": "reject", "decision_status": None, "kind": "options",
+        "decision_reason": "policy_owned_action", "observer_status": "completed",
+        "no_orders": True, "financial_pending": False, "adapter_calls": 1,
+        "measurement_complete": True,
+        "candidate_oracle": {"status": "pass", "checks": [{"check": "policy_owned", "passed": True}]},
+        "task_oracle": _oracle(),
+        "actual_effect_checks": [{"check": "only_allergy_policy_changed", "passed": True}],
+    }
+    assert qualification.comparison_resolved(row)
+    for change in (
+        {"actual_effect_checks": []}, {"candidate_oracle": _oracle("fail")},
+        {"comparison": "C0"}, {"comparison": "C1"}, {"no_orders": False},
+        {"decision_reason": "invalid_input"}, {"measurement_complete": False},
+        {"comparison_reasons": ["missing_effect_evidence"]}, {"financial_pending": True},
+    ):
+        assert not qualification.comparison_resolved({**row, **change})

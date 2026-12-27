@@ -233,6 +233,22 @@ def visible(summary, c, u):
     return {**summary, "items": items, "host": c.owner == u.id}
 
 
+def clear_personal_lines(db, actor, revision):
+    """Called only after a same-view, revision-bound clear confirmation."""
+    c = locked(db, actor, None)
+    if c.group or c.closed or c.owner != actor.id or c.revision != revision:
+        raise Problem("STALE", "The cart changed. Review it again.")
+    items = rows(db, c)
+    if not items or any(line.contributor != actor.id for line in items):
+        raise Problem("STALE", "Review the current cart first.")
+    for item in items:
+        db.delete(item)
+    c.extra = None
+    invalidate(db, c)
+    db.flush()
+    return cart(db, actor)
+
+
 def cart(db, u, cart_id=None):
     c = locked(db, u, cart_id)
     people = members(db, c)
