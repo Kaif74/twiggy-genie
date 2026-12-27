@@ -18,7 +18,13 @@ from sqlalchemy import select
 from . import chat_replay as replay
 from . import db as d
 from . import replies
-from .browse import BrowseFrame, resolve_browse, social_response, surface
+from .browse import (
+    BrowseFrame,
+    explicit_excluded_alternative,
+    resolve_browse,
+    social_response,
+    surface,
+)
 from .browse_ranking import cheapest_matches, remove_cheapest
 from .cart_actions import (
     GroundingError,
@@ -193,10 +199,16 @@ NO = {
 READ_YES = {
     "yes do it", "yes, do it", "yes, please do it", "haan kardo", "haan kar do",
     "ha kardo", "ha kar do", "हाँ कर दो", "sure", "go ahead", "okay", "ok", "yes please do it",
+    # Courteous affirmatives are valid for READ offers only. Never
+    # extend checkout/budget YES sets.
+    "haan ji", "ha ji", "han ji", "हाँ जी", "हां जी",
 }
 BUDGET_YES = {"yes", "yes please", "haan", "ha", "हाँ", "हां", "raise the limit"}
 READ_ACCEPT = BUDGET_YES - {"raise the limit"} | READ_YES
-DECLINE = NO | {"no, don't do it", "no don't do it", "don't do it", "not now", "mat karo", "no, cancel it", "no cancel it"}
+DECLINE = NO | {
+    "no, don't do it", "no don't do it", "don't do it", "not now", "mat karo", "no, cancel it", "no cancel it",
+    "nahi chahiye", "nahin chahiye", "nahi ji", "नहीं चाहिए", "नहीं जी", "no thank you",
+}
 CART_READ = {"cart", "view cart", "show cart", "show my cart"}
 
 
@@ -1501,7 +1513,11 @@ class Turn:
             # through the normal scoped no-match/offer path.
             allowed_dishes = frozenset() if browse_task and browse_task.topic_status == "unavailable" else None
             category_browse = False
-            if negative_action(source) and not (history_request and history_request.mode == "untried" and ai.mode == "search") and not re.search(r"\b(?:show|find|suggest|list|options)\b", source.casefold()):
+            grounded_alternative = (
+                ai.mode == "search" and editing is None and not self.quantity_followup
+                and browse_task and browse_task.excluded_dish and explicit_excluded_alternative(source)
+            )
+            if negative_action(source) and not grounded_alternative and not (history_request and history_request.mode == "untried" and ai.mode == "search") and not re.search(r"\b(?:show|find|suggest|list|options)\b", source.casefold()):
                 return result("Okay, I won't change your cart. What would you like instead?", "clarify")
             if quantity_like(source) and editing is None and requested_action(source) == "quantity":
                 return result("Please specify the item and a whole quantity to change.", "clarify")

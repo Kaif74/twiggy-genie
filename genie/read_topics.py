@@ -31,7 +31,7 @@ def _has(text, pattern):
             r"\b(?:no|not|without|avoid|excluding|except|don't want|do not want)\s+"
             r"(?:(?:any|anything|something|a|an|some|the)\s+)*$",
             text[:match.start()].replace("’", "'"),
-        ) and not re.match(r"\s+(?:nahi|nahin|nhi|mat|नहीं|नही|मत)\b", text[match.end():]):
+        ) and not re.match(r"\s+(?:nahi|nahin|nhi|mat|नहीं|नही|मत)(?=$|[\s,.;!?।])", text[match.end():]):
             return True
     return False
 
@@ -55,6 +55,10 @@ _GENERIC = re.compile(
     r"|available\s+(?:kya|kuchh?|hai)"
     r"|क्या\s+(?:कुछ\s+)?(?:मिल सकता है|उपलब्ध है)"
     r"|कुछ भी मिल रहा है क्या"
+    r"|(?:(?:में|मे)\s+)?कुछ भी चलेगा"
+    r"|कुछ खाने के लिए (?:दिखाओ|बताओ|दिखाइए|बताइए)"
+    r"|(?:(?:mein|me)\s+)?kuchh? bhi chalega"
+    r"|kuchh? khaane ke liye (?:dikhao|batao)"
     r")"
     r"(?:\s+(?:please|hai|hain))?"
 )
@@ -74,9 +78,52 @@ _DIRECT_DESCRIPTIONS = (
     (r"\b(?:steamed\s+)?rice\s+(?:cakes?|pancakes?)\s+(?:with|and)\s+lentil\s+(?:soup|stew)\b", "Idli Sambar", ""),
     (r"\b(?:indian\s+)?cottage cheese\s+(?:in|with)\s+(?:a\s+)?tomato\s+(?:sauce|gravy)\b", "Paneer Butter Masala", ""),
     (r"\b(?:sugar rush|sweet tooth|sugary treats?|sugary snacks?|sugary food)\b", "", "Desserts"),
+    (r"\b(?:kuchh?|koi)\s+sweet\s+(?:ho\s+ja(?:ye|aye|e)|dish(?:es)?)\b", "", "Desserts"),
     (r"\b(?:chatpata|chatpati|chaat snacks?|savou?ry snacks?|street snacks?)\b|चटपटा|चटपटी", "", "Street Food"),
     (r"\b(?:chawal|chaawal|chaval)\b|चावल", "rice", ""),
 )
+
+# Exact script aliases for actual named dish families, not model-supplied
+# translations. Longest complete aliases win only when their spans overlap.
+# Return an unresolved task for multiple independent names.
+_INDIC_DISHES = (
+    ("मैसूर मसाला डोसा", "Mysore Masala Dosa"),
+    ("मसाला डोसा", "Masala Dosa"),
+    ("गुलाब जामुन", "Gulab Jamun"),
+    ("रसमलाई", "Rasmalai"), ("रस मलाई", "Rasmalai"),
+    ("इडली सांभर", "Idli Sambar"), ("इडली सांबर", "Idli Sambar"),
+    ("इडली", "Idli Sambar"),
+    ("डोसा", "dosa"),
+    ("वड़ा पाव", "Vada Pav"), ("वडा पाव", "Vada Pav"),
+    ("पाव भाजी", "Pav Bhaji"), ("पानी पुरी", "Pani Puri"),
+    ("बिरयानी", "biryani"),
+)
+
+
+def indic_dish_subject(text):
+    """Return unique positive canonical alias and its unconsumed residue."""
+    subject = words(text)
+    matched = []
+    occupied = []
+    for literal, canonical in sorted(_INDIC_DISHES, key=lambda row: -len(row[0])):
+        pattern = rf"(?<![\w\u0900-\u097f]){re.escape(literal)}(?![\w\u0900-\u097f])"
+        for match in re.finditer(pattern, subject):
+            start, end = match.span()
+            if any(start < b and a < end for a, b in occupied):
+                continue
+            if re.search(r"(?:^|\s)(?:नहीं|नही|मत|not|no|avoid)\s*$", subject[:start]) or re.match(
+                r"\s+(?:नहीं|नही|मत|nahi|nahin)(?=$|\s)", subject[end:]
+            ):
+                occupied.append((start, end))
+                continue
+            occupied.append((start, end))
+            matched.append(canonical)
+    names = set(matched)
+    residual = list(subject)
+    for start, end in occupied:
+        residual[start:end] = " " * (end - start)
+    return (next(iter(names)) if len(names) == 1 else None, len(names) > 1, "".join(residual))
+
 
 # Specific aliases must be checked before broad drinks. Unsupported topics
 # remain typed in the conversation rather than becoming a blank generic read.
@@ -203,7 +250,10 @@ def explicit_generic(subject, *, excluded=False):
     normalized = words(subject)
     return bool(
         _GENERIC.fullmatch(normalized)
-        or (excluded and re.fullmatch(r"(?:do you have|is there|are there)\s+anything(?:\s+please)?", normalized))
+        or (excluded and re.fullmatch(
+            r"(?:do you have|is there|are there)\s+anything(?:\s+please)?"
+            r"|(?:dusra|doosra|dusri|doosri)\s+kuchh?|kuchh?\s+aur|दूसरा कुछ|कुछ और", normalized,
+        ))
     )
 
 
@@ -214,8 +264,32 @@ def semantic_read_topic(subject, *, query, cuisine, inferred, dishes, restaurant
     quantities, spend, venue, diet, allergens or other filters from here.
     """
     subject = unicodedata.normalize("NFKC", subject).casefold().replace("’", "'")
+    indic, multiple_indic, residue = indic_dish_subject(subject)
+    if multiple_indic:
+        return ReadTopic(status="unresolved")
+    if indic:
+        if _NEGATED_CATEGORY.search(subject):
+            return ReadTopic(status="unresolved")
+        # A separate English named dish, conflicting category or beverage
+        # is not evidence that the user selected a single item.
+        if query and words(query) != words(indic):
+            return ReadTopic(status="unresolved")
+        if cuisine and not any(
+            words(indic) in words(row["name"]) and words(row["cuisine"]) == words(cuisine)
+            for row in dishes.values()
+        ):
+            return ReadTopic(status="unresolved")
+        if any(_has(residue, pattern) for pattern, _ in _CATALOG_SUBJECTS):
+            return ReadTopic(status="unresolved")
+        return _catalogue_topic(indic, "", dishes, restaurants)
+
     for pattern, alias_query, alias_cuisine in _DIRECT_DESCRIPTIONS:
         if _has(subject, pattern):
+            if alias_cuisine == "Desserts" and any(
+                re.search(r"\b(?:sweet(?:s| food)?|desserts?|meetha|mithai)\b", m.group())
+                for m in _NEGATED_CATEGORY.finditer(subject)
+            ):
+                return ReadTopic(status="unresolved")
             # An exact literal dish outranks a broad alias, but not its
             # descriptive component ("rice cakes" is not ordinary rice).
             if query and _canonical_query(query, dishes):

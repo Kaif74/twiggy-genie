@@ -164,6 +164,14 @@ _NO_CART_WRITE = re.compile(
     r"(?:anything|it|this|that|any\s+(?:item|dish|food))(?:\s+to\s+(?:my|the|our)\s+cart)?"
     r"(?:\s+please)?(?=\s*(?:$|[.,;!?]|\band\s+(?:no|without|avoid|exclude)\b))"
 )
+# "Avoid showing my favourite" is a refusal to display order history,
+# not the name of an unknown ingredient. Match only the complete
+# non-medical clause; never discard a subsequent food restriction.
+_NON_FOOD_HISTORY_DISPLAY = re.compile(
+    r"(?:please\s+)?avoid\s+(?:showing|displaying|recommending|suggesting|listing|telling me about)\s+"
+    r"(?:my|our)\s+(?:usual(?:\s+(?:order|dish|meal))?|favou?rites?(?:\s+(?:dish|food|order|meal))?"
+    r"|(?:last|previous|past)\s+orders?|(?:order|purchase)\s+history)(?:\s+please)?"
+)
 _MEDICAL_SCOPE = re.compile(
     r"\b(?:allerg\w*|intoleran\w*|reaction|hives|anaphylaxis|rash|medical|doctor|"
     r"cannot\s+eat|can't\s+eat|makes?\s+(?:me|us)\s+sick|"
@@ -188,6 +196,8 @@ def _without_non_food_scope(clause):
     # preference. Explicit statements like "allergic to biryani" hold.
     if _MEDICAL_SCOPE.search(clause):
         return clause
+    if _NON_FOOD_HISTORY_DISPLAY.fullmatch(clause.strip(" ,.;!?")):
+        return " "
     # A disjunction such as "no biryani or peanuts" retains the
     # exclusion cue for peanuts. A new positive request does not inherit it.
     while match := _ORDINARY_TOPIC_REJECTION.search(clause):

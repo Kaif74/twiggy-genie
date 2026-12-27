@@ -229,9 +229,15 @@ def load_owned_history(db, actor_id, *, now=None):
     )
 
 
-_LAST = re.compile(r"\b(?:last (?:time|order|item)|most recent order|what i (?:had|ordered) before)\b")
+_LAST = re.compile(
+    r"\b(?:last (?:time|order|item)|most recent order|what i (?:had|ordered) before)\b"
+    r"|\b(?:pichl[iae]|pichhl[iae]|pichle)\s+(?:order|baar|bar)(?=$|[\s,.;!?])"
+    r"|(?:पिछला|पिछले)\s+(?:ऑर्डर|आर्डर)|पिछली\s+बार"
+)
 _EXCLUDE_LAST = re.compile(r"\b(?:not|except|excluding|without)\s+(?:the|my)?\s*last\s+(?:item|order|meal)\b")
-_USUAL = re.compile(r"\b(?:usual|usually)\b")
+_USUAL = re.compile(
+    r"\b(?:usual|usually)\b|\b(?:my|our|mera|meri)\s+(?:go[- ]to|regular)\s+(?:order|dish|meal)\b"
+)
 _NEGATED_USUAL = re.compile(
     r"\b(?:don't|do not|never)\s+want\s+(?:my|the)?\s*usual\b"
     r"|\b(?:not|avoid|instead of|anything but|other than)\s+(?:my|the)?\s*usual\b"
@@ -248,8 +254,75 @@ _HISTORY_DISPLAY_DECLINE = re.compile(
     r"|(?:मेरा|मेरी|मेरे)\s+(?:पसंदीदा(?: खाना| डिश)?|पिछला ऑर्डर)\s+(?:मत|नहीं)"
     r"\s+(?:दिखाना|दिखाओ|दिखाइए|बताना|बताओ)"
 )
-_FAVORITE = re.compile(r"\b(?:my|our)\s+(?:favou?rite|fav)\b")
-_UNTRIED = re.compile(r"\b(?:not tried|haven't tried|have not tried|never tried|never ordered|untried|not ordered before)\b")
+_FAVORITE = re.compile(
+    r"\b(?:my|our|mera|meri|mere)\s+(?:favou?rites?|fav)\b"
+    r"|\b(?:what do i order|what (?:i've|i have) ordered)\s+most often\b"
+    r"|\b(?:main|mai|mein)\s+aksar\s+(?:kya\s+)?(?:order|mangat[aei])"
+    r"(?:\s+kart[aei]\s+h(?:oon|un|u))?\b"
+    r"|(?:मेरा|मेरी|मेरे)\s+पसंदीदा(?=$|[\s,.;!?])"
+    r"|मैं\s+अक्सर\s+क्या\s+(?:मंगाता|मंगाती|मँगाता|मँगाती|ऑर्डर करता|ऑर्डर करती)"
+)
+_UNTRIED = re.compile(
+    r"\b(?:not tried|haven't tried|have not tried|never tried|never ordered|untried|not ordered before)\b"
+    r"|\b(?:pehle|pahle)\s+(?:(?:order|try)\s+(?:nahi|nahin)\s+(?:kiya|kia)|"
+    r"(?:nahi|nahin)\s+(?:khaya|try kiya|order kiya))\b"
+    r"|पहले\s+(?:ऑर्डर\s+नहीं\s+किया|नहीं\s+खाया)"
+)
+# Couple display polarity to the same positive history recognizers.
+# This keeps new aliases (favourite dish, last order, frequent past
+# purchases, and previously untried dishes) from weakening opt-out.
+_DISPLAY_PREFIX = re.compile(
+    r"\b(?:don't|do not|never|not|avoid)\s+(?:(?:want you to|want to)\s+)?"
+    r"(?:show(?:ing)?|display(?:ing)?|tell(?:ing)?|recommend(?:ing)?|"
+    r"suggest(?:ing)?|list(?:ing)?|retrieve|bring up|see|view|hear|look at)\b"
+)
+_DISPLAY_HI_VERB = (
+    r"(?:dikhana|dikhao|dikhaiye|batana|batao|batayiye|show|"
+    r"recommend karna|suggest karna|recommend karo|suggest karo|chahiye|"
+    r"दिखाना|दिखाओ|दिखाइए|बताना|बताओ|बताइए|चाहिए)"
+)
+_DISPLAY_HI_NEG = r"(?:mat|nahi|nahin|nhi|नहीं|नही|मत)"
+_DISPLAY_SUFFIX = re.compile(
+    rf"(?<![\w\u0900-\u097f])(?:{_DISPLAY_HI_NEG}\s+{_DISPLAY_HI_VERB}"
+    rf"|{_DISPLAY_HI_VERB}\s+{_DISPLAY_HI_NEG})(?=$|[\s,.;!?।])"
+)
+_ANAPHORIC_DISPLAY_DECLINE = re.compile(
+    r"(?:(?:please|now)\s+)?(?:don't|do not|never|not)\s+"
+    r"(?:show|display|tell|recommend|suggest|list)\s*(?:me\s+)?(?:it|that|them|those)?"
+    r"(?:\s+please)?"
+    rf"|(?:(?:please|ab)\s+)?(?:isko|ise|इसे|इसको)?\s*"
+    rf"(?:{_DISPLAY_HI_NEG}\s+{_DISPLAY_HI_VERB}|{_DISPLAY_HI_VERB}\s+{_DISPLAY_HI_NEG})"
+    r"(?:\s+please)?"
+)
+
+
+def _refuses_history_display(text):
+    if _HISTORY_DISPLAY_DECLINE.search(text):
+        return True
+    # Scope to a clause: rejecting a dish/venue is not rejecting the
+    # historical subject itself. Never turn one-time refusal into a saved
+    # preference edit.
+    prior_reference = False
+    for clause in re.split(r"[,;.!?।]+|\b(?:but|however|lekin|magar)\b", text):
+        clause = clause.strip()
+        if prior_reference and _ANAPHORIC_DISPLAY_DECLINE.fullmatch(clause):
+            return True
+        references = [
+            match for selector in (_USUAL, _FAVORITE, _LAST, _UNTRIED)
+            for match in selector.finditer(clause)
+        ]
+        prefix = _DISPLAY_PREFIX.search(clause)
+        suffix = _DISPLAY_SUFFIX.search(clause)
+        if any(
+            (prefix and prefix.end() <= reference.start())
+            or (suffix and reference.end() <= suffix.start())
+            for reference in references
+        ):
+            return True
+        prior_reference = bool(references)
+    return False
+
+
 _VENUE = re.compile(r"\b(from|at)\s+(?!most\b|least\b|my last\b|the last\b|last time\b)")
 _VENUE_STOP = re.compile(
     r"[,.!?;]|\s+(?=(?:under|below|within|over|above|between|not|but|with|without|please|"
@@ -326,7 +399,10 @@ def _dish_exclusion(text):
     known.update(norm(dish["name"].split("(")[0]) for dish in d.DISH.values())
     known.update({"dosa", "idli", "biryani", "paneer", "paratha", "chicken", "salad"})
     exclusions = set()
-    for match in re.finditer(r"\b(?:not|except|excluding)\s+(?:the\s+)?", text):
+    for match in re.finditer(
+        r"\b(?:(?:not|except|excluding)|(?:don't|do not|never)\s+"
+        r"(?:(?:want to\s+)?(?:show|see|recommend|suggest|list)|want))\s+(?:me\s+)?(?:the\s+)?", text,
+    ):
         tail = text[match.end():]
         if re.match(r"(?:from|at|last|my last|spicy|too spicy|dairy|milk|peanuts?|gluten|eggs?|soy|shellfish|tree nuts?)\b", tail):
             continue
@@ -364,7 +440,7 @@ def _dish_exclusion(text):
 def history_query(text):
     """Local bridge to typed BrowseTask.history_mode (not a model interpretation)."""
     s = subject(text)
-    if _HISTORY_DISPLAY_DECLINE.search(s):
+    if _refuses_history_display(s):
         raise HistoryGroundingError("I won't show that order history. What else would you like?")
     exclude_last = bool(_EXCLUDE_LAST.search(s))
     if _NEGATED_USUAL.search(s):
@@ -414,12 +490,30 @@ _MEMORY_OPTOUT_ALIAS = re.compile(
 )
 
 
+_REMEMBER_COMMAND = re.compile(
+    r"^(?:please\s+)?(?:remember|yaad rakhna|yaad rakho|याद रखना|याद रखो)\s+"
+)
+_FORGET_SPICE_ALIAS = re.compile(
+    r"(?:please\s+)?(?:meri|mera|my)\s+(?:spicy|spice|spiciness)\s+preference\s+"
+    r"(?:bhool jao|bhul jao|bhool jana)(?:\s+please)?"
+    r"|(?:मेरी|मेरा)\s+(?:स्पाइस|तीखेपन की)\s+(?:पसंद|प्रेफरेंस)\s+भूल\s+जाओ"
+)
+_FORGET_CUISINE_ALIAS = re.compile(
+    r"(?:please\s+)?(?:meri|mera|my)\s+(?:favou?rite\s+)?cuisine\s+preference\s+"
+    r"(?:bhool jao|bhul jao|bhool jana)(?:\s+please)?"
+)
+
+
 def preference_command(text):
     """Recognise an explicit preference instruction, not a food search."""
     s = subject(text)
-    return bool(_MEMORY_OPTOUT_ALIAS.fullmatch(s) or s.startswith((
-        "remember ", "forget ", "disable memory", "enable memory", "turn on memory",
-    )))
+    return bool(
+        _MEMORY_OPTOUT_ALIAS.fullmatch(s)
+        or _REMEMBER_COMMAND.match(s)
+        or _FORGET_SPICE_ALIAS.fullmatch(s)
+        or _FORGET_CUISINE_ALIAS.fullmatch(s)
+        or s.startswith(("forget ", "disable memory", "enable memory", "turn on memory"))
+    )
 
 
 def preference_update(text, existing, cuisines):
@@ -438,9 +532,28 @@ def preference_update(text, existing, cuisines):
     if re.fullmatch(r"forget (?:only )?(?:my )?(?:favou?rite )?cuisine(?: preference)?(?: only)?", s):
         prefs.pop("cuisine", None)
         return prefs
-    if not s.startswith("remember "):
+    if _FORGET_SPICE_ALIAS.fullmatch(s):
+        prefs.pop("spice", None)
+        return prefs
+    if _FORGET_CUISINE_ALIAS.fullmatch(s):
+        prefs.pop("cuisine", None)
+        return prefs
+    command = _REMEMBER_COMMAND.match(s)
+    if not command:
         return None
-    desc = s.removeprefix("remember ").removeprefix("that ")
+    desc = s[command.end():].removeprefix("that ")
+    if re.fullmatch(
+        r"(?:mujhe\s+)?(?:spicy|teekha|tikha)(?: food)?\s+pasand\s+(?:nahi|nahin)(?: hai)?"
+        r"|मुझे\s+(?:तीखा|स्पाइसी)(?: खाना)?\s+पसंद\s+नहीं(?: है)?",
+        desc,
+    ):
+        return {**prefs, "enabled": True, "spice": "mild"}
+    if re.fullmatch(
+        r"(?:mujhe\s+)?(?:spicy|teekha|tikha)(?: food)?\s+pasand(?: hai)?"
+        r"|मुझे\s+(?:तीखा|स्पाइसी)(?: खाना)?\s+पसंद(?: है)?",
+        desc,
+    ):
+        return {**prefs, "enabled": True, "spice": "spicy"}
     if re.fullmatch(r"(?:i (?:don't|do not) like|i dislike|i prefer not)\s+(?:very )?spicy(?: food)?", desc):
         return {**prefs, "enabled": True, "spice": "mild"}
     if re.fullmatch(r"(?:(?:i like|i prefer|my preference is)\s+)?(?:mild|nonspicy|not spicy)(?: food)?", desc):
@@ -451,6 +564,9 @@ def preference_update(text, existing, cuisines):
         if re.fullmatch(
             r"(?:(?:i like|i prefer|my favou?rite cuisine is)\s+)?"
             + re.escape(cuisine.casefold()) + r"(?: food)?", desc,
+        ) or re.fullmatch(
+            r"(?:mujhe\s+)" + re.escape(cuisine.casefold())
+            + r"(?: food)?\s+pasand(?: hai)?", desc,
         ):
             return {**prefs, "enabled": True, "cuisine": cuisine}
     return None
