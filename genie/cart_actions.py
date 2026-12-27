@@ -21,6 +21,7 @@ class Operation(StrEnum):
     SET_TOTAL = "set_total"
     INCREMENT = "increment"
     MULTIPLY = "multiply"
+    DECREMENT = "decrement"
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,8 @@ class QuantityOperation:
             return current * self.amount
         if self.operation == Operation.INCREMENT:
             return current + self.amount
+        if self.operation == Operation.DECREMENT:
+            return current - self.amount
         return self.amount
 
 
@@ -123,8 +126,8 @@ def quantity_operation(text):
         return QuantityOperation(Operation.SET_TOTAL, "", 2)
     for pattern in (
         _POLITE + r"make\s+(.+?)\s+(?:to\s+)?" + amount + r"(?: please)?",
-        _POLITE + r"(?:change|set)\s+(?:the\s+)?quantity\s+(?:of\s+)?(.+?)\s+(?:to\s+)?" + amount + r"(?: please)?",
         _POLITE + r"(?:change|set)\s+(?:the\s+)?quantity\s+(?:to\s+)?" + amount + r"(?: please)?",
+        _POLITE + r"(?:change|set)\s+(?:the\s+)?quantity\s+(?:of\s+)?(.+?)\s+(?:to\s+)?" + amount + r"(?: please)?",
     ):
         match = re.fullmatch(pattern, s)
         if match:
@@ -142,6 +145,83 @@ def quantity_operation(text):
     )
     if increase:
         return QuantityOperation(Operation.INCREMENT, _target(increase[1]), _amount(increase[2]))
+    return None
+
+
+def runtime_quantity_operation(text):
+    """Bounded additional line-edit language for the existing cart runtime.
+
+    Keep the typed compiler's literal grammar separate. These clauses contain
+    only a positive command, a quantity and an optional exact line reference.
+    """
+    # Check full original text: new patterns must not silently drop qualifiers.
+    s = subject(text)
+    if negative_action(s) or re.search(r"\b(?:don't|do not|never|not|if|unless|suppose|what if)\b", s):
+        return None
+    if re.fullmatch(_POLITE + r"(?:one more|ek aur daal do|ek aur dal do)(?: please)?", s):
+        return QuantityOperation(Operation.INCREMENT, "", 1)
+    hindi = re.fullmatch(
+        _POLITE + r"(?:iski|इसकी)\s+quantity\s+(" + _AMOUNT
+        + r"|ek|do|teen|एक|दो|तीन)\s+(?:kar\s*(?:do|dena)|karo|कर\s*(?:दो|देना)|करो)(?: please)?",
+        s,
+    )
+    if hindi:
+        return QuantityOperation(Operation.SET_TOTAL, "", _select_amount(hindi[1]))
+    decrease = re.fullmatch(
+        _POLITE + r"(?:decrease|reduce|lower)\s+(.+?)\s+by\s+(" + _AMOUNT + r")(?: please)?", s
+    )
+    if decrease:
+        return QuantityOperation(Operation.DECREMENT, _target(decrease[1]), _amount(decrease[2]))
+    counted_remove = re.fullmatch(
+        r"(?:(?:just|please|actually|now)\s+)*remove\s+(" + _AMOUNT
+        + r")\s+(?:of\s+)?(.+?)(?:\s+from (?:the|my|this) cart)?(?: please)?", s
+    )
+    if counted_remove:
+        return QuantityOperation(Operation.DECREMENT, _target(counted_remove[2]), _amount(counted_remove[1]))
+    return quantity_operation(text)
+
+
+@dataclass(frozen=True)
+class NaturalLineEdit:
+    mode: str
+    target: str
+    replacement: str = ""
+
+
+def negated_removal(text):
+    """An isolated cart opt-out is not an ingredient restriction."""
+    return bool(re.fullmatch(
+        _POLITE + r"(?:isko|ise|isey|इसको|इसे)\s+"
+        r"(?:hata\s+mat\s*do|mat\s+hata(?:o|\s*do)|"
+        r"हटा\s+मत\s*दो|मत\s+हटा(?:ओ|\s*दो))(?: please)?",
+        subject(text),
+    ))
+
+
+def natural_line_edit(text):
+    """Complete extra remove/swap clauses, without guessing a cart target."""
+    s = subject(text)
+    if negated_removal(s) or negative_action(s) or re.search(r"\b(?:don't|do not|never|not|if|unless|suppose|what if)\b", s):
+        return None
+    remove = re.fullmatch(
+        r"(?:(?:just|please|actually|now)\s+)*remove\s+(.+?)(?:\s+from (?:the|my|this) cart)?(?: please)?",
+        s,
+    )
+    if remove:
+        # Counted removal means editing the quantity, never deleting a line.
+        if re.match(_AMOUNT + r"\s+", remove[1]):
+            return None
+        return NaturalLineEdit("remove", _target(remove[1]))
+    hindi_remove = re.fullmatch(
+        _POLITE + r"(.+?)\s+(?:hata\s*do|hataa\s*do|हटा\s*दो)(?: please)?", s,
+    )
+    if hindi_remove:
+        return NaturalLineEdit("remove", _target(hindi_remove[1]))
+    hindi_swap = re.fullmatch(
+        _POLITE + r"(isko|ise|isey|इसको|इसे)\s+(.+?)\s+(?:se replace kar\s*do|से replace कर\s*दो)(?: please)?", s,
+    )
+    if hindi_swap:
+        return NaturalLineEdit("swap", "", hindi_swap[2])
     return None
 
 
@@ -281,11 +361,30 @@ def visible_choice_reference(text, option_ids, dishes, restaurants):
         r"(?:mujhe|मुझे)\s+(?:(?P<qty>" + _SELECT_AMOUNT + r")\s+)?"
         r"(?P<name>.+?)\s+(?:chahiye|चाहिए)" + _SELECT_SUFFIX, s,
     )
+    # A quantity-first Hinglish command is affirmative only when the
+    # entire clause names an actual card (or a literal menu code). It must
+    # not promote provider intent or a fuzzy catalogue lookup into a write.
+    hindi_pre = re.fullmatch(
+        _SELECT_PREFIX + r"(?P<qty>" + _SELECT_AMOUNT + r")\s+"
+        r"(?P<name>.+?)\s+(?:order|add|ऑर्डर|जोड़)\s*"
+        r"(?:kar\s*(?:do|dena)|karo|कर\s*(?:दो|देना)|करो|दो)" + _SELECT_SUFFIX,
+        s,
+    )
+    if hindi_pre and re.fullmatch(r"d\d{4}", hindi_pre["name"]):
+        did = hindi_pre["name"].upper()
+        if option_ids and did not in option_ids:
+            # A new literal code must not silently escape the displayed
+            # task's diet/price filters. Ask for fresh options first.
+            return ChoiceReference(ambiguous=True, visible_only=True)
+        return ChoiceReference(
+            dish_id=did, quantity=_select_amount(hindi_pre["qty"]),
+            visible_only=bool(option_ids),
+        )
     simple = re.fullmatch(
         _SELECT_PREFIX + r"(?:(?:can|could|would|will) you\s+)?(?:add|order|get me)\s+"
         r"(?:(?P<qty>" + _SELECT_AMOUNT + r")\s+(?:of\s+)?)?(?P<name>.+?)" + _SELECT_SUFFIX, s,
     )
-    match = post or hindi_post or hi or simple
+    match = post or hindi_post or hi or hindi_pre or simple
     if not match:
         return None
     raw_name = match["name"].strip()
@@ -313,7 +412,7 @@ def visible_choice_reference(text, option_ids, dishes, restaurants):
     if len(matches) != 1:
         # A postfix reference explicitly depends on the display. Never let
         # it silently select from an unrelated catalogue or foreign tab.
-        if post or hindi_post:
+        if post or hindi_post or hindi_pre:
             return ChoiceReference(ambiguous=True, visible_only=True)
         return None
     return ChoiceReference(

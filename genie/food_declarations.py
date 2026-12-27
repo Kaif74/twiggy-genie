@@ -172,6 +172,14 @@ _NON_FOOD_HISTORY_DISPLAY = re.compile(
     r"(?:my|our)\s+(?:usual(?:\s+(?:order|dish|meal))?|favou?rites?(?:\s+(?:dish|food|order|meal))?"
     r"|(?:last|previous|past)\s+orders?|(?:order|purchase)\s+history)(?:\s+please)?"
 )
+# The exact pronoun-only negated REMOVE clause is cart state, not an
+# ingredient named "hata" (remove). Text is already normalized, including
+# Indic मत/दो -> mat/do. Never match a named food or a longer medical claim.
+_NON_FOOD_CART_OPT_OUT = re.compile(
+    r"(?:(?:please|actually|now)\s+)*(?:isko|ise|isey|इसको|इसे)\s+"
+    r"(?:(?:hata|हटा)\s+mat\s*do|mat\s+(?:hatao|hata\s*do|हटाओ|हटा\s*do))"
+    r"(?:\s+please)?"
+)
 _MEDICAL_SCOPE = re.compile(
     r"\b(?:allerg\w*|intoleran\w*|reaction|hives|anaphylaxis|rash|medical|doctor|"
     r"cannot\s+eat|can't\s+eat|makes?\s+(?:me|us)\s+sick|"
@@ -182,6 +190,29 @@ _NEW_REQUEST = re.compile(
     r"recommend|suggest|give|get|would|could|can|please|want|try|add|order|"
     r"see|display|available|under|over|within|only|just|then|no|without|avoid|exclude)\b"
 )
+
+
+def _without_cart_opt_out(subject):
+    """Mask only a complete, separated cart opt-out before ingredient parsing.
+
+    Separate punctuation/conjunctions solely to identify the exact non-food
+    clause. Leave every other segment intact, including unknown ingredients,
+    genuine medical scope, and the normal declaration clause parser.
+    """
+    parts = re.split(r"([,;.!?]+|\b(?:and|aur|but|however|lekin|magar)\b)", subject)
+    removed = set()
+    for i in range(0, len(parts), 2):
+        clause = parts[i].strip()
+        if _MEDICAL_SCOPE.search(clause) or not _NON_FOOD_CART_OPT_OUT.fullmatch(clause):
+            continue
+        removed.add(i)
+        # Drop only the separator adjoining the removed clause, so a reverse
+        # mixed declaration does not acquire a trailing ingredient connector.
+        if any(j not in removed and parts[j].strip() for j in range(0, i, 2)):
+            removed.add(i - 1)
+        elif i + 1 < len(parts):
+            removed.add(i + 1)
+    return "".join(" " if i in removed else part for i, part in enumerate(parts))
 
 
 def _without_non_food_scope(clause):
@@ -340,6 +371,9 @@ def declarations(subject, legacy_extract):
         ):
             output.unknown.add("diner restriction scope")
         subject = re.sub(r'“[^”]*”|"[^"]*"|(?<!\w)\'[^\']*\'(?!\w)', " ", subject)
+    # Mask cart negation before generic postfix ingredient avoidance rewrites
+    # turn "hata mat do" into "no hata". Only exact standalone segments qualify.
+    subject = _without_cart_opt_out(subject)
     # Preserve the existing explicit exception grammar before splitting on
     # contrast conjunctions (e.g. "no allergies but cashews").
     subject = re.sub(

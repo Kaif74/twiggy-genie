@@ -13,7 +13,13 @@ from pydantic import BaseModel, Field
 from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy.exc import SQLAlchemyError
 
-from .cart_actions import negative_action, quantity_like, quantity_operation
+from .cart_actions import (
+    natural_line_edit,
+    negative_action,
+    quantity_like,
+    quantity_operation,
+    runtime_quantity_operation,
+)
 from .catalog import Diet, normalize
 from .db import REST, ROOT
 from .duration import parse_duration
@@ -759,6 +765,13 @@ def requested_action(subject):
     subject = subject.casefold().replace("’", "'").strip()
     if negative_action(subject) or _NEGATED_ACTION.search(subject) or _BROWSE.search(_DELEGATED_SELECTION.sub("", subject)):
         return "search"
+    try:
+        if runtime_quantity_operation(subject) is not None:
+            return "quantity"
+    except ValueError:
+        return "quantity"
+    if line_edit := natural_line_edit(subject):
+        return line_edit.mode
     if re.search(_COMMAND_PREFIX + r"remove\b", subject):
         return "remove"
     if quantity_request(subject) is not None or quantity_like(subject) or re.search(

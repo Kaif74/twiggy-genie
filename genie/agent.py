@@ -34,11 +34,13 @@ from .cart_actions import (
     ground_order,
     ground_replacement,
     line_matches_target,
+    natural_line_edit,
+    negated_removal,
     negative_action,
     order_spend,
     quantity_like,
-    quantity_operation,
     restaurant_only_order,
+    runtime_quantity_operation,
     visible_choice_reference,
 )
 from .catalog import combine, normalize
@@ -547,6 +549,10 @@ class Turn:
                 "I cleared your unverified restriction. Known and saved restrictions still apply.",
                 "clarify",
             )
+        if negated_removal(self.text):
+            self.discard_question()
+            self.retire_options()
+            return result("Okay, I will keep that item in your cart.", "clarify")
         problem = await self.record_food_restrictions()
         if problem:
             self.discard_question()
@@ -598,12 +604,19 @@ class Turn:
         # named card into an unshown dish.
         self.prior_visible = self.mem.get("result_set")
         if not self.current_choice_ref:
-            if not self.active and self.prior_visible and self.prior_visible.get("options"):
+            if self.prior_visible and self.prior_visible.get("options"):
                 try:
-                    line_edit = quantity_operation(self.text)
+                    line_edit = runtime_quantity_operation(self.text)
                 except ValueError:
                     line_edit = None
-                if line_edit is not None and not line_edit.target:
+                natural_edit = natural_line_edit(self.text)
+                requested = requested_action(self.text)
+                legacy_target = cart_edit_target(self.text, requested) if requested in ("remove", "swap") else None
+                if (
+                    (not self.active and line_edit is not None and not line_edit.target)
+                    or (natural_edit is not None and not natural_edit.target)
+                    or legacy_target == ""
+                ):
                     self.retire_options()
                     return result("Do you mean a displayed option or an item in your cart? Name the exact item first.", "clarify")
             self.retire_options()
@@ -1506,7 +1519,8 @@ class Turn:
                         ai.mode = "search"
             # Only user-grounded, typed parameters may trigger a cart write.
             # Keep semantic inference for discovery, never for authorization.
-            editing = quantity_operation(source)
+            editing = runtime_quantity_operation(source)
+            natural_edit = natural_line_edit(source)
             target_order = None
             # A known unsupported category/name may coincide with a partial
             # name match in the catalogue. Never substitute it. Continue
@@ -1525,6 +1539,8 @@ class Turn:
                 # A deterministic interpretation preserves explicit restrictions
                 # while discarding model-invented quantities, limits and targets.
                 ai = parse(source, Intent())
+                if ai.mode == "quantity" and editing:
+                    ai.quantity = editing.amount
                 if history_request:
                     ai.restaurant = d.REST[history_request.restaurant_id]["name"] if history_request.restaurant_id else ""
                     if repeat_last:
@@ -1588,7 +1604,12 @@ class Turn:
                 # Rank only variants that match the explicit item; filters
                 # inferred from words in a dish/venue must not erase it.
             elif ai.mode == "swap":
-                ai.query, allowed_dishes = ground_replacement(source, d.DISH)
+                replacement_source = (
+                    "swap it for " + natural_edit.replacement
+                    if natural_edit and natural_edit.mode == "swap" and natural_edit.replacement
+                    else source
+                )
+                ai.query, allowed_dishes = ground_replacement(replacement_source, d.DISH)
                 ai.spend = order_spend(source)
             elif ai.mode == "quantity":
                 if editing is None and not self.quantity_followup:
@@ -1692,7 +1713,12 @@ class Turn:
                 if name and line_matches_target(item, target)
             ]
 
-        target = cart_edit_target(source, ai.mode)
+        target = (
+            editing.target if editing and ai.mode == "quantity"
+            else natural_edit.target if natural_edit and natural_edit.mode == ai.mode
+            else cart_edit_target(source, ai.mode)
+        )
+        decrement = editing is not None and editing.operation == Operation.DECREMENT
         double = editing is not None and editing.operation == Operation.MULTIPLY
         increment = editing is not None and editing.operation == Operation.INCREMENT
         if self.quantity_followup:
@@ -1750,7 +1776,8 @@ class Turn:
                 if (
                     not target
                     and ai.mode == "quantity"
-                    and quantity_request(self.text) is not None
+                    and not decrement
+                    and (editing is not None or quantity_request(self.text) is not None)
                     and 1 < len(lines) <= 100
                 ):
                     self.save_question(QuantityQuestion(
@@ -1764,6 +1791,17 @@ class Turn:
                 ai.quantity = 2 * line["quantity"] if double else line["quantity"] + ai.quantity
                 if ai.quantity > 100:
                     return result("Maximum quantity is 100.", "blocked")
+                self.mem["last_search"]["quantity"] = ai.quantity
+            if ai.mode == "quantity" and decrement:
+                ai.quantity = line["quantity"] - editing.amount
+                if ai.quantity < 0:
+                    return result("That quantity exceeds the number in your cart. I haven't changed it.", "clarify")
+                if ai.quantity == 0:
+                    # Zero is unambiguous only after resolving one owned line.
+                    return await self.edit({
+                        **self.scope, "line_id": line["line_id"], "operation": "remove",
+                        "expected_revision": cart["revision"],
+                    })
                 self.mem["last_search"]["quantity"] = ai.quantity
             if ai.mode != "swap":
                 if ai.mode == "quantity" and ai.money:
@@ -1835,6 +1873,17 @@ class Turn:
             return result("Which exact cart item should I replace? I won't add another dish as a replacement.", "clarify")
         if ai.mode == "swap":
             ai.quantity = line["quantity"]
+            if natural_edit and natural_edit.replacement and allowed_dishes:
+                venue = d.DISH[line["dish_id"]]["restaurant_id"]
+                matches = [
+                    did for did in allowed_dishes
+                    if d.DISH[did]["restaurant_id"] == venue
+                ]
+                if len(matches) > 1:
+                    return result(
+                        "There are several matching replacements here. Choose its exact menu code; "
+                        "I haven't changed your cart.", "clarify",
+                    )
             if ai.money and ai.money.scope == "remaining":
                 return result("Do you want to replace this line or add another dish using your remaining budget?", "clarify")
         money = browse_task.money if browse_task else ai.money
