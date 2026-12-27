@@ -18,7 +18,7 @@ from sqlalchemy import select
 from . import chat_replay as replay
 from . import db as d
 from . import replies
-from .browse import BrowseFrame, resolve_browse, surface
+from .browse import BrowseFrame, resolve_browse, social_response, surface
 from .browse_ranking import cheapest_matches, remove_cheapest
 from .cart_actions import (
     GroundingError,
@@ -45,6 +45,7 @@ from .history import (
     explicit_last_reorder,
     history_query,
     load_owned_history,
+    preference_command,
     preference_update,
     query_from_task,
 )
@@ -483,6 +484,16 @@ class Turn:
             # list is no longer implicit authority for "add it"/ordinal picks.
             self.retire_options()
             return result(f"Your cart totals ₹{cart['total']}.", "cart", cart=cart)
+        # Social turns are a local read-only acknowledgement, not a food
+        # inference. Preserve the current read task and safe questions, but
+        # never keep payment or checkout authority across a topic interruption.
+        social = social_response(self.text)
+        if social:
+            if isinstance(self.question, (CheckoutFirst, CheckoutSecond, BudgetQuestion)):
+                self.discard_question()
+                social += " Your previous confirmation expired; please review your cart again."
+            self.social_turn = True
+            return result(social, "clarify")
         # Explicitly new actions abandon questions. Ambiguous answers to a
         # line-selection question remain questions, never bare-ID additions.
         line_question = self.question if isinstance(self.question, (QuantityQuestion, SwapQuestion)) else None
@@ -560,7 +571,7 @@ class Turn:
             )
             # An ordinal/deictic answer by itself cannot silently target
             # an unrelated displayed dish while the cart question is open.
-            if not new_action or (self.current_choice_ref and not re.fullmatch(r"(?:add|order|shared) d\d{4}", s)):
+            if not (new_action or preference_command(self.text)) or (self.current_choice_ref and not re.fullmatch(r"(?:add|order|shared) d\d{4}", s)):
                 if not await self.current_question_cart(line_question):
                     return result("The cart changed. Review it again.", "clarify")
                 return result("Which cart item should I change? Use its exact name or code.", "clarify")
@@ -594,7 +605,7 @@ class Turn:
             "review cart",
         ):
             return {"phase": "review"}
-        if s.startswith(("remember ", "forget ", "disable memory", "enable memory", "turn on memory")):
+        if preference_command(self.text):
             def save_preferences(db, actor):
                 u = db.scalar(
                     select(d.User).where(d.User.id == actor.id).with_for_update()
@@ -606,6 +617,11 @@ class Turn:
                 if prefs is None:
                     return result("Which cuisine or spice preference should I remember or forget?", "clarify")
                 u.preferences = with_memory_epoch(u.preferences, prefs)
+                if prefs.get("enabled", True) is False:
+                    return result(
+                        "Preference memory is off. I won't use your order history or saved preferences. "
+                        "Your past orders have not been deleted.", "memory",
+                    )
                 return result("Preferences updated. You can change these in your profile.", "memory")
             answer = self.direct_write("preferences", {"command": self.text}, save_preferences)
             if answer["result"]["kind"] == "memory":
@@ -2119,6 +2135,7 @@ class Turn:
         if (
             final.get("phase") != "discover"
             and answer["kind"] not in ("options", "no_match")
+            and not getattr(self, "social_turn", False)
             and self.s not in ("cart", "view cart", "show cart", "show my cart")
         ):
             # A cart action, decline, unrelated command or completed order

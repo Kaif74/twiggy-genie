@@ -16,7 +16,7 @@ from .browse_ranking import (
     rating_question,
 )
 from .duration import parse_duration
-from .history import HistoryGroundingError, history_query
+from .history import HistoryGroundingError, history_query, venue_is_excluded
 from .intent import Intent, parse, requested_action
 from .money import (
     MoneyRange,
@@ -151,15 +151,58 @@ def _normalise(text):
     return re.sub(r"\binr\b", "rs", text, flags=re.IGNORECASE)
 
 
-_GREETING = re.compile(r"^(?:hi|hello|hey|namaste|नमस्ते)(?:\s+(?:genie|there))?$")
+_GREETING = re.compile(
+    r"(?:hi|hello|hey|namaste|namaskar|नमस्ते|नमस्कार|हाय|हेलो|"
+    r"good (?:morning|afternoon|evening)|शुभ प्रभात|सुप्रभात)(?:\s+(?:genie|there|ji|जी))?"
+)
+_WELLBEING = re.compile(
+    r"(?:how (?:are you|is it going|are things|do you do)|how's (?:it going|everything)|"
+    r"(?:kaise|kaisi) (?:ho|hain|hai|he)|kya haal (?:hai|hain)|"
+    r"(?:aap|tum) (?:kaise|kaisi) (?:ho|hain|hai)|"
+    r"(?:आप |तुम )?कैसे (?:हैं|हो|है)|क्या हाल है)(?:\s+(?:genie|ji|जी))?"
+)
 _ACK = re.compile(
     r"^(?:thank(?:s| you)(?: so much)?|great|nice|cool|good|sounds good|alright|"
-    r"ok(?:ay)?|badhiya(?: hai)?|achha|acha|theek hai|thik hai|ठीक है|बहुत बढ़िया|बढ़िया|धन्यवाद)"
+    r"ok(?:ay)?|badhiya(?: hai)?|achha|acha|theek hai|thik hai|ठीक है|बहुत बढ़िया|बढ़िया|धन्यवाद|"
+    r"(?:bahut|bohot|bohut) badhiya(?: shukriya)?|shukriya|शुक्रिया)"
     r"(?:\s+(?:thanks|please))?$"
 )
 _ACK_HESITATION = re.compile(
     r"^(?:h+m+|mm-hmm|uh-huh)(?:(?:\s*[,!.]\s*|\s+)(?:ok(?:ay)?|thanks?))?$"
 )
+def social_response(text):
+    """Recognize only complete non-mutating social turns; never drop a clause.
+
+    This local path needs neither a model call nor a catalogue search. A
+    leading greeting in a substantive request remains a substantive request.
+    """
+    raw = unicodedata.normalize("NFKC", text).casefold().replace("’", "'")
+    full = " ".join(re.sub(r"[,.!?।]+", " ", raw).split())
+    hindi = bool(re.search(r"[\u0900-\u097f]", full))
+    roman = bool(re.search(r"\b(?:namaste|namaskar|kaise|kaisi|haal|badhiya|achha|acha|theek|thik|shukriya)\b", full))
+    greeting = _GREETING.match(full)
+    remaining = full[greeting.end():].strip() if greeting else full
+    if _WELLBEING.fullmatch(remaining):
+        if hindi:
+            return "मैं ठीक हूँ, धन्यवाद! आपका दिन कैसा जा रहा है?"
+        if roman:
+            return "Main bilkul theek hoon, shukriya! Aap kaise hain?"
+        return "I'm doing well, thanks for asking! How are you?"
+    if _GREETING.fullmatch(full):
+        if hindi:
+            return "नमस्ते! आज आप क्या खाना चाहेंगे?"
+        if roman:
+            return "Namaste! Aaj aap kya khana chahenge?"
+        return "Hi! What would you like to eat?"
+    if _ACK.fullmatch(full) or _ACK_HESITATION.fullmatch(raw.strip(" .!?,")):
+        if hindi:
+            return "ज़रूर! अगर कुछ बदलना हो तो बताइए।"
+        if roman:
+            return "Zaroor! Kuch badalna ho toh batayiye."
+        return "You're welcome. Let me know if you'd like to change the options."
+    return None
+
+
 _REFERENTIAL_PRICE_PATCH = re.compile(
     r"^(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?"
     r"(?:raise|lower|increase|decrease|change|adjust)\s+(?:it|that)\s+to$"
@@ -220,7 +263,8 @@ _NEGATIVE_DISH_PREFIX = re.compile(
     r"|^(?:no|not|without|except|excluding)\s+|\b(?:not|except|excluding)\s+(?!from\b|at\b|too\b|the last\b|my last\b)"
 )
 _NEGATIVE_DISH_HI = re.compile(
-    r"^(.+?)\s+(?:nahi|nahin|mat)\s+(?:chahiye|add|order|karo|karna)\b"
+    r"^(.+?)\s+(?:nahi|nahin|mat|नहीं|नही|मत)"
+    r"(?:\s+(?:chahiye|add|order|karo|karna|चाहिए|करो|करना)(?=$|\s)|\s*$)"
 )
 
 
@@ -284,7 +328,7 @@ def venue_patch(text, original=None):
         name_pattern = r"[\W_]+".join(re.escape(token) for token in surface(name).split())
         pattern = r"(?<!\w)(?:" + name_pattern + "|" + re.escape(rid.casefold()) + r")(?!\w)"
         match = re.search(pattern, text.casefold())
-        negative = bool(match and re.search(r"\b(?:not|except|avoid|excluding)\s+(?:from|at)\s*$", text[:match.start()].casefold()))
+        negative = bool(match and venue_is_excluded(text.casefold(), *match.span()))
         subject = re.sub(pattern, " ", text, flags=re.IGNORECASE)
         return VenuePatch(excluded=rid if negative else None, name=None if negative else name,
                           restaurant_id=None if negative else rid, subject=subject)
@@ -424,10 +468,9 @@ def resolve_browse(frame, text, inferred=None):
     wording remains authoritative.
     """
     source = topic_text(text)
-    if _GREETING.fullmatch(source.strip(" .!?,")):
-        return BrowseResolution(Intent(), frame, "ack", "Hi! What would you like to eat?")
-    if _ACK.fullmatch(source.strip(" .!?,")) or _ACK_HESITATION.fullmatch(source.strip(" .!?,")):
-        return BrowseResolution(Intent(), frame, "ack", "You're welcome. Let me know if you'd like to change the options.")
+    social = social_response(text)
+    if social:
+        return BrowseResolution(Intent(), frame, "ack", social)
     if frame and _UNSUPPORTED_RELATIVE_PRICE.fullmatch(source.strip(" .!?,")):
         return BrowseResolution(
             frame.as_intent(), frame, "ambiguous",
@@ -505,17 +548,15 @@ def resolve_browse(frame, text, inferred=None):
     explicit_cuisine = positive.cuisine
     explicit_city = _city(source)
     history = _history(source)
-    if history is None:
-        # The established owned-history resolver recognizes additional
-        # explicit phrasing ("what do I usually order", "my fav"). Do not
-        # misclassify these as unknown food just because the old browse
-        # alias list is narrower. Ownership still lives in history.py/agent.
-        try:
-            history_request = history_query(topic_source)
-        except HistoryGroundingError as error:
-            return BrowseResolution(literal, frame, "ambiguous", str(error))
-        if history_request:
-            history = history_request.mode
+    # Both paths must respect explicit history refusals before grounding.
+    # Keep existing browse alias modes, but the owned-history resolver can
+    # recognize additional phrasing and may fail closed on a contradiction.
+    try:
+        history_request = history_query(topic_source)
+    except HistoryGroundingError as error:
+        return BrowseResolution(literal, frame, "ambiguous", str(error))
+    if history is None and history_request:
+        history = history_request.mode
     exclude_last = True if _EXCLUDE_LAST.search(source) else False if _INCLUDE_LAST.search(source) else None
     reference = bool(_CONTEXT_MARKER.search(source) or _VENUE_REFERENCE.search(source))
     cheaper = bool(_CHEAPER_CONTEXT.search(source))
