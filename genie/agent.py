@@ -34,6 +34,7 @@ from .cart_actions import (
     Operation,
     QuantityOperation,
     category_only_order,
+    compound_clear_edit,
     ground_order,
     ground_replacement,
     line_matches_target,
@@ -101,6 +102,7 @@ from .policy import group_browse_scope
 from .swap_intents import (
     comparative_swap,
     exact_dish_ids,
+    multi_target_replacement,
     named_swap,
     replacement_answer,
     split_venue,
@@ -556,7 +558,7 @@ class Turn:
         options = shown.get("options", [])
         try:
             self.current_choice_ref = visible_choice_reference(
-                s, options if isinstance(options, list) else [], d.DISH, d.REST,
+                self.text, options if isinstance(options, list) else [], d.DISH, d.REST,
             )
         except GroundingError as problem:
             choice_error = str(problem)
@@ -673,6 +675,17 @@ class Turn:
             self.discard_question()
             self.retire_options()
             return problem
+        if compound_clear_edit(self.text):
+            # Never turn a refused clear into actionable menu cards. Confirm
+            # clear separately in the existing supported mode, then begin a
+            # fresh explicit action. Preserve any food declarations above.
+            self.discard_question()
+            self.retire_options()
+            if full and not self.cart_id:
+                guidance = "Say ‘clear the cart’, then reply ‘confirm clear’. Afterwards, ask for your next item."
+            else:
+                guidance = "Use the cart’s Remove controls first. Afterwards, ask for your next item."
+            return result("I haven’t cleared or changed any items. These need separate actions. " + guidance, "clarify")
         if full and re.search(
             r"\b(?:add|order|remove|swap|replace|increase|decrease|make)\b.*\b(?:and|aur|then)\s+"
             r"(?:(?:then|also|please) )?(?:add|remove|order|swap|replace|double|make|increase|decrease|isko|ise)\b", s,
@@ -686,6 +699,14 @@ class Turn:
             return await self.order_request(order_request, order_focus)
         swap = named_swap(self.text)
         if swap and not comparative_swap(swap):
+            if multi_target_replacement(swap.replacement, d.DISH, d.REST):
+                self.discard_question()
+                self.retire_options()
+                return result(
+                    "I can replace only one item at a time, from the current restaurant. "
+                    "Your cart is unchanged. Choose one exact replacement, or rebuild the cart in separate steps.",
+                    "clarify",
+                )
             if swap.continuation:
                 if isinstance(line_question, ReplacementQuestion) and line_question.stage == "dish":
                     return await self.answer_replacement(line_question, swap.replacement)
