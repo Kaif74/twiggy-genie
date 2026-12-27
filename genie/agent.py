@@ -52,6 +52,7 @@ from .cart_actions import (
     visible_choice_reference,
 )
 from .catalog import combine, normalize
+from .checkout_intents import checkout_alias, checkout_statement
 from .commerce import clear_unverified_food_restriction, declare_chat_allergens
 from .food_declarations import correction_target
 from .history import (
@@ -592,6 +593,28 @@ class Turn:
             self.discard_question()
             self.retire_options()
             return result("Okay. I haven’t placed an order. Your cart is still here.", "declined")
+        # New placement phrases are checkout-only. Never interpret them as
+        # menu selections, read offers, budget approval, or clear confirmation.
+        natural_checkout = checkout_alias(self.text)
+        if natural_checkout is not None:
+            # Denial of a compound placement must not discard genuine food
+            # declarations. Preserve the existing restriction hook before
+            # considering either a refusal or any checkout authority.
+            problem = await self.record_food_restrictions()
+            if problem:
+                self.discard_question()
+                self.retire_options()
+                return problem
+            if (
+                natural_checkout != "approve" or clear_request
+                or not isinstance(self.question, (CheckoutFirst, CheckoutSecond))
+                or self.admission is None or self.admission.selection is not None
+                or (checkout_statement(self.text) not in YES and self.admission.view_id is None)
+            ):
+                self.discard_question()
+                self.retire_options()
+                return result("I haven't placed an order. Review your cart and confirm the exact quote first.", "clarify")
+            return {"phase": "approval"}
         # A read-only offer can accept conversational affirmatives that are
         # never valid budget/checkout authorizations.
         if s in YES or s in READ_YES or s in BUDGET_YES:
@@ -1586,17 +1609,41 @@ class Turn:
             self.personalization_epoch = pending_epoch
             self.discard_question(retire=False, revoke=False)
             return await self.continue_search(question)
+        is_checkout = isinstance(question, (CheckoutFirst, CheckoutSecond))
+        # Do not change existing legacy canonical affirmative semantics: the
+        # additional issuance proof is for newly admitted language only.
+        statement = checkout_statement(self.text)
+        natural_checkout = (
+            is_checkout and statement not in YES and checkout_alias(self.text) == "approve"
+        )
         allowed = BUDGET_YES if isinstance(question, BudgetQuestion) else YES
-        if self.s not in allowed:
+        accepted = self.s in allowed
+        if is_checkout:
+            # Legacy canonical words still work, but a punctuation-stripped
+            # question such as "yes?" is not a statement of approval.
+            accepted = natural_checkout or (accepted and statement in YES)
+            if natural_checkout and (
+                self.admission is None or self.admission.selection is not None or self.admission.view_id is None
+            ):
+                accepted = False
+        if not accepted:
             self.discard_question()
             return result("I haven't authorized a budget increase or order. Review the cart and confirm the exact request.", "clarify")
         if not await self.current_question_cart(question):
             return result("The cart changed. Review it again.", "clarify")
         if isinstance(question, (CheckoutFirst, CheckoutSecond)):
             with d.transaction(False) as db:
-                valid = checkout_capability_current(db, question, chat_scope=self.admission.key)
+                # For new language require evidence of actual issuance in
+                # this precise visible scope, not a legacy unbound token.
+                valid = checkout_capability_current(
+                    db, question, chat_scope=self.admission.key,
+                    require_issued_scope=natural_checkout,
+                )
             if not valid:
-                self.discard_question()
+                # An unbound legacy/direct token is not this alias's quote
+                # to redeem or revoke. Replay completion still retires any
+                # actual capabilities issued by this visible scope.
+                self.discard_question(revoke=not natural_checkout)
                 return result("That confirmation is no longer valid. Review this cart again.", "clarify")
         if isinstance(question, BudgetQuestion):
             with d.transaction(False) as db:
