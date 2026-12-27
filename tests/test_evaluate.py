@@ -1,7 +1,9 @@
 """Regression tests for truthful, per-case isolated evaluation reporting."""
 
 import json
+import os
 import types
+from unittest.mock import patch
 
 import pytest
 
@@ -267,8 +269,10 @@ async def test_main_survives_scenario_harness_crash(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_live_mode_without_provider_skips_honestly(tmp_path, monkeypatch):
-    for key in ("EVAL_MODEL", "GENIE_MODEL", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
-        monkeypatch.delenv(key, raising=False)
+    # Exercise the initially absent model case: evaluate.main sets a default
+    # model even when it skips for missing credentials. delenv(raising=False)
+    # alone cannot restore a key that did not exist before the evaluator ran.
+    monkeypatch.delenv("GENIE_MODEL", raising=False)
     out = tmp_path / "live.json"
     args = types.SimpleNamespace(
         live=True,
@@ -278,7 +282,11 @@ async def test_live_mode_without_provider_skips_honestly(tmp_path, monkeypatch):
         max_requests=57,
         timeout=10,
     )
-    await evaluate.main(args)
+    with patch.dict(os.environ):
+        for key in ("EVAL_MODEL", "GENIE_MODEL", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"):
+            os.environ.pop(key, None)
+        await evaluate.main(args)
+    assert "GENIE_MODEL" not in os.environ
     report = json.loads(out.read_text(encoding="utf8"))
     assert report["mode"] == "live"
     assert report["live_inference"] is True
