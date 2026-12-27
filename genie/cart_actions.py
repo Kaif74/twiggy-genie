@@ -6,7 +6,7 @@ policy/revision checks. Unrecognised or incomplete commands clarify without a
 partial edit.
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from .money import money_action_residue, parse_money
@@ -54,6 +54,18 @@ class ChoiceReference:
     visible_only: bool = False
     read_only: bool = False
     ambiguous: bool = False
+
+
+@dataclass(frozen=True)
+class LiteralAddClause:
+    """Entire positive Add clause with a consumed bounded discourse prelude.
+
+    A deictic reference always needs the current immutable card proof. A
+    named command is only evidence for the existing exact order resolver,
+    not authority from a provider or a previously hidden result.
+    """
+    command: str
+    reference: ChoiceReference | None = None
 
 
 @dataclass(frozen=True)
@@ -323,6 +335,62 @@ def _select_amount(value):
     return _amount(value)
 
 
+# Separate conversational prelude from the complete literal Add verb/target.
+# Never discard arbitrary discourse, constraints, negation or extra actions.
+_ADD_LEAD = (
+    r"(?P<lead>(?:(?:nothing(?: else)?|no changes?)[,]?\s+(?:just|only|bas)\s+"
+    r"|(?:(?:yes|yeah|yep|okay|ok|haan|ha|हाँ|हां)[,]?\s+)?"
+    r"(?:(?:please|actually|now|just|only|bas)\s+){0,4}))"
+)
+_REPAIR_LEAD = re.compile(r"\b(?:nothing|no changes?|just|only|bas|yes|yeah|yep|okay|ok|haan|ha)\b|हाँ|हां")
+_LITERAL_PRONOUN = r"(?:it|this|that|this one|that one|of it|of these|of those|of this|of that|of them)"
+
+
+def literal_add_clause(text):
+    """One positive, complete Add utterance; preserve the entire target tail.
+
+    Normalization is evidence-local, used only by current-card selection or
+    the exact named Add resolver. Bare legacy add-it/one remains unchanged.
+    """
+    s = subject(text)
+    if s in ("add it", "add one"):
+        return None
+    if negative_action(s) or re.search(r"\b(?:don't|do not|never|not|if|unless|suppose|what if)\b", s):
+        return None
+    match = re.fullmatch(_ADD_LEAD + r"(?P<clause>.+)", s)
+    if match is None:
+        return None
+    lead, command = match["lead"], match["clause"]
+    deictic = re.fullmatch(
+        r"add\s+(?:(?P<qty>" + _SELECT_AMOUNT + r")\s+)?"
+        r"(?P<ref>" + _LITERAL_PRONOUN + r")" + _SELECT_SUFFIX, command,
+    )
+    if deictic and deictic["qty"] is None and deictic["ref"].startswith("of "):
+        deictic = None
+    localized = re.fullmatch(
+        r"(?:isko|ise|isey|ye(?:h)?\s+(?:wala|waala)|इसको|इसे|(?:यह|ये)\s+वाला)\s+(?:(?P<qty>" + _SELECT_AMOUNT + r")\s+)?"
+        r"(?:add\s*(?:kar\s*(?:do|dena)|karo)|जोड़\s*(?:दो|देना)|जोड़ो)" + _SELECT_SUFFIX, command,
+    )
+    # Prefaced "add one" is a count of one, not the historical bare shortcut.
+    explicit_one = bool(lead and re.fullmatch(r"add one" + _SELECT_SUFFIX, command))
+    reference = deictic or localized
+    if reference or explicit_one:
+        if re.search(r"[?？]", text):
+            return LiteralAddClause("", ChoiceReference(ambiguous=True, visible_only=True))
+        quantity = 1 if explicit_one else _select_amount(reference["qty"]) if reference["qty"] else None
+        return LiteralAddClause(
+            command, ChoiceReference(index=0, quantity=quantity, requires_unique=True, visible_only=True),
+        )
+    # Ordinary canonical named Add and its original please/actually/now
+    # forms still use the existing grammar. Only a real repair/affirmative
+    # prelude enters this new exact-command boundary.
+    if _REPAIR_LEAD.search(lead) and re.fullmatch(r"add\s+.+", command):
+        if re.search(r"[?？]", text):
+            return LiteralAddClause("", ChoiceReference(ambiguous=True, visible_only=True))
+        return LiteralAddClause(command)
+    return None
+
+
 def pending_card_answer(text, option_ids, dishes, restaurants):
     """One exact answer to an already issued, bounded card question.
 
@@ -384,17 +452,27 @@ def visible_choice_reference(text, option_ids, dishes, restaurants):
     if negative_action(s) or re.search(r"\b(?:don't|do not|never|not|if|unless|suppose|what if)\b", s):
         return None
 
-    # A conversational affirmative plus an explicit Add verb is a current
-    # card selection, not a checkout approval. Unlike the documented bare
-    # "add it" shortcut, new pronoun forms require exactly one shown item.
-    affirmative_add = re.fullmatch(
-        r"(?:yes|yeah|yep|haan|ha|हाँ|हां)[,]?\s+" + _POLITE
-        + r"add\s+(?:it|this|that|this one|that one)" + _SELECT_SUFFIX, s,
-    )
-    if affirmative_add:
-        if re.search(r"[?？]", text):
+    literal = literal_add_clause(text)
+    if literal is not None:
+        if option_ids and (
+            len(option_ids) > 3
+            or not all(isinstance(did, str) and did in dishes for did in option_ids)
+            or len(set(option_ids)) != len(option_ids)
+        ):
             return ChoiceReference(ambiguous=True, visible_only=True)
-        return ChoiceReference(index=0, requires_unique=True, visible_only=True)
+        if literal.reference is not None:
+            return literal.reference
+        if not option_ids:
+            # A complete fresh named command is handled by the exact order
+            # resolver after the route's pending/clear/policy checks.
+            return None
+        exact = visible_choice_reference(literal.command, option_ids, dishes, restaurants)
+        if (
+            exact is None or exact.ambiguous or exact.shared or exact.read_only
+            or (exact.dish_id and exact.dish_id not in option_ids)
+        ):
+            return ChoiceReference(ambiguous=True, visible_only=True)
+        return replace(exact, visible_only=True)
 
     def ordinal(word, quantity=None, read_only=False):
         return ChoiceReference(
