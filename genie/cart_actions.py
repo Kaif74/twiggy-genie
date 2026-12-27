@@ -6,6 +6,7 @@ policy/revision checks. Unrecognised or incomplete commands clarify without a
 partial edit.
 """
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -389,6 +390,105 @@ def literal_add_clause(text):
             return LiteralAddClause("", ChoiceReference(ambiguous=True, visible_only=True))
         return LiteralAddClause(command)
     return None
+
+
+def _complete_request(text):
+    """Preserve the difference between a complete request and an embedded clause."""
+    raw = unicodedata.normalize("NFKC", text).casefold().replace("’", "'").strip()
+    # Do not erase interior punctuation, newlines, quotations or questions.
+    if not raw or re.search(r'[\r\n;:"“”]', raw):
+        return None
+    if raw[-1] in ".!?।":
+        raw = raw[:-1]
+    if not raw or re.search(r"[.!?।]", raw):
+        return None
+    return " ".join(raw.split())
+
+
+def natural_cart_request(text):
+    """Whole-clause cart read/review aliases; never a checkout confirmation."""
+    s = _complete_request(text)
+    if s is None:
+        return None
+    if re.fullmatch(
+        r"(?:(?:please|kindly|now) )*(?:(?:can|could|would) you )?"
+        r"(?:review (?:my|the|this) cart|show my current order total and review it)"
+        r"(?: please)?"
+        r"|(?:ab )?(?:mera )?cart review kar (?:do|dena)(?: please)?"
+        r"|(?:अब )?मेरा कार्ट दिखाओ और ऑर्डर रिव्यू करो",
+        s,
+    ):
+        return "review"
+    if re.fullmatch(
+        r"(?:what is|what's) my current (?:cart|order) total"
+        r"|(?:can|could|would) you show (?:me )?my current (?:cart|order) total"
+        r"|(?:mera )?cart total kitna hai"
+        r"|मेरे कार्ट का टोटल कितना है",
+        s,
+    ):
+        return "read"
+    return None
+
+
+def literal_followup_quantity(text):
+    """Extra complete, explicit line-edit clauses, not inferred meal actions.
+
+    Targetless forms require a current same-view cart-line proof at admission.
+    A named target still has to resolve to exactly one currently owned line.
+    """
+    s = _complete_request(text)
+    if s is None or negative_action(s) or re.search(
+        r"\b(?:don't|do not|never|not|if|unless|suppose|what if|or|and|aur|then|but)\b", s
+    ):
+        return None
+    # The conventional modal request is itself positive. An unadorned
+    # interrogative is not promoted by simply stripping its question mark.
+    if unicodedata.normalize("NFKC", text).rstrip().endswith("?") and not re.match(
+        r"^(?:(?:please|kindly) )*(?:can|could|would) you ", s
+    ):
+        return None
+    modal = r"(?:(?:please|kindly) )*(?:can|could|would) you "
+    quantity = None
+    target = ""
+    modal_set = re.fullmatch(
+        modal + r"make (?:it|this item|that item) (" + _SELECT_AMOUNT + r")(?: please)?", s
+    )
+    hindi_set = re.fullmatch(
+        _POLITE + r"(?:isko|ise|isey|इसको|इसे) (ek|teen|एक|तीन) "
+        r"(?:kar ?(?:do|dena)|karo|कर ?(?:दो|देना)|करो)(?: please)?", s
+    )
+    if modal_set or hindi_set:
+        quantity = (modal_set or hindi_set)[1]
+        operation = Operation.SET_TOTAL
+    else:
+        deictic = re.fullmatch(
+            r"(?:(?:just|please|actually|now) )*remove (" + _SELECT_AMOUNT
+            + r") of (?:those|these|them)(?: please)?", s
+        )
+        modal_remove = re.fullmatch(
+            modal + r"remove (" + _SELECT_AMOUNT + r") (?:of )?(.+?)"
+            r"(?: from (?:my|the|this) cart)?(?: please)?", s
+        )
+        hindi_remove = re.fullmatch(
+            _POLITE + r"(ek|do|teen|एक|दो|तीन) (.+?) "
+            r"(?:hata ?do|hataa ?do|हटा ?दो)(?: please)?", s
+        )
+        match = deictic or modal_remove or hindi_remove
+        if not match:
+            return None
+        quantity = match[1]
+        if match is not deictic:
+            target = match[2]
+            if target not in {"those", "these", "them", "this one", "that one"}:
+                target = _target(target)
+            else:
+                target = ""
+        operation = Operation.DECREMENT
+    try:
+        amount = _select_amount(quantity)
+    except GroundingError:
+        return None
+    return QuantityOperation(operation, target, amount)
 
 
 def pending_card_answer(text, option_ids, dishes, restaurants):
