@@ -65,10 +65,37 @@ header,
 }
 .shell {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) 324px;
+  --navigation-width: 232px;
+  --cart-width: 324px;
+  grid-template-columns: var(--navigation-width) minmax(0, 1fr) var(--cart-width);
   height: 100dvh;
   max-width: 1900px;
   margin: auto;
+}
+.shell > .sidebar,
+.shell > main,
+.shell > .cart {
+  grid-row: 1;
+}
+.shell > .sidebar {
+  grid-column: 1;
+}
+.shell > main {
+  grid-column: 2;
+  min-width: 0;
+}
+.shell > .cart {
+  grid-column: 3;
+}
+.shell.navigation-collapsed {
+  --navigation-width: 0px;
+}
+.shell.cart-collapsed {
+  --cart-width: 0px;
+}
+.shell.navigation-collapsed > .sidebar,
+.shell.cart-collapsed > .cart {
+  display: none;
 }
 /* Before the session is known, there are no usable workspace controls. */
 .startup {
@@ -282,6 +309,14 @@ header {
   width: 34px;
   height: 34px;
   color: #655e53;
+}
+.pane-toggle {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fffefb;
 }
 .mobile,
 .carttoggle,
@@ -790,12 +825,14 @@ legend {
 }
 @media (min-width: 1500px) {
   .shell {
-    grid-template-columns: 258px minmax(0, 1fr) 355px;
+    --navigation-width: 258px;
+    --cart-width: 355px;
   }
 }
 @media (max-width: 1240px) {
   .shell {
-    grid-template-columns: 198px minmax(0, 1fr) 280px;
+    --navigation-width: 198px;
+    --cart-width: 280px;
   }
   .sidebar {
     padding: 24px 11px 16px;
@@ -827,11 +864,13 @@ legend {
   }
 }
 @media (max-width: 1040px) {
-  .sidebar {
+  .sidebar,
+  .navigation-pane-toggle {
     display: none;
   }
   .shell {
-    grid-template-columns: minmax(0, 1fr) 285px;
+    --navigation-width: 0px;
+    --cart-width: 285px;
   }
   .mobile {
     display: flex;
@@ -848,7 +887,8 @@ legend {
   }
 }
 @media (max-width: 810px) {
-  .cart {
+  .cart,
+  .cart-pane-toggle {
     display: none;
   }
   .shell {
