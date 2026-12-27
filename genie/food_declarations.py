@@ -203,7 +203,8 @@ _NON_FOOD_CONVERSATION_REFUSAL = re.compile(
     r"|(?:filter|budget|cart|order|preference)\s+changes?"
     r"|other\s+filters?|(?:extra|new)\s+items?"
     r"|(?:just\s+)?keep\s+(?:it|this|that|what (?:i|we) have|(?:the )?same (?:cart|basket|order))"
-    r"|nothing(?:\s+else)?|more(?:\s+(?:items?|food|dishes?))?|need\s+now"
+    r"|(?:do not|don't|never)\s+cancel\s+(?:it|(?:my|our|the|this)\s+order)"
+    r"|nothing(?:\s+else)?|more(?:\s+(?:items?|food|dishes?))?|need\s+now|wait"
     r"|(?:koi|kuch|कुछ)\s+(?:change|changes|badlav|बदलाव)(?:\s+nahi)?"
     r"|(?:kuch(?:\s+aur)?|कुछ(?:\s+aur)?|abhi)\s+nahi"
     r"|(?:badlav|बदलाव)(?:\s+nahi)?|बस"
@@ -215,6 +216,16 @@ _NON_FOOD_CONVERSATION_REFUSAL = re.compile(
 # after the conjunction is not independent evidence and must stay in the
 # conservative ingredient-list parser.
 _DISCOURSE_BOUNDARY = re.compile(r"[,;.!?]+|\b(?:and|aur|but|however|lekin|magar)\b")
+# Spoken repair requests omit punctuation ("no change just add it").
+# Only a separate explicit Add head can delimit an exact non-food refusal
+# without a separator. A negative head is non-food only when its object is
+# a bare cart pronoun; a named ingredient still needs conservative analysis.
+# This leaves the entire original action subject and commerce guard intact.
+_ADD_REPAIR_BOUNDARY = re.compile(
+    r"\s+(?=(?:(?:just|only|bas|please|actually|then)\s+){0,4}"
+    r"(?:add\s+\S|(?:don't|do not|never)\s+add\s+(?:it|this|that)"
+    r"(?=\s*(?:$|[,;.!?]|\b(?:and|aur|but)\b))))"
+)
 _INDEPENDENT_REQUEST = re.compile(
     r"^(?:(?:just|only|bas|please|actually|then)\s+)*"
     r"(?:i|we|main|mujhe|mujhko|mere ko|hume|add|order|show|find|browse|"
@@ -222,6 +233,13 @@ _INDEPENDENT_REQUEST = re.compile(
 )
 _POSTFIX_FOOD_EXCLUSION = re.compile(
     r"\b(?:mat|nahi|nahin)\s+(?:dalna|daalna|dalo|daliye|dena|do|dijiye|rakhna)\b"
+)
+# "Only if it is free" is a price condition, not a claim about an
+# ingredient named "is-free". Require a complete final price predicate.
+# Never consume "free of/from X" or an explicit medical clause.
+_FREE_PRICE_CONDITION = re.compile(
+    r"\b(?:only\s+)?if\s+(?:(?:it\s+is|it's|(?:the\s+)?(?:meal|order|delivery|shipping)\s+is)\s+free"
+    r"|(?:delivery|shipping)\s+free|free\s+(?:delivery|shipping))\s*$"
 )
 _MEDICAL_SCOPE = re.compile(
     r"\b(?:allerg\w*|intoleran\w*|reaction|hives|anaphylaxis|rash|medical|doctor|"
@@ -270,6 +288,7 @@ def _without_non_food_scope(clause):
     # preference. Explicit statements like "allergic to biryani" hold.
     if _MEDICAL_SCOPE.search(clause):
         return clause
+    clause = _FREE_PRICE_CONDITION.sub(" ", clause)
     if (
         _NON_FOOD_HISTORY_DISPLAY.fullmatch(clause.strip(" ,.;!?"))
         or _NON_FOOD_CONVERSATION_REFUSAL.fullmatch(clause.strip(" ,.;!?"))
@@ -289,6 +308,13 @@ def _without_non_food_scope(clause):
 
 _CONTRAST = re.compile(
     r"[.;!?]+|\b(?:but|however|lekin|magar)\b|"
+    # A punctuation-separated explicit affirmative placement is its own
+    # discourse clause. Allow a spoken, initial bare No without comma,
+    # not a word in a medical statement. A preceding real exclusion must
+    # not consume "yes" as another ingredient. Raw checkout is unchanged.
+    r"(?:,\s*|(?<=^no)\s+)(?=(?:yes|yeah|yep|haan|ha|हाँ|हां)\s*,?\s+"
+    r"(?:please\s+)?(?:place|confirm)\s+(?:it|(?:my|the|this|our)\s+order)\b)"
+    r"|"
     r"(?:,|\b(?:and|aur)\b)\s*(?=(?:i|we|they|he|she|my|our|please|then|actually)\b)"
     r"|(?:,|\b(?:and|aur)\b)\s*(?=(?:peanuts?|dairy|milk|eggs?|gluten|soy|shellfish|sesame|nuts?|cashews?)\s+(?:(?:is|are)\s+)?(?:fine|ok(?:ay)?|allowed|safe|chalega)\b)"
     r"|(?:,|\b(?:and|aur)\b)\s*(?=(?:actually\s+)?(?:allerg(?:y|ic)\s+to|no\b|without\b|avoid\b|exclude\b))"
@@ -349,6 +375,9 @@ def _without_conversation_refusal(subject):
             or _RESTRICTION_REF.search(suffix) or _POSTFIX_FOOD_EXCLUSION.search(suffix)
         ):
             return suffix
+    for boundary in _ADD_REPAIR_BOUNDARY.finditer(subject):
+        if _NON_FOOD_CONVERSATION_REFUSAL.fullmatch(subject[:boundary.start()].strip(" ,.;!?")):
+            return subject[boundary.end():].strip()
     return subject
 
 
