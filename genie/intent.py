@@ -781,9 +781,85 @@ def eta_limit(text):
     return duration.maximum if not duration.error else None
 
 
+_WHOLE_ORDER_HINDI_RESIDUE = re.compile(
+    # Match the *remaining* words after exactly one grounded money clause.
+    # Do not promote a food search with a price ceiling into a cart limit.
+    r"(?:please )?(?:(?:mera|mere|meri|hamara|hamare) )?(?:(?:is|iss) )?"
+    r"(?:(?:poore|pure|pore|poora|pura) )?(?:order|cart) (?:ko|ka|ki)"
+    r"(?: budget| kharcha| kharch| total(?: kharcha| kharch)?| limit| cap)? (?:rakhna|rakho|rakh do|rakh dena)(?: please)?"
+    r"|(?:(?:मेरा|मेरे|मेरी|हमारा|हमारे) )?(?:इस )?(?:(?:पूरे|पूरा) )?"
+    r"(?:ऑर्डर|आर्डर|कार्ट) (?:का|की|को)"
+    r"(?: खर्च| बजट| सीमा| total(?: खर्च)?| लिमिट)? (?:रखना|रखो|रख दो|रख देना)"
+)
+
+
+# A prohibition on exceeding a price is a positive upper bound, not a
+# negated cart operation. Bind the entire clause to an explicitly current
+# order/cart before normalizing the bound. Conditional, quoted, per-item,
+# third-party and compound actions are not admitted by this grammar.
+_CURRENT_ORDER_SUBJECT = (
+    r"(?:(?:(?:my|our|the|this) )?(?:(?:whole|entire) )?"
+    r"(?:order|cart|basket)(?: total| cost)?|(?:the )?total for this (?:order|cart|basket))"
+)
+_EXCEED = r"(?:exceed|go (?:above|over)|be (?:above|over|more than))"
+_NEGATIVE_WHOLE_ORDER_CAP = (
+    # Compose a complete request (optional ensure/make sure frame), its
+    # explicit current-order subject, negative modal and bound predicate.
+    re.compile(
+        r"(?:please )?(?:(?:(?:can|could|would) you )?(?:please )?(?:ensure|make sure)(?: that)? )?"
+        + _CURRENT_ORDER_SUBJECT
+        + r" (?:must not|should not|shall not|cannot|can['’]t|do not|don['’]t|"
+        r"does not|doesn['’]t|will not|won['’]t|never) "
+        + _EXCEED + r" (?P<amount>.+?)(?: please)?"
+    ),
+    # A user's explicit desire not to exceed the cap is an affirmative
+    # ceiling too; it is not a request to negate or remove an existing cap.
+    re.compile(
+        r"(?:please )?i (?:do not|don['’]t) want " + _CURRENT_ORDER_SUBJECT
+        + r" to " + _EXCEED + r" (?P<amount>.+?)(?: please)?"
+    ),
+    re.compile(
+        r"(?:please )?(?:(?:mera|mere|meri|hamara|hamare) )?(?:(?:is|iss) )?"
+        r"(?:(?:poore|pure|pore|poora|pura) )?(?:order|cart) (?:ka |ki |ko )?"
+        r"(?:total|kharcha|kharch|budget|limit|cap) (?P<amount>.+?) "
+        r"se (?:upar|uper|zyada|jyaada|jyada|adhik) (?:nahi|nahin|nhi|mat) "
+        r"(?:hona chahiye|ho|karna|rakhna|rakho)(?: please)?"
+    ),
+    re.compile(
+        r"(?:(?:मेरा|मेरे|मेरी|हमारा|हमारे) )?(?:इस )?(?:(?:पूरे|पूरा) )?"
+        r"(?:ऑर्डर|आर्डर|कार्ट) (?:का |की |को )?(?:कुल(?: खर्च)?|खर्च|बजट|सीमा|लिमिट) "
+        r"(?P<amount>.+?) से (?:ज़्यादा|ज्यादा|अधिक|ऊपर) (?:नहीं|मत) "
+        r"(?:होना चाहिए|हो|करना|रखना|रखो)"
+    ),
+)
+
+
 def order_constraints(text):
     """Only explicit basket directives can change an existing checkout."""
-    s = text.casefold().strip(" .!?")
+    s = " ".join(text.casefold().strip(" .!?।").split())
+    for grammar in _NEGATIVE_WHOLE_ORDER_CAP:
+        if match := grammar.fullmatch(s):
+            # Use the shared INR parser for actual amount authority. Require
+            # a single complete upper bound with no unrelated residue.
+            bound = parse_money("do not exceed " + match["amount"])
+            if (
+                not bound.error and bound.money is not None and bound.money.scope == "total"
+                and bound.explicit_max and bound.money.minimum is None
+                and bound.money.maximum is not None and not bound.residue.strip()
+            ):
+                return {"max_total": bound.money.maximum}
+            return {}
+    # The deterministic money parser already validates comparator direction,
+    # whole rupees and Hindi/Devanagari numerals. Bind the consumed span to a
+    # complete explicit whole-order directive rather than English-only prefix.
+    price = parse_money(s)
+    if (
+        not price.error and price.money is not None and price.money.scope == "total"
+        and price.explicit_max and price.money.maximum is not None
+        and price.money.minimum is None
+        and _WHOLE_ORDER_HINDI_RESIDUE.fullmatch(" ".join(price.residue.split()))
+    ):
+        return {"max_total": price.money.maximum}
     if not re.match(
         r"^(?:please\s+)?(?:(?:make|keep|set|limit|change|for)\s+)?"
         r"(?:(?:this|the|my|our)\s+)?(?:(?:whole|entire)\s+)?"
