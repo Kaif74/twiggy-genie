@@ -2,7 +2,7 @@
 
 Twiggy Genie is a simulated food-ordering app. React chat, REST and eight typed MCP tools share one checkout policy. FastAPI serves the UI and API, the official MCP Python SDK handles Streamable HTTP, and LangGraph drives the chat agent.
 
-[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Walkthrough](docs/WALKTHROUGH.md) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
+[Live app](https://twiggy-genie-a4yq.onrender.com/) | [Health](https://twiggy-genie-a4yq.onrender.com/api/health) | [Architecture](ARCHITECTURE.md) | [CI](https://github.com/Kaif74/twiggy-genie/actions)
 
 Connect to `https://twiggy-genie-a4yq.onrender.com/mcp` with a [per-user bearer token](#evaluation-token). The Render service follows `main` with manual releases. Allow time for a cold start.
 
