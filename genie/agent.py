@@ -450,6 +450,7 @@ class Turn:
         self.quantity_followup = None
         self.quantity_line_id = None
         self.current_choice_ref = None
+        self.bare_choice_revision = None
         choice_error = None
         self.prior_visible = None
         shown = self.mem.get("result_set") or {}
@@ -752,7 +753,38 @@ class Turn:
             self.discard_question()
             decision = await self.interpret_candidate()
             if decision is None:
+                if self.active["kind"] == "quantity":
+                    # A failed or unsupported quantity interpretation cannot
+                    # turn its next bare dish-code answer into a fresh ADD.
+                    self.mem["require_explicit_dish"] = True
+                    return result(
+                        "I couldn’t verify that quantity change. State the full edit, for example ‘make D0001 two’.",
+                        "clarify",
+                    )
                 return result("I couldn’t verify that change. Review your cart and specify the exact item or order limit.", "clarify")
+            if isinstance(decision, QuantityQuestion):
+                self.mem["require_explicit_dish"] = True
+                facts = self.active.get("facts") or {}
+                scope_valid = (
+                    decision.actor == self.user.id
+                    and decision.cart == self.admission.cart
+                    and decision.revision == self.admission.cart_revision
+                    and facts.get("scope_key") == self.admission.key
+                    and facts.get("generation") == self.admission.generation
+                    and facts.get("chat_revision") == self.admission.revision
+                    and not (self.prior_visible and self.prior_visible.get("options"))
+                )
+                cart = await self.current_question_cart(decision) if scope_valid else None
+                if not cart or {
+                    (line.line_id, line.dish_id, line.name) for line in line_options(cart["items"])
+                } != {
+                    (line.line_id, line.dish_id, line.name) for line in decision.lines
+                }:
+                    self.retire_dishes([line.dish_id for line in decision.lines])
+                    return result("The cart or displayed options changed. State the full quantity edit again.", "clarify")
+                self.save_question(decision)
+                options = ", ".join(f"{line.name} ({line.dish_id})" for line in decision.lines)
+                return result(f"Which item should I change? {options}", "clarify")
             if decision.kind in ("which_budget_scope", "which_budget_amount"):
                 self.mem["limit_question"] = decision.model_dump(mode="json")
                 message = (
@@ -782,12 +814,26 @@ class Turn:
             return result("Order restrictions saved. Review your cart before ordering.", "cart", cart=updated)
         if choice := self.current_choice_ref:
             if (
-                choice.dish_id and re.fullmatch(r"d\d{4}(?: please)?", s)
-                and choice.dish_id not in self.mem.get("options", [])
-                and (self.mem.get("require_explicit_dish")
-                     or choice.dish_id in self.mem.get("retired_dish_ids", []))
+                choice.dish_id
+                and re.fullmatch(r"(?:(?:please|actually|now)\s+)*d\d{4}(?: please)?", s)
+                and choice.dish_id not in (self.mem.get("result_set") or {}).get("options", [])
             ):
-                return result("That earlier choice is no longer active. Say add plus the exact dish code to add it.", "clarify")
+                if self.mem.get("require_explicit_dish") or choice.dish_id in self.mem.get("retired_dish_ids", []):
+                    return result("That earlier choice is no longer active. State the full edit, or say add plus the exact dish code.", "clarify")
+                # A bare code for an existing line can be a response to an
+                # old/other-view line-target question. Do not interpret it as
+                # adding another unit after reset or in an unrelated view.
+                # A deliberate explicit ADD, a current card, or a validated
+                # pending line choice remains legal. Fresh bare codes for a
+                # new item keep their existing behaviour.
+                cart = await self.tool("view_cart", **self.scope)
+                if not cart["ok"] or cart["closed"]:
+                    return result("Review your cart and state the exact action first.", "clarify")
+                if any(item["dish_id"] == choice.dish_id for item in cart["items"]):
+                    return result("That item is already in the cart. State the full quantity edit, or say add plus the exact code.", "clarify")
+                # The fresh bare-code legacy shortcut is only legal while the
+                # read proving that no such line exists is still current.
+                self.bare_choice_revision = cart["revision"]
             if choice.dish_id and re.match(r"^(?:add|order|shared)\s+d\d{4}", s):
                 self.mem.pop("require_explicit_dish", None)
             return {"phase": "choice"}
@@ -1196,6 +1242,8 @@ class Turn:
         }
         if from_result:
             args["expected_revision"] = shown["cart_revision"]
+        elif self.bare_choice_revision is not None:
+            args["expected_revision"] = self.bare_choice_revision
         # Single presentation: retain 2B retired bare-ID safety, and retire
         # the visible result token together with the actual option IDs.
         self.retire_options()
@@ -1444,10 +1492,10 @@ class Turn:
             elif self.quantity_followup:
                 # Pending cart-target clarification remains owned by the
                 # action resolver; do not reinterpret it as a browse.
-                ai = Intent()
-                if self.live:
-                    ai = await model_intent(self.text, self.usage, user_id=None if self.evaluation else self.user.id)
-                ai = parse(source, ai)
+                # The selected owned line and exact quantity are already
+                # bound by the pending question; no provider can reinterpret
+                # its target answer into another operation.
+                ai = parse(source, Intent())
             else:
                 full = os.getenv("GENIE_CONVERSATION_MODE") == "full"
                 if full:
