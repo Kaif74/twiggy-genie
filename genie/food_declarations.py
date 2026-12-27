@@ -34,6 +34,20 @@ _ALIASES = {
     "मत": "mat", "डालना": "dalna", "डालो": "dalo", "डालिए": "daliye",
     "देना": "dena", "दो": "do", "दीजिए": "dijiye", "रखना": "rakhna",
     "लेकिन": "lekin", "मगर": "magar",
+    # Only normalize common food-reaction words/grammar, not a diagnosis.
+    "खाने": "khane", "पीने": "peene", "रैश": "rash",
+    "चकत्ते": "rash", "खुजली": "itching",
+    "परेशानी": "pareshani", "समस्या": "problem",
+    "तकलीफ़": "takleef", "तकलीफ": "takleef",
+    "परहेज़": "parhez", "परहेज": "parhez",
+    "हो": "ho", "होता": "hota", "होती": "hoti", "होते": "hote",
+    "जाता": "jata", "जाती": "jati", "जाते": "jate", "हैं": "hain",
+    "कोई": "koi", "क्या": "kya", "अगर": "agar", "यदि": "yadi",
+    "मेरी": "meri", "हमारे": "hamare", "हमारी": "hamari",
+    "दोस्त": "dost", "बेटा": "beta", "बेटी": "beti", "बच्चा": "bachcha",
+    "बच्ची": "bachchi", "माँ": "maa", "पिता": "pita", "पति": "pati", "पत्नी": "patni",
+    "हमें": "hume", "हमको": "hamko", "मुझको": "mujhko", "को": "ko",
+    "बहुत": "bahut", "दिक्कत": "dikkat", "काफ़ी": "kaafi", "काफी": "kaafi",
 }
 _WORD = r"\w\u0900-\u097f"
 _ALIAS_PATTERN = re.compile(
@@ -41,7 +55,36 @@ _ALIAS_PATTERN = re.compile(
     + "|".join(map(re.escape, sorted(_ALIASES, key=len, reverse=True)))
     + rf")(?![{_WORD}])"
 )
-_SCOPE_CUE = re.compile(r"\b(?:allerg\w*|intoleran\w*|celiac|coeliac|vegan|vegetarian|eggetarian|jain|hives|anaphylaxis|rash|swelling|throat\s+swells?|gets?\s+sick|got\s+sick|makes?\s+me\s+sick|difficulty breathing|can't breathe)\b")
+# Treat these as credible reaction/avoidance cues only in food-related
+# grammar. A bare "problem" or ingredient name is not a declaration.
+_REACTION_QUALIFIED = r"(?:allergic|severe|serious|adverse|bad|strong|food)\s+reactions?"
+_REACT_ADVERSE = r"react(?:s|ed)?\s+(?:badly|adversely|severely|poorly)"
+_ROMAN_SYMPTOM = r"(?:rash(?:es)?|hives|itching|swelling|problem|takleef|pareshani|dikkat)"
+_ROMAN_EXPOSURE = r"(?:(?:khane|khaane|peene|pine)\s+)?se"
+_ROMAN_INTENSITY = r"(?:(?:koi|bahut|bohot|kaafi|zyada|thodi)\s+)?"
+_ROMAN_SELF = r"(?:mujhe|mujhko|mere ko|hume|hame|hamko|humko)"
+_ROMAN_REACTION_CUE = rf"{_ROMAN_EXPOSURE}\s+{_ROMAN_INTENSITY}{_ROMAN_SYMPTOM}"
+_SCOPE_CUE = re.compile(
+    r"\b(?:allerg\w*|intoleran\w*|celiac|coeliac|vegan|vegetarian|eggetarian|jain|hives|anaphylaxis|rash|swelling|throat\s+swells?|gets?\s+sick|got\s+sick|makes?\s+me\s+sick|difficulty breathing|can't breathe)\b"
+    rf"|\b{_REACTION_QUALIFIED}\b|\b{_REACT_ADVERSE}\b|\b{_ROMAN_REACTION_CUE}\b"
+    r"|\bse\s+(?:parhez|parheiz)\b"
+)
+_ROMAN_ADVERSE = re.compile(
+    rf"^{_ROMAN_SELF}\s+(?P<food>[^.;!?]{{1,80}}?)\s+"
+    rf"{_ROMAN_EXPOSURE}\s+{_ROMAN_INTENSITY}{_ROMAN_SYMPTOM}\s+"
+    r"(?:ho\s+(?:ja(?:a)?t[iea])|hot[iea])\s+(?:hai|hain|h)$"
+)
+_ROMAN_AVOID = re.compile(
+    rf"^(?:(?:{_ROMAN_SELF}|main)\s+)?(?P<food>[^.;!?]{{1,80}}?)\s+"
+    r"se\s+(?:parhez|parheiz)\s+(?:hai|hain|h)$"
+)
+# Clearly unrelated subjects cannot be recast as unknown ingredients by
+# a qualified reaction phrase. Do not apply this to mixed ingredient lists.
+_NON_FOOD_REACTION_TARGET = re.compile(
+    r"(?:(?:the|this|that|your|our|my)\s+)?"
+    r"(?:app(?:lication)?|website|news|messages?|notifications?|payment(?: process)?|"
+    r"delivery(?: delay| time| process)?|prices?|customer service|service delay)"
+)
 _INGREDIENT_ADD_EXCLUSION = (
     r"\b(?:without\s+adding|(?:do\s+not|don't|must\s+not|never)\s+add)\s+"
     r"(?:(?:any|some|all|the)\s+)?(?:anything|foods?|dishes?|items?|something)\s+"
@@ -71,6 +114,13 @@ _DENIED = re.compile(
     r"|\b(?:do(?:es)? not|don't|doesn't|never)\s+(?:give|cause|trigger|make)\s+(?:me|us)\s+(?:hives|rash|itching|swelling|sick)\b"
     r"|\b(?:do not|don't|never)\s+(?:get|have|experience)\s+(?:hives|rash|itching|swelling|sick)\b"
     r"|\b(?:no|not experiencing|not having)\s+(?:hives|rash|itching|swelling|difficulty breathing)\b"
+    rf"|\b(?:do(?:es)? not|don't|doesn't|never)\s+(?:get|have|experience)\s+(?:an?\s+)?{_REACTION_QUALIFIED}\b"
+    rf"|\b(?:no|not experiencing|not having)\s+(?:an?\s+)?{_REACTION_QUALIFIED}\b"
+    r"|\b(?:no|not experiencing|not having)\s+(?:an?\s+)?reactions?\s+(?:to|from|after eating)\b"
+    r"|\b(?:do(?:es)? not|don't|doesn't|never)\s+(?:get|have|experience)\s+(?:an?\s+)?reactions?\b"
+    rf"|\b(?:do(?:es)? not|don't|doesn't|never)\s+{_REACT_ADVERSE}\b"
+    rf"|\b{_ROMAN_SYMPTOM}\s+(?:bilkul\s+)?(?:nahi|nahin)\b"
+    r"|\b(?:parhez|parheiz)\s+(?:bilkul\s+)?(?:nahi|nahin)\b"
 )
 
 # Only clearly non-ingredient topics qualify for conversational rejection.
@@ -171,6 +221,8 @@ _QUESTION = re.compile(
     r"|^(?:is|are)\s+(?:it|this|that|these|those)\b.*\b(?:vegan|vegetarian)\b"
     r"|^what\s+(?:does\s+)?(?:vegan|vegetarian|celiac|allerg\w*)\b"
     r"|^(?:show|list|tell me|check)\b.{0,75}\b(?:allergens?|allergies|ingredients?)\b"
+    rf"|^kya\s+.*(?:\b{_ROMAN_SYMPTOM}\b|\b(?:parhez|parheiz|allergy)\b)"
+    rf"|^(?:does|do|is|are|(?:has|have)\s+(?:i|we|you|they|he|she)|what|which|can|could|should|will|would|might)\b.*\b(?:{_REACTION_QUALIFIED}|{_REACT_ADVERSE}|hives|rash|itching|swelling|anaphylaxis)\b"
 )
 _NEGATIVE_CONTAINMENT = re.compile(
     r"\b(?:(?:which|that)\s+)?(?:does(?:n't|\s+not)|do(?:n't|\s+not)|must\s+not|should\s+not)\s+"
@@ -182,10 +234,11 @@ _CONTAINMENT_BROWSE = re.compile(
     r"|^can\s+i\s+(?:get|have|find)\b"
 )
 _REPORT = re.compile(r"\b(?:said|says|told me|wrote|quote(?:d)?|example|imagine|hypothetical|suppose|what if)\b")
-_HYPOTHETICAL = re.compile(r"^(?:if|suppose|imagine|what if)\b")
+_HYPOTHETICAL = re.compile(r"^(?:if|suppose|imagine|what if|agar|yadi)\b")
 _THIRD_PARTY = re.compile(
     r"\b(?:my|our)\s+(?:friend|colleague|coworker|partner|sibling|mother|father|child|son|daughter|guest|wife|husband|roommate)\b"
     r"|^(?:they|he|she)\b|\b(?:someone|another diner|a friend)\s+(?:who\s+)?(?:is|has)\b"
+    r"|\b(?:mere|meri|hamare|hamari)\s+(?:dost|beta|beti|bachcha|bachchi|maa|pita|pati|patni)\b"
 )
 _NOT_EATING = re.compile(r"\b(?:not|won't|will not|isn't|aren't)\s+(?:be\s+)?(?:eating|eat|sharing|share|joining|join)\b")
 _PERSONAL_DIET = re.compile(
@@ -216,6 +269,47 @@ class FoodDeclaration:
 def normalized_subject(text):
     text = unicodedata.normalize("NFKC", text).casefold().replace("’", "'")
     return _ALIAS_PATTERN.sub(lambda match: _ALIASES[match.group()], text)
+
+
+def _declaration_clauses(subject, quoted_scope):
+    """Keep explicit first-person scope over an elided contrast predicate.
+
+    "I have no reaction to dairy but have a serious reaction to peanuts"
+    contains two claims. The second inherits only the current speaker, not
+    the previous polarity or food. Never inherit across a sentence boundary,
+    reported/hypothetical speech, or another explicit diner.
+    """
+    start, preceding, speaker = 0, "", None
+    boundaries = [*_CONTRAST.finditer(subject), None]
+    for boundary in boundaries:
+        end = boundary.start() if boundary else len(subject)
+        clause = subject[start:end].strip(" ,")
+        elided = re.match(
+            rf"^(?:have|has|get|gets|experience|experiences)\s+(?:an?\s+)?"
+            rf"(?:{_REACTION_QUALIFIED}|hives|rash|itching|swelling)\b"
+            rf"|^{_REACT_ADVERSE}\b",
+            clause,
+        )
+        if preceding in ("but", "however") and elided:
+            if speaker and re.match(r"^(?:have|get|experience|react)\b", clause):
+                clause = speaker + " " + clause
+            else:
+                # A linked predicate without an asserted current eater
+                # cannot become a free-standing declaration. In particular
+                # this covers negated hypothetical, question or non-diner
+                # first clauses. A later explicitly stated "but I ..." is
+                # independent and is still examined.
+                clause = ""
+        explicit = re.match(r"^(i|we)\b", clause)
+        speaker = (
+            explicit[1] if explicit and not quoted_scope and not _REPORT.search(clause)
+            and not _THIRD_PARTY.search(clause) and not _HYPOTHETICAL.match(clause)
+            else None
+        )
+        yield clause
+        if boundary:
+            preceding = boundary.group().strip()
+            start = boundary.end()
 
 
 def declarations(subject, legacy_extract):
@@ -258,8 +352,7 @@ def declarations(subject, legacy_extract):
     )
     scoped_statement = False
     preceding_denial = False
-    for clause in _CONTRAST.split(subject):
-        clause = clause.strip(" ,")
+    for clause in _declaration_clauses(subject, quoted_scope):
         if not clause:
             continue
         if _DENIED.search(clause):
@@ -373,25 +466,33 @@ def declarations(subject, legacy_extract):
             r"(?=(?:peanuts?|dairy|milk|eggs?|gluten|soy|shellfish|sesame|nuts?|tree nuts?|cashews?|almonds?|onion|garlic)\b)",
             "without ", clause,
         )
+        # Explicit Hindi/Hinglish food-reaction or avoidance statements.
+        # These grammars are anchored to the current diner (or an unqualified
+        # ingredient avoidance), not a free-floating symptom keyword.
+        if (roman := _ROMAN_ADVERSE.fullmatch(clause)) or (roman := _ROMAN_AVOID.fullmatch(clause)):
+            food = roman["food"].strip()
+            if _NON_FOOD_REACTION_TARGET.fullmatch(food):
+                continue
+            clause = "without " + food
         # A described reaction is not a medical diagnosis. It is an
         # unambiguous request to avoid its named food; otherwise hold while
         # the person clarifies the ingredient/reaction.
         reaction = re.search(
-            r"\b(?:hives|anaphylaxis|(?:an?\s+)?allergic reaction|throat\s+(?:swells?|closes?|swelling)|"
+            rf"\b(?:hives|anaphylaxis|(?:an?\s+)?{_REACTION_QUALIFIED}|{_REACT_ADVERSE}|throat\s+(?:swells?|closes?|swelling)|"
             r"rash|itching|swelling|makes? me sick|gets?\s+sick|got\s+sick|"
             r"difficulty breathing|can't breathe|cannot breathe)\b", clause
         )
         if reaction:
             severe_reaction = re.search(
-                r"\b(?:anaphylaxis|throat\s+(?:swells?|closes?|swelling)|difficulty breathing|can't breathe|cannot breathe)\b",
+                r"\b(?:anaphylaxis|(?:severe|serious)\s+reactions?|react\s+severely|throat\s+(?:swells?|closes?|swelling)|difficulty breathing|can't breathe|cannot breathe)\b",
                 clause,
             )
             direct_reaction = re.search(
                 r"^(.{1,80}?)\s+(?:give|gives|cause|causes|trigger|triggers|make|makes)\s+(?:me|us)\s+"
-                r"(?:hives|anaphylaxis|(?:an?\s+)?allergic reaction|rash|itching|swelling|sick)\b",
+                rf"(?:hives|anaphylaxis|(?:an?\s+)?{_REACTION_QUALIFIED}|rash|itching|swelling|sick)\b",
                 clause,
             ) or re.search(
-                r"\b(?:i|we)\s+(?:get|have|experience)\s+(?:hives|(?:an?\s+)?allergic reaction|(?:a\s+)?rash|itching|swelling)\s+(?:from|to|after eating)\s+(.+)",
+                rf"\b(?:i|we)\s+(?:get|have|experience)\s+(?:hives|(?:an?\s+)?{_REACTION_QUALIFIED}|(?:a\s+)?rash|itching|swelling)\s+(?:from|to|after eating)\s+(.+)",
                 clause,
             ) or re.search(
                 r"^(.{1,80}?)\s+(?:make|makes|cause|causes)\s+(?:my|our)\s+throat\s+(?:swell|close)\b",
@@ -400,6 +501,12 @@ def declarations(subject, legacy_extract):
                 r"\b(?:i|we)\s+(?:get|got)\s+sick\s+(?:when\s+(?:i|we)\s+eat|after eating|from)\s+(.+)",
                 clause,
             )
+            direct_reaction = direct_reaction or re.search(
+                rf"\b(?:i|we)\s+{_REACT_ADVERSE}\s+(?:to|from|after eating)\s+(.+)",
+                clause,
+            )
+            if direct_reaction and _NON_FOOD_REACTION_TARGET.fullmatch(direct_reaction[1].strip()):
+                continue
             if direct_reaction and not _THIRD_PARTY.search(clause):
                 clause = "without " + direct_reaction[1]
             elif not _HYPOTHETICAL.match(clause):
