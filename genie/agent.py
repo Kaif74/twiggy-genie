@@ -29,6 +29,7 @@ from .browse import (
 )
 from .browse_ranking import cheapest_matches, remove_cheapest
 from .cart_actions import (
+    ChoiceReference,
     GroundingError,
     Operation,
     QuantityOperation,
@@ -40,6 +41,7 @@ from .cart_actions import (
     negated_removal,
     negative_action,
     order_spend,
+    pending_card_answer,
     quantity_like,
     restaurant_only_order,
     runtime_quantity_operation,
@@ -76,6 +78,8 @@ from .order_intents import order_reply, parse_order_request, select_owned_order
 from .pending import (
     PENDING_TTL,
     BudgetQuestion,
+    CardChoiceProof,
+    CardChoiceQuestion,
     CartEdit,
     CheckoutFirst,
     CheckoutSecond,
@@ -83,6 +87,7 @@ from .pending import (
     LiteralLimitTurn,
     QuantityQuestion,
     ReadOffer,
+    ReplacementQuestion,
     SwapQuestion,
     budget_capability_current,
     checkout_capability_current,
@@ -93,6 +98,14 @@ from .pending import (
     scope_fields,
 )
 from .policy import group_browse_scope
+from .swap_intents import (
+    comparative_swap,
+    exact_dish_ids,
+    named_swap,
+    replacement_answer,
+    split_venue,
+    swap_shaped,
+)
 
 log = logging.getLogger(__name__)
 weather_cache = {}
@@ -414,11 +427,86 @@ class Turn:
     def discard_question(self, *, retire=True, revoke=True):
         raw = self.mem.pop("pending", None)
         self.mem.pop("pending_personalization_epoch", None)
-        if retire and isinstance(self.question, (QuantityQuestion, SwapQuestion)):
-            self.retire_dishes([line.dish_id for line in self.question.lines])
+        if retire and isinstance(self.question, (QuantityQuestion, SwapQuestion, ReplacementQuestion)):
+            if isinstance(self.question, ReplacementQuestion):
+                self.mark_replacement_denials(self.question)
+            else:
+                self.retire_dishes([line.dish_id for line in self.question.lines])
+        if retire and isinstance(self.question, CardChoiceQuestion):
+            self.retire_card_question(self.question)
         if revoke:
             self.revoke_question(raw)
         self.question = None
+
+    def retire_card_question(self, question):
+        ids = list(question.proof.options)
+        previous = replay.retired_ids(self.mem.get("retired_card_choice_ids"))
+        self.mem["retired_card_choice_ids"] = list(dict.fromkeys(previous + ids))[-100:]
+        self.retire_dishes(ids)
+
+    async def ask_card_choice(self, shown, quantity):
+        try:
+            proof = CardChoiceProof.model_validate(shown)
+        except ValueError:
+            return result("These options have expired. Ask for fresh suggestions.", "clarify")
+        admission = self.admission
+        if (
+            not admission or admission.selection is not None
+            or proof.generation != admission.generation
+            or proof.origin_revision != admission.revision - 1
+            or proof.cart_revision != admission.cart_revision
+            or proof.expires <= d.now()
+            or any(did not in d.DISH for did in proof.options)
+            or (proof.personalization_epoch is not None
+                and not self.personalization_current(proof.personalization_epoch))
+        ):
+            return result("These options have expired. Ask for fresh suggestions.", "clarify")
+        cart = await self.tool("view_cart", **self.scope)
+        if (
+            not cart["ok"] or cart["closed"]
+            or (cart["cart_id"], cart["revision"]) != (admission.cart, proof.cart_revision)
+        ):
+            return result("The cart changed. Ask for fresh suggestions.", "clarify")
+        question = CardChoiceQuestion(
+            actor=self.user.id, cart=admission.cart, revision=cart["revision"],
+            generation=admission.generation, view_scope_hash=admission.key,
+            issue_revision=admission.revision, quantity=quantity, proof=proof,
+            expires_at=min(proof.expires, d.now() + PENDING_TTL),
+        )
+        self.personalization_epoch = proof.personalization_epoch
+        self.save_question(question)
+        # Denial-only tombstones survive expiry, reset and another view's
+        # ambiguous bare-code reply. They never authorize a new selection.
+        self.retire_card_question(question)
+        labels = "; ".join(
+            f"{i + 1}: {d.DISH[did]['name']} from {d.REST[d.DISH[did]['restaurant_id']]['name']}"
+            f" (₹{d.DISH[did]['price']} each)"
+            for i, did in enumerate(proof.options)
+        )
+        return result(f"Which option should I add {quantity} of? {labels}. Say its exact name or option number.", "clarify")
+
+    async def answer_card_question(self, question):
+        admission = self.admission
+        did = pending_card_answer(self.text, question.proof.options, d.DISH, d.REST)
+        valid = (
+            did is not None and admission is not None and admission.selection is None
+            and question.actor == admission.owner and question.cart == admission.cart
+            and question.view_scope_hash == admission.key
+            and question.generation == admission.generation
+            and question.issue_revision == admission.revision - 1
+            and question.revision == admission.cart_revision
+            and question.expires_at > d.now()
+            and (question.proof.personalization_epoch is None
+                 or self.personalization_current(question.proof.personalization_epoch))
+        )
+        self.discard_question()
+        if not valid or not await self.current_question_cart(question):
+            return result("That choice is no longer active. Ask for fresh options or state the full action.", "clarify")
+        self.card_choice_source = question
+        self.current_choice_ref = ChoiceReference(
+            dish_id=did, quantity=question.quantity, visible_only=True,
+        )
+        return {"phase": "choice"}
 
     def init_pending(self):
         self.question = load_pending(
@@ -448,6 +536,7 @@ class Turn:
     async def route(self, state):
         s = self.s
         clear_request = self.mem.pop("clear_request", None)
+        recent_swap = self.mem.pop("recent_swap", None)
         full = os.getenv("GENIE_CONVERSATION_MODE") == "full"
         self.mem.pop("limit_question", None)
         # Never feed OFF-only literal questions into the active/model bridge.
@@ -459,6 +548,7 @@ class Turn:
         self.quantity_followup = None
         self.quantity_line_id = None
         self.current_choice_ref = None
+        self.card_choice_source = None
         self.bare_choice_revision = None
         choice_error = None
         self.prior_visible = None
@@ -505,7 +595,7 @@ class Turn:
                 return problem
             return {"phase": "approval"}
         if s in CART_READ:
-            if isinstance(self.question, (CheckoutFirst, CheckoutSecond, BudgetQuestion)):
+            if isinstance(self.question, (CheckoutFirst, CheckoutSecond, BudgetQuestion, CardChoiceQuestion)):
                 self.discard_question()
             cart = await self.tool("view_cart", **self.scope)
             if not cart["ok"]:
@@ -529,12 +619,15 @@ class Turn:
             if isinstance(self.question, (CheckoutFirst, CheckoutSecond, BudgetQuestion)):
                 self.discard_question()
                 social += " Your previous confirmation expired; please review your cart again."
+            if isinstance(self.question, CardChoiceQuestion):
+                self.discard_question()
             self.social_turn = True
             return result(social, "clarify")
         # Explicitly new actions abandon questions. Ambiguous answers to a
         # line-selection question remain questions, never bare-ID additions.
-        line_question = self.question if isinstance(self.question, (QuantityQuestion, SwapQuestion)) else None
-        if not line_question and self.question:
+        line_question = self.question if isinstance(self.question, (QuantityQuestion, SwapQuestion, ReplacementQuestion)) else None
+        card_question = self.question if isinstance(self.question, CardChoiceQuestion) else None
+        if not line_question and not card_question and self.question:
             self.discard_question()
         correction = correction_target(self.text)
         if s == "clear unverified restriction" or correction:
@@ -591,6 +684,67 @@ class Turn:
             self.discard_question()
             self.retire_options()
             return await self.order_request(order_request, order_focus)
+        swap = named_swap(self.text)
+        if swap and not comparative_swap(swap):
+            if swap.continuation:
+                if isinstance(line_question, ReplacementQuestion) and line_question.stage == "dish":
+                    return await self.answer_replacement(line_question, swap.replacement)
+                self.discard_question()
+                self.retire_options()
+                return result("Which exact cart item should I replace? Say ‘swap [item] for [replacement]’.", "clarify")
+            self.discard_question()
+            return await self.start_named_swap(swap)
+        if swap_shaped(self.text) and not comparative_swap(swap):
+            self.discard_question()
+            self.retire_options()
+            return result("Please give one exact cart item and replacement. I haven’t changed your cart.", "clarify")
+        if card_question:
+            # One immediate answer only. A clearly fresh explicit action or
+            # browse may replace the question, but never reuse its quantity.
+            fresh = bool(re.fullmatch(
+                r"(?:(?:please|actually|now)\s+)*(?:add|shared)\s+(?:(?:[1-9]\d?|100)\s+)?d\d{4}(?: please)?", s,
+            )) or bool(re.match(
+                r"^(?:(?:please|actually|now)\s+)*(?:show|find|search|browse|suggest|recommend|list|set order limit|remember|forget|disable memory)\b", s,
+            )) or preference_command(self.text)
+            if comparative_swap(swap) or (fresh and not (self.current_choice_ref and self.current_choice_ref.visible_only)):
+                self.discard_question()
+                card_question = None
+            else:
+                return await self.answer_card_question(card_question)
+        if isinstance(line_question, ReplacementQuestion):
+            # A complete new action may retire the question; an answer must
+            # never drop into ordinary Add/search selection.
+            new_task = re.match(
+                r"^(?:(?:please|actually|now)\s+)*(?:add|show|find|search|suggest|"
+                r"list|browse|recommend|do you have|is there|what about|"
+                r"review|preview|checkout|place order|track|cancel|remember|forget)\b", s,
+            )
+            # A pronoun-only remove/increase/decrease could refer to a proposed
+            # replacement, not the existing cart item. Only a whole literal
+            # budget command or explicitly named line edit starts a new task.
+            from .conversation_runtime import literal_budget_route
+            budget_command, _, _, _ = literal_budget_route(self.text)
+            try:
+                qty_edit = runtime_quantity_operation(self.text)
+            except ValueError:
+                qty_edit = None
+            line_edit = natural_line_edit(self.text)
+            edit_target = qty_edit.target if qty_edit else (
+                line_edit.target if line_edit and line_edit.mode == "remove" else ""
+            )
+            named_edit = bool(edit_target and exact_dish_ids(edit_target, d.DISH))
+            if comparative_swap(swap) or new_task or budget_command or named_edit or preference_command(self.text):
+                self.discard_question()
+                line_question = None
+            else:
+                return await self.answer_replacement(line_question, self.text)
+        if not line_question and recent_swap and not swap:
+            acknowledged = await self.acknowledge_recent_swap(recent_swap)
+            if acknowledged:
+                return acknowledged
+        if not line_question and self.retired_replacement_answer():
+            self.retire_options()
+            return result("That earlier choice is no longer current. Ask for fresh options or a new swap, or explicitly say add for a new item.", "clarify")
         if line_question:
             selected = matching_line(line_question, s)
             if selected:
@@ -844,7 +998,11 @@ class Turn:
                 and re.fullmatch(r"(?:(?:please|actually|now)\s+)*d\d{4}(?: please)?", s)
                 and choice.dish_id not in (self.mem.get("result_set") or {}).get("options", [])
             ):
-                if self.mem.get("require_explicit_dish") or choice.dish_id in self.mem.get("retired_dish_ids", []):
+                if (
+                    self.mem.get("require_explicit_dish")
+                    or choice.dish_id in self.mem.get("retired_dish_ids", [])
+                    or replay.retired_contextual_dish(self.user.id, self.admission.cart, [choice.dish_id])
+                ):
                     return result("That earlier choice is no longer active. State the full edit, or say add plus the exact dish code.", "clarify")
                 # A bare code for an existing line can be a response to an
                 # old/other-view line-target question. Do not interpret it as
@@ -1043,6 +1201,222 @@ class Turn:
         self.mem.pop("browse_context", None)
         return result("Your cart is empty. I kept your order restrictions.", "cart", cart=cart)
 
+    def retired_replacement_answer(self):
+        retired = replay.retired_ids(self.mem.get("retired_swap_ids")) + replay.retired_ids(
+            self.mem.get("retired_card_choice_ids")
+        )
+        # Reuse the exact answer grammar, including conversational wish/order
+        # prefixes. Explicit 'add' and fresh search do not normalize to a SKU.
+        phrase = replacement_answer(self.text)
+        if not phrase:
+            return False
+        phrase, venue, valid = split_venue(phrase, d.REST)
+        if not valid:
+            return False
+        matches = exact_dish_ids(phrase, d.DISH)
+        if venue:
+            matches = {did for did in matches if d.DISH[did]["restaurant_id"] == venue}
+        if not matches or self.fresh_visible_replacement_choice(matches):
+            return False
+        if set(retired).intersection(matches):
+            return True
+        return replay.retired_contextual_dish(self.user.id, self.admission.cart, matches)
+
+    def fresh_visible_replacement_choice(self, matches):
+        # A new, actually shown current card may legitimately be selected
+        # again. This is only a denial exemption, never write authority: the
+        # existing choice path still verifies scope, cart policy and selection.
+        choice = self.current_choice_ref
+        shown = self.mem.get("result_set")
+        if not isinstance(shown, dict) or not choice or choice.ambiguous:
+            return False
+        options = shown.get("options")
+        if (not isinstance(options, list) or not 1 <= len(options) <= 3
+                or not all(isinstance(did, str) for did in options) or len(set(options)) != len(options)):
+            return False
+        did = choice.dish_id
+        if not did or did not in matches or did not in options:
+            return False
+        admitted = self.admission
+        expires = shown.get("expires")
+        return bool(
+            admitted and admitted.owner == self.user.id and admitted.cart == (self.cart_id or self.user.id)
+            and isinstance(shown.get("id"), str) and shown["id"]
+            and shown.get("generation") == admitted.generation
+            and shown.get("origin_revision") == admitted.revision - 1
+            and shown.get("cart_revision") == admitted.cart_revision
+            and type(expires) in (int, float) and expires > d.now()
+            and (not admitted.selection or admitted.selection.get("result_set_id") == shown["id"])
+        )
+
+    def mark_replacement_denials(self, question):
+        # Denial-only tombstone, not a selection token: explicit Add still
+        # requires its own admitted action. Retain candidate codes even if the
+        # view is replaced before the next answer.
+        retired = [line.dish_id for line in question.lines] + list(question.candidates)
+        previous = replay.retired_ids(self.mem.get("retired_swap_ids"))
+        self.mem["retired_swap_ids"] = list(dict.fromkeys(previous + retired))[-100:]
+        self.retire_dishes(retired)
+
+    def save_replacement_question(self, question):
+        self.mark_replacement_denials(question)
+        self.save_question(question)
+
+    async def start_named_swap(self, request):
+        # A named replacement is not a browse and cannot publish Add cards.
+        if clarification := self.restriction_clarification():
+            self.retire_options()
+            return clarification
+        shown = self.mem.get("result_set") or {}
+        ambiguous_reference = bool(shown.get("options") and not request.target and not request.cart_explicit)
+        self.retire_options()
+        self.mem.pop("browse_context", None)
+        cart = await self.tool("view_cart", **self.scope)
+        if not cart["ok"] or cart["closed"]:
+            return result(cart.get("message") or "The cart is unavailable.", "blocked")
+        owned = [item for item in cart["items"] if item["mine"]]
+        if request.target:
+            phrase, venue, valid = split_venue(request.target, d.REST)
+            ids = exact_dish_ids(phrase, d.DISH) if valid else set()
+            owned = [item for item in owned if item["dish_id"] in ids and (
+                not venue or d.DISH[item["dish_id"]]["restaurant_id"] == venue
+            )]
+        if not owned:
+            return result("Which exact item of your own cart should I replace?", "clarify")
+        if len(owned) > 100:
+            return result("Please name one exact cart item and its replacement.", "clarify")
+        if len(owned) != 1 or ambiguous_reference:
+            question = ReplacementQuestion(
+                **scope_fields(self.user, cart), stage="line", lines=line_options(owned),
+                replacement=request.replacement,
+            )
+            self.save_replacement_question(question)
+            labels = "; ".join(f"{it['name']} ({it['dish_id']})" for it in owned)
+            return result(f"Which cart item should I replace? {labels}. Your basket is unchanged.", "clarify")
+        return await self.named_replacement(cart, owned[0], request.replacement)
+
+    async def answer_replacement(self, question, answer):
+        # The question is actor/cart/view scoped by admission; any intervening
+        # cart change, reset, expiry or stale line defeats the continuation.
+        self.retire_options()
+        if clarification := self.restriction_clarification():
+            self.discard_question()
+            return clarification
+        cart = await self.current_question_cart(question)
+        if not cart:
+            return result("The cart changed. Review it and ask for a new replacement.", "clarify")
+        scoped = [item for item in cart["items"] if item["mine"] and any(
+            option.line_id == item["line_id"] and option.dish_id == item["dish_id"]
+            for option in question.lines
+        )]
+        answer = replacement_answer(answer)
+        if not answer:
+            return result("Please specify one exact replacement or decline. I haven't changed your cart.", "clarify")
+        if question.stage == "line":
+            selected = matching_line(question, answer)
+            line = next((item for item in scoped if selected and item["line_id"] == selected.line_id), None)
+            if not line:
+                return result("Which exact cart item should I replace? Name it or its code.", "clarify")
+            replacement = question.replacement
+            self.discard_question()
+            return await self.named_replacement(cart, line, replacement)
+        if len(scoped) != 1:
+            self.discard_question()
+            return result("The cart item changed. Ask for a new replacement.", "clarify")
+        # The answer selects only a candidate that was actually presented in
+        # this scoped question. It cannot turn into a new Add.
+        phrase, venue, valid = split_venue(answer.casefold().strip(" .!?"), d.REST)
+        choices = exact_dish_ids(phrase, d.DISH).intersection(question.candidates)
+        if venue:
+            choices = {did for did in choices if d.DISH[did]["restaurant_id"] == venue}
+        if not valid or len(choices) != 1:
+            return result("Which exact replacement should I use? Reply ‘replace with’ and its displayed code.", "clarify")
+        did = next(iter(choices))
+        self.discard_question()
+        return await self.named_replacement(cart, scoped[0], did, allowed={did})
+
+    async def named_replacement(self, cart, line, phrase, *, allowed=None):
+        # Read the current authoritative menu, not an untrusted description,
+        # historical recommendation or re-ranked item from another venue.
+        phrase, venue, valid = split_venue(phrase, d.REST)
+        old = d.DISH.get(line["dish_id"])
+        if not old or not valid:
+            return result("Please name an exact replacement at the current restaurant.", "clarify")
+        restaurant = old["restaurant_id"]
+        if venue and venue != restaurant:
+            return result("A replacement must be from the same restaurant. Your cart is unchanged.", "clarify")
+        matches = exact_dish_ids(phrase, d.DISH)
+        if allowed is not None:
+            matches.intersection_update(allowed)
+        matches = {did for did in matches if d.DISH[did]["restaurant_id"] == restaurant and did != line["dish_id"]}
+        if not matches:
+            return result("No matching different replacement at your current restaurant. Your cart is unchanged.", "no_match")
+        menu = await self.tool(
+            "get_menu", restaurant_id=restaurant, cart_id=cart["cart_id"],
+            expected_revision=cart["revision"], quantity=line["quantity"], shared=line["shared"],
+        )
+        if not menu["ok"] or not menu.get("restaurant", {}).get("is_open"):
+            return result(menu.get("message") or "This restaurant is closed. Your cart is unchanged.", "blocked")
+        choices = []
+        for dish in menu["dishes"]:
+            did = dish.get("id") or dish.get("dish_id")
+            if did not in matches:
+                continue
+            total = cart["total"] - line["subtotal"] + dish["price"] * line["quantity"]
+            if total > cart["budget"] or (cart.get("order_limit") is not None and total > cart["order_limit"]):
+                continue
+            choices.append((did, dish["name"], dish["price"]))
+        choices.sort()
+        if not choices:
+            return result("No eligible replacement fits the current cart restrictions and total. Your cart is unchanged.", "no_match")
+        if len(choices) > 1:
+            question = ReplacementQuestion(
+                **scope_fields(self.user, cart), stage="dish", lines=line_options([line]),
+                replacement=phrase, candidates=[did for did, _, _ in choices],
+            )
+            self.save_replacement_question(question)
+            labels = "; ".join(f"{name} ({did}, ₹{price} each)" for did, name, price in choices)
+            return result(f"Which replacement? {labels}. Reply ‘replace with’ and the exact code. I won’t add an extra item.", "clarify")
+        did, _, _ = choices[0]
+        self.mem["host"] = cart["host"]
+        outcome = await self.edit({
+            **self.scope, "operation": "swap", "line_id": line["line_id"], "dish_id": did,
+            "quantity": line["quantity"], "shared": line["shared"], "expected_revision": cart["revision"],
+        })
+        result_cart = outcome.get("result", {}).get("cart") or {}
+        if any(item["mine"] and item["line_id"] == line["line_id"] and item["dish_id"] == did
+               and item["quantity"] == line["quantity"] for item in result_cart.get("items", [])):
+            self.mem["recent_swap"] = {
+                "actor": self.user.id, "cart": cart["cart_id"], "revision": result_cart["revision"],
+                "line_id": line["line_id"], "dish_id": did, "quantity": line["quantity"],
+            }
+        return outcome
+
+    async def acknowledge_recent_swap(self, recent):
+        # This last-turn marker can only explain a completed replacement; it
+        # never grants a write or allows a bare variant to become another Add.
+        if not isinstance(recent, dict) or recent.get("actor") != self.user.id:
+            return None
+        old = d.DISH.get(recent.get("dish_id"))
+        literal = exact_dish_ids(self.text, d.DISH)
+        if not old or not any(
+            surface(d.DISH[did]["name"].split("(")[0]) == surface(old["name"].split("(")[0])
+            for did in literal
+        ):
+            return None
+        self.retire_options()
+        cart = await self.tool("view_cart", **self.scope)
+        if not cart["ok"] or (cart["cart_id"], cart["revision"]) != (recent.get("cart"), recent.get("revision")):
+            return result("The cart changed. Ask for a new replacement.", "clarify")
+        line = next((item for item in cart["items"] if item["mine"] and item["line_id"] == recent.get("line_id")
+                     and item["dish_id"] == recent.get("dish_id") and item["quantity"] == recent.get("quantity")), None)
+        if not line:
+            return result("The cart item changed. Ask for a new replacement.", "clarify")
+        self.mem["recent_swap"] = recent
+        if line["dish_id"] in literal:
+            return result(f"Already replaced: {line['quantity']} × {line['name']}. I haven't added another item.", "cart", cart=cart)
+        return result("Want to change the replacement again? Say ‘swap it for’ the exact dish.", "clarify")
+
     async def order_request(self, request, focus):
         if request.operation == "decline":
             self.mem.pop("order_status_context", None)
@@ -1099,6 +1473,11 @@ class Turn:
         if not question:
             self.retire_options()
             return result("What would you like me to confirm? Let’s review the cart first.", "clarify")
+        if isinstance(question, ReplacementQuestion):
+            return result("Please specify the exact item or replacement code; yes alone does not replace anything.", "clarify")
+        if isinstance(question, CardChoiceQuestion):
+            self.discard_question()
+            return result("I need an exact option, not a confirmation. Ask for fresh options first.", "clarify")
         if isinstance(question, (QuantityQuestion, SwapQuestion)):
             return result("Which cart item should I change? Use its exact name or code.", "clarify")
         if isinstance(question, ReadOffer):
@@ -1249,6 +1628,8 @@ class Turn:
                 "budget",
             )
         if data["code"] == "BUDGET":
+            if operation == "swap":
+                return result("That replacement exceeds your current budget. Your cart is unchanged.", "blocked")
             task = BrowseFrame.load(self.mem.get("browse_context"))
             if self.personalization_epoch is not None and task and task.history_mode:
                 return result("That historical choice no longer fits the current cart budget. Your basket is unchanged.", "blocked")
@@ -1283,8 +1664,14 @@ class Turn:
         if choice is None or choice.ambiguous:
             return result("Which exact displayed dish would you like? Name its variant, restaurant or option number.", "clarify")
         selected = self.admission.selection
-        shown = self.mem.get("result_set") or {}
+        question = self.card_choice_source
+        shown = question.proof.model_dump(mode="json") if question else (self.mem.get("result_set") or {})
         options = shown.get("options", [])
+        if (
+            choice.requires_unique and choice.visible_only and choice.quantity is not None
+            and not choice.shared and not choice.read_only and len(options) > 1 and question is None
+        ):
+            return await self.ask_card_choice(shown, choice.quantity)
         if choice.dish_id:
             did = choice.dish_id
             if did not in d.DISH:
@@ -1303,7 +1690,7 @@ class Turn:
             return result("I don't have a current displayed option for that reference. Ask for fresh suggestions.", "clarify")
         if from_result and (
             shown.get("generation") != self.admission.generation
-            or shown.get("origin_revision") != self.admission.revision - 1
+            or shown.get("origin_revision") != self.admission.revision - (2 if question else 1)
             or shown.get("expires", 0) <= d.now()
             or did not in options
         ):

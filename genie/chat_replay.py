@@ -21,8 +21,10 @@ from .catalog import catalogue
 from .history_epoch import CAPABILITY_EPOCH, memory_epoch, memory_epoch_matches
 from .pending import (
     BudgetQuestion,
+    CardChoiceQuestion,
     CheckoutFirst,
     CheckoutSecond,
+    ReplacementQuestion,
     budget_capability_current,
     checkout_capability_current,
     load_pending,
@@ -150,6 +152,44 @@ def retained_capability(db, record, cart, memory, reply):
     return None
 
 
+def retired_ids(raw):
+    if not isinstance(raw, list):
+        return []
+    return list(dict.fromkeys(
+        value for value in raw[-100:]
+        if isinstance(value, str) and re.fullmatch(r"D\d{4}", value)
+    ))
+
+
+def retired_contextual_dish(actor, cart, dish_ids):
+    """A same-actor/cart denial-only check for unresolved contextual choices.
+
+    Never read another actor's views, resurrect an option, return its identity,
+    or grant authority. Fresh explicit Add and validated current questions use
+    their own routes. A very large history fails closed for bare context only.
+    """
+    identities = set(retired_ids(list(dish_ids)))
+    if not identities:
+        return False
+    with d.transaction(False) as db:
+        tombstones = list(db.execute(select(
+            d.Chat.state["retired_card_choice_ids"],
+            d.Chat.state["retired_swap_ids"],
+        ).where(
+            d.Chat.owner == actor,
+            select(d.ChatRequest.id).where(
+                d.ChatRequest.owner == actor, d.ChatRequest.cart == cart,
+                d.ChatRequest.chat_scope == d.Chat.id,
+            ).exists(),
+        ).limit(101)))
+    if len(tombstones) > 100:
+        return True
+    return any(
+        identities.intersection(retired_ids(card_ids) + retired_ids(swap_ids))
+        for card_ids, swap_ids in tombstones
+    )
+
+
 def abandon(db, chat, cart):
     # Reset, lease expiry and failed completion are housekeeping for the
     # exact durable chat scope. Its already-locked cart grants no authority
@@ -175,7 +215,22 @@ def abandon(db, chat, cart):
     chat.busy = 0
     # The uncommitted graph may have consumed pending approvals or changed
     # the cart. Discard old transient authority; durable cart policy survives.
+    # These are denial-only bounded identifiers, not revived result or write
+    # authority. Keep both question types' tombstones across a view reset.
+    retired_cards = retired_ids(chat.state.get("retired_card_choice_ids"))
+    retired_swaps = retired_ids(chat.state.get("retired_swap_ids"))
+    pending = load_pending(chat.state.get("pending"), chat.owner, cart.id)
+    if isinstance(pending, CardChoiceQuestion) and pending.view_scope_hash == chat.id:
+        retired_cards = list(dict.fromkeys(retired_cards + list(pending.proof.options)))[-100:]
+    if isinstance(pending, ReplacementQuestion):
+        retired_swaps = list(dict.fromkeys(retired_swaps + pending.candidates + [line.dish_id for line in pending.lines]))[-100:]
     chat.state = {}
+    if retired_cards:
+        chat.state["retired_card_choice_ids"] = retired_cards
+    if retired_swaps:
+        chat.state["retired_swap_ids"] = retired_swaps
+    if retired_cards or retired_swaps:
+        chat.state["retired_dish_ids"] = list(dict.fromkeys(retired_cards + retired_swaps))[-100:]
     discard_visible_reply(db, chat)
     chat.reply = {}
 

@@ -4,6 +4,7 @@ Browse acceptance, cart-line clarification, extra-budget approval and checkout
 confirmation are distinct capabilities. Persisted legacy dictionaries never
 confer authority. Revocation is limited to a chat's exact server-issued token.
 """
+import re
 from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
@@ -129,6 +130,48 @@ class QuantityQuestion(PendingBase):
     quantity: int = Field(ge=1, le=100)
 
 
+class CardChoiceProof(Strict):
+    """Exact current server result at issuance; never a new display token."""
+    id: str = Field(min_length=1, max_length=128)
+    options: tuple[Annotated[str, Field(pattern=r"^D\d{4}$")], ...] = Field(min_length=2, max_length=3)
+    generation: int = Field(ge=0)
+    origin_revision: int = Field(ge=0)
+    cart_revision: int = Field(ge=0)
+    quantity: int = Field(ge=1, le=100, strict=True)
+    spend: int | None = Field(default=None, ge=0)
+    frame: BrowseTask
+    expires: float
+    personalization_epoch: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _valid_proof(self):
+        if len(set(self.options)) != len(self.options):
+            raise ValueError("Card IDs must be distinct.")
+        if self.frame.quantity != self.quantity or self.frame.spend != self.spend:
+            raise ValueError("Card filter/count proof does not match.")
+        return self
+
+
+class CardChoiceQuestion(PendingBase):
+    kind: Literal["card_choice"] = "card_choice"
+    view_scope_hash: str = Field(min_length=1, max_length=128)
+    generation: int = Field(ge=0)
+    issue_revision: int = Field(ge=0)
+    quantity: int = Field(ge=1, le=100, strict=True)
+    proof: CardChoiceProof
+
+    @model_validator(mode="after")
+    def _bound_origin(self):
+        if (
+            self.generation != self.proof.generation
+            or self.revision != self.proof.cart_revision
+            or self.issue_revision != self.proof.origin_revision + 1
+            or self.expires_at > self.proof.expires
+        ):
+            raise ValueError("Choice question must retain only its current result proof.")
+        return self
+
+
 class SwapQuestion(PendingBase):
     kind: Literal["swap_line"] = "swap_line"
     lines: list[LineOption] = Field(min_length=2, max_length=100)
@@ -136,8 +179,17 @@ class SwapQuestion(PendingBase):
     intent: Intent
 
 
+class ReplacementQuestion(PendingBase):
+    """A line or replacement choice, never a checkout or Add capability."""
+    kind: Literal["swap_replacement"] = "swap_replacement"
+    stage: Literal["line", "dish"]
+    lines: list[LineOption] = Field(min_length=1, max_length=100)
+    replacement: str = Field(min_length=1, max_length=160)
+    candidates: list[str] = Field(default_factory=list, max_length=100)
+
+
 PendingQuestion = Annotated[
-    BudgetQuestion | CheckoutFirst | CheckoutSecond | ReadOffer | QuantityQuestion | SwapQuestion,
+    BudgetQuestion | CheckoutFirst | CheckoutSecond | ReadOffer | QuantityQuestion | CardChoiceQuestion | SwapQuestion | ReplacementQuestion,
     Field(discriminator="kind"),
 ]
 _adapter = TypeAdapter(PendingQuestion)
@@ -155,6 +207,13 @@ def load_pending(raw, actor, cart):
     if isinstance(question, BudgetQuestion) and (
         (question.args.cart_id or actor) != cart
         or question.args.expected_revision != question.revision
+    ):
+        return None
+    if isinstance(question, ReplacementQuestion) and (
+        (question.stage == "line" and question.candidates)
+        or (question.stage == "dish" and (len(question.lines) != 1 or len(question.candidates) < 2))
+        or len(set(question.candidates)) != len(question.candidates)
+        or any(not re.fullmatch(r"D\d{4}", did) for did in question.candidates)
     ):
         return None
     if isinstance(question, ReadOffer) and question.purpose == "additional" and (
