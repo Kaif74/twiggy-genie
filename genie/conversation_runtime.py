@@ -11,7 +11,7 @@ from .intent import model_config, request_tool
 from .state_resolver import resolve_state
 from .turn_actions import plan_write
 from .turn_compiler import compile_plan
-from .turn_context import build_turn_context, literal_budget_claims
+from .turn_context import build_turn_context, is_budget_command, literal_budget_claims
 from .turn_interpreter import decode_tool_object, interpret_turn, make_failure
 from .turn_reads import prepare_read_turn
 from .turn_types import InterpretationFailure, ProposedTurnV1
@@ -27,12 +27,6 @@ _EDIT = re.compile(
     r"(?:(?:isko|ise) [1-9] kar ?do|make it (?:[1-9]|one|two|three|four)|one more|"
     r"iski quantity (?:ek|do|teen|[1-9]) kar (?:do|dena)|ek aur daa?l do)"
 )
-_BUDGET = re.compile(
-    r"(?:please )?(?:change|set|update)(?: my| the)? "
-    r"(?:budget(?: limit)?|(?:order|cart) (?:limit|budget|cap))"
-    r"(?: for this order)?(?: to ₹?[1-9]\d{0,4})?"
-)
-_ANSWER = re.compile(r"(?:for )?this order(?: only)?|₹?[1-9]\d{0,4}")
 _NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "ek": 1, "do": 2, "teen": 3}
 
 
@@ -57,8 +51,10 @@ def eligible(text, memory):
             return None
         if _EDIT.fullmatch(s):
             return "quantity"
-        if _BUDGET.fullmatch(s) or (
-            memory.get("limit_question") and _ANSWER.fullmatch(s)
+        scope, change, amount = literal_budget_claims(text)
+        if (
+            (is_budget_command(text) and change is not None)
+            or (memory.get("limit_question") and (scope is not None or amount is not None))
         ):
             return "limit"
     return None
@@ -105,7 +101,7 @@ class Interpretation(BaseModel):
         "browse", "refine", "set_total", "increment", "budget_change", "unsupported"
     ]
     subject: str = Field(max_length=40)
-    value: int = Field(ge=0, le=99999)
+    value: int = Field(ge=0, le=1_000_000)
 
     def propose(self, request):
         """Bind the decoded fields to literal user evidence and server-owned aliases."""
@@ -147,13 +143,12 @@ class Interpretation(BaseModel):
                     "value": {"maximum": self.value, "maximum_inclusive": False},
                     "evidence": ev("money", price[0]),
                 }
-        elif (
-            op == "budget_change"
-            and not self.subject
-            and (_BUDGET.fullmatch(s) or _ANSWER.fullmatch(s))
-        ):
+        elif op == "budget_change" and not self.subject:
             scope, change, amount = literal_budget_claims(text)
-            if self.value != (amount or 0):
+            if (
+                all(value is None for value in (scope, change, amount))
+                or self.value != (amount if amount is not None else 0)
+            ):
                 raise ValueError
             a = {
                 "kind": op,
@@ -161,10 +156,15 @@ class Interpretation(BaseModel):
                 "change": change or "unspecified",
                 "action_evidence": ev(),
             }
-            if amount:
+            if amount is not None:
+                # The complete literal grammar has exactly one amount.
+                # Keep its original digits/comma formatting as evidence.
+                token = re.search(r"\d[\d,]*(?:\.0+)?", text)
+                if token is None:
+                    raise ValueError
                 a.update(
                     amount={"value": amount, "currency": "INR"},
-                    amount_evidence=ev("money", str(amount)),
+                    amount_evidence=ev("money", token[0]),
                 )
         elif (
             op in ("set_total", "increment") and _EDIT.fullmatch(s) and not self.subject
@@ -246,8 +246,9 @@ async def propose(text, usage, user_id, kind):
         "limit": (
             ["budget_change"],
             (
-                "Budget clarification. Empty subject. Budget commands, 'for this order' and bare rupee amounts "
-                "are budget_change. Value is stated rupees or 0 if absent."
+                "Budget clarification. Empty subject. Literal budget commands and scope/amount answers are budget_change. "
+                "Value is the stated rupee amount, including an increase/decrease amount, or 0 if absent. "
+                "Do not translate a relative delta into a new total."
             ),
         ),
     }[kind]
@@ -259,7 +260,7 @@ async def propose(text, usage, user_id, kind):
             {
                 "role": "system",
                 "content": (
-                    "Call interpret_turn exactly once. Classify only the current English or Hinglish utterance. "
+                    "Call interpret_turn exactly once. Classify only the current English, Hindi or Hinglish utterance. "
                     + instruction
                     + " Never authorize an order. Otherwise unsupported."
                 ),

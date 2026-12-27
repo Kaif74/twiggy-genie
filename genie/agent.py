@@ -80,6 +80,7 @@ from .pending import (
     scope_fields,
 )
 from .policy import group_browse_scope
+from .turn_context import MAX_MONEY, is_budget_command, literal_budget_claims
 
 log = logging.getLogger(__name__)
 weather_cache = {}
@@ -629,26 +630,68 @@ class Turn:
                 self.retire_options()
                 self.clear_history_context()
             return answer
-        if not self.active and (m := re.fullmatch(
-            r"(?:set|raise|change)(?: my| the)? (?P<group>group )?"
-            r"(?:limit|budget)(?: to)? ₹?(?P<limit>\d{1,6})",
-            s,
-        )):
-            if m["group"]:
-                if not self.cart_id:
-                    return result(
-                        "Open a group cart before changing its limit.", "clarify"
-                    )
+        # One literal grammar distinguishes order, saved and browse scope
+        # in both legacy and provider-backed modes. Incomplete/invalid
+        # budget requests are never partially reinterpreted as cart writes.
+        budget_command = is_budget_command(self.text)
+        budget_scope, budget_change, budget_amount = literal_budget_claims(self.text)
+        if budget_scope == "saved_profile" and (budget_command or budget_change is None):
+            self.discard_question()
+            return result(
+                "To change your saved budget for future orders, use Profile. "
+                "I haven’t changed this order’s limit.",
+                "clarify",
+            )
+        if budget_command and budget_scope == "browse_filter":
+            self.discard_question()
+            return result(
+                "That is a search budget, not the order limit. Tell me which food to look for and your price range.",
+                "clarify",
+            )
+        if budget_command and budget_scope == "group_limit" and not self.cart_id:
+            self.discard_question()
+            return result("Open a group cart before changing its limit.", "clarify")
+        if budget_command and not self.active:
+            self.discard_question()
+            if budget_change is None:
+                return result(
+                    "Is this just for this order? Specify one exact rupee limit or a relative change. To change a saved budget, use Profile.",
+                    "clarify",
+                )
+            if budget_scope is None:
+                order_hint = f"set order limit to ₹{budget_amount}" if budget_amount is not None and budget_change == "set" else "set order limit to an exact amount"
+                return result(
+                    f"Is this just for this order? Say ‘{order_hint}’. "
+                    "To change a saved budget, use Profile.",
+                    "clarify",
+                )
+            if budget_amount is None:
+                return result("What is the exact rupee limit for this order? Say ‘set order limit to’ and the amount.", "clarify")
+            if budget_scope not in ("order_hard_cap", "group_limit"):
+                return result("Specify the current order or group limit.", "clarify")
+            cart = None
+            if budget_scope == "group_limit" or budget_change in ("raise_by", "lower_by"):
                 cart = await self.tool("view_cart", **self.scope)
                 if not cart["ok"]:
                     return result(cart["message"], "blocked")
-                if not cart["group"]:
+                if budget_scope == "group_limit" and not cart["group"]:
+                    return result("Open a group cart before changing its limit.", "clarify")
+            if budget_change in ("raise_by", "lower_by"):
+                current = cart["order_limit"]
+                if current is None:
                     return result(
-                        "Open a group cart before changing its limit.", "clarify"
+                        "This order has no separate limit yet. Specify the exact order limit instead of a relative change.",
+                        "clarify",
                     )
-            limit = int(m["limit"])
+                limit = current + budget_amount if budget_change == "raise_by" else current - budget_amount
+            else:
+                limit = budget_amount
+            if not 0 <= limit <= MAX_MONEY:
+                return result("Please specify an order limit from ₹0 to ₹1,000,000.", "clarify")
+            revision = cart["revision"] if cart is not None else getattr(self.admission, "cart_revision", None)
             res = await self.tool(
-                "add_to_cart", operation="limit", new_limit=limit, **self.scope
+                "add_to_cart", operation="limit", new_limit=limit,
+                expected_revision=revision, **self.scope
             )
             if res["ok"]:
                 self.mem.setdefault("rules", {})["max_total"] = limit
@@ -659,6 +702,14 @@ class Turn:
                     cart=res,
                 )
             return result(res["message"], "blocked")
+        if (
+            not self.active and not budget_command and budget_scope == "order_hard_cap"
+            and budget_change is None and budget_amount is None
+        ):
+            # A legacy scope-only answer carries no admitted amount/verb.
+            # Ask for the complete command instead of falling into dish search.
+            self.discard_question()
+            return result("Please specify the exact current order limit, for example ‘set order limit to ₹500’.", "clarify")
         if self.active and self.active["kind"] in ("quantity", "limit"):
             self.discard_question()
             decision = await self.interpret_candidate()

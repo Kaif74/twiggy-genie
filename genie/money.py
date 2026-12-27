@@ -337,6 +337,9 @@ def normalize_money_text(text):
         ("और", "aur"),
     ):
         text = text.replace(old, new)
+    # Romanized rupee units immediately after a numeric operand. Never
+    # rewrite a similarly named restaurant or free-standing topic.
+    text = re.sub(r"(?<=\d)\s*(?:rupaye|rupay|rupaiye|rupaya)(?!\w)", " rupees", text)
     return text
 
 

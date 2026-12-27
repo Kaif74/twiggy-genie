@@ -1093,15 +1093,76 @@ _BUDGET_SCOPE = (
     r"group (?:limit|cap|budget)|saved(?: profile)? budget|profile budget|"
     r"default budget|browse (?:budget|limit|filter)|search (?:budget|limit|filter)|budget limit|limit|cap|budget"
 )
-_BUDGET_NUMBER = r"(?:(?:₹|rs\.?|inr)\s*)?\d[\d,]*(?:\.0+)?(?:\s+(?:rupees?|rs\.?|inr))?"
-_BUDGET_COMMAND = re.compile(
-    r"(?:(?:please|actually|now)\s+)*(?:can you\s+|could you\s+)?"
+_BUDGET_NUMBER = r"(?:(?:₹|rs\.?|inr)\s*)?\d[\d,]*(?:\.0+)?(?:\s+(?:rupees?|rs\.?|inr|rupaye|rupay|rupaiye|rupaya|रुपये|रुपए|रुपया))?"
+_BUDGET_COMMAND_PREFIX = (
+    r"(?:(?:please|actually|now)\s+)*(?:(?:can|could|would) you\s+)?"
+    r"(?:(?:please|actually|now)\s+)*"
     r"(?P<verb>set|change|update|adjust|raise|increase|lower|decrease|reduce)\s+"
+)
+_BUDGET_COMMAND = re.compile(
+    _BUDGET_COMMAND_PREFIX +
     r"(?:(?:my|the|this)\s+)?(?P<scope>" + _BUDGET_SCOPE + r")"
     r"(?P<order>\s+for this order)?"
     r"(?:\s+(?:(?P<relation>to|by)\s+)?(?P<amount>" + _BUDGET_NUMBER + r"))?"
     r"(?: please)?[?]?"
 )
+# Only a complete explicit current-order instruction is authoritative.
+# These aliases are separate surface grammars for the same typed scope.
+_ROMAN_ORDER_BUDGET = re.compile(
+    r"(?:please\s+)?(?:is|iss)\s+(?:(?:poore|pure)\s+)?(?:order|cart)\s+"
+    r"(?:ka|ki)\s+(?:budget(?: limit)?|limit|cap)\s+(?:ko\s+)?"
+    rf"(?P<amount>{_BUDGET_NUMBER})\s+(?:kar do|kar dena|kar dijiye|set kar do|rakh do|rakhna)(?: please)?"
+)
+_INDIC_ORDER_BUDGET = re.compile(
+    r"(?:इस|पूरे)\s+(?:ऑर्डर|आर्डर|कार्ट)\s+(?:का|की)\s+"
+    r"(?:बजट|सीमा|लिमिट)\s+(?:को\s+)?"
+    rf"(?P<amount>{_BUDGET_NUMBER})\s+(?:कर दो|कर देना|कर दीजिए|रख दो|रखना)"
+)
+# A command-shaped request with an invalid or compound operand is still a
+# budget request. Recognise it only to clarify; never partially execute it.
+_BUDGET_SHAPED = re.compile(
+    _BUDGET_COMMAND_PREFIX + r"(?:(?:my|the|this)\s+)?(?:" + _BUDGET_SCOPE + r")(?=\s|$)"
+)
+# A standalone declaration is also scope-ambiguous. Do not let a precise
+# number silently turn a user's saved/desired budget into a checkout cap.
+_BUDGET_STATEMENT_PREFIX = (
+    r"(?:(?:please|actually|now)\s+)*(?:(?:keep\s+)?(?:(?:my|our|the)\s+)?|i have a\s+)"
+    r"budget(?: limit)?"
+)
+_BUDGET_STATEMENT = re.compile(
+    _BUDGET_STATEMENT_PREFIX
+    + r"(?:\s+(?:is|of|at|to|should be))?\s+(?P<amount>" + _BUDGET_NUMBER + r")"
+    r"(?P<order>\s+for this order)?(?: please)?"
+)
+_BUDGET_STATEMENT_SHAPE = re.compile(
+    _BUDGET_STATEMENT_PREFIX
+    + r"\s+(?:is|of|at|to|should|under|below|over|above|within|between|[₹$-]?\d)(?=\s|\d|$)"
+)
+_ROMAN_UNSCOPED_BUDGET = re.compile(
+    r"(?:please\s+)?(?:mera|meri|hamara|hamari)\s+(?:budget(?: limit)?|limit)\s+"
+    rf"(?P<amount>{_BUDGET_NUMBER})\s+(?:kar ?do|kar dena|kar dijiye|set kar do|rakh do|rakhna|rakho)(?: please)?"
+)
+_INDIC_UNSCOPED_BUDGET = re.compile(
+    r"(?:मेरा|मेरी|हमारा|हमारी)\s+(?:बजट|सीमा|लिमिट)\s+"
+    rf"(?P<amount>{_BUDGET_NUMBER})\s+(?:कर ?दो|कर देना|कर दीजिए|रख दो|रखना|रखो)"
+)
+
+
+def _budget_text(text):
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().strip(" .!?।").split())
+
+
+def is_budget_command(text: str) -> bool:
+    normalized = _budget_text(text)
+    return bool(
+        _BUDGET_SHAPED.match(normalized)
+        or _ROMAN_ORDER_BUDGET.fullmatch(normalized)
+        or _INDIC_ORDER_BUDGET.fullmatch(normalized)
+        or _BUDGET_STATEMENT_SHAPE.match(normalized)
+        or _BUDGET_STATEMENT.fullmatch(normalized)
+        or _ROMAN_UNSCOPED_BUDGET.fullmatch(normalized)
+        or _INDIC_UNSCOPED_BUDGET.fullmatch(normalized)
+    )
 
 
 def _literal_money(text: str) -> int | None:
@@ -1132,7 +1193,18 @@ def literal_budget_claims(text: str) -> tuple[str | None, str | None, int | None
     Literal values are authoritative only inside admitted context and the
     current/validated pending decision; this parser never grants write access.
     """
-    text = " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+    text = _budget_text(text)
+    if local := _ROMAN_ORDER_BUDGET.fullmatch(text) or _INDIC_ORDER_BUDGET.fullmatch(text):
+        amount = _literal_money(local["amount"])
+        return ("order_hard_cap", "set", amount) if amount is not None else (None, None, None)
+    if statement := _BUDGET_STATEMENT.fullmatch(text):
+        amount = _literal_money(statement["amount"])
+        if amount is not None:
+            return ("order_hard_cap" if statement["order"] else None, "set", amount)
+        return None, None, None
+    if local := _ROMAN_UNSCOPED_BUDGET.fullmatch(text) or _INDIC_UNSCOPED_BUDGET.fullmatch(text):
+        amount = _literal_money(local["amount"])
+        return (None, "set", amount) if amount is not None else (None, None, None)
     match = _BUDGET_COMMAND.fullmatch(text)
     if match:
         scope = _budget_scope(match["scope"])
