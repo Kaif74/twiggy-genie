@@ -7,7 +7,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .browse import BrowseResolution, BrowseTask, resolve_browse
+from .cart_actions import Operation, runtime_quantity_operation
 from .intent import model_config, request_tool
+from .pending import PENDING_TTL, LineOption, QuantityQuestion
 from .state_resolver import resolve_state
 from .turn_actions import plan_write
 from .turn_compiler import compile_plan
@@ -303,6 +305,51 @@ async def propose(text, usage, user_id, kind):
     return await request_tool(body, usage, user_id, config, decode)
 
 
+def _quantity_line_question(context, facts, proposal, text):
+    """Hold an exact verified quantity while asking for one owned line.
+
+    A model cannot establish edit authority. Require the accepted proposal
+    AND the complete literal quantity grammar to agree before persisting a
+    non-mutating, current-cart clarification. Never make this a fallback from
+    an invalid provider response or competing visible card.
+    """
+    if (
+        context.visible_options or context.result_set is not None
+        or context.result_issue is not None or facts["is_group"] or facts["closed"]
+        or not 2 <= len(context.visible_own_lines) == len(facts["lines"]) <= 20
+        or len(proposal.acts) != 1
+    ):
+        return None
+    edit = runtime_quantity_operation(text)
+    act = proposal.acts[0]
+    if (
+        edit is None or edit.target or edit.operation not in (Operation.SET_TOTAL, Operation.INCREMENT)
+        or act.kind != edit.operation.value or act.target.kind != "single_own_line"
+    ):
+        return None
+    amount = act.count.value if act.kind == "set_total" else act.delta.value
+    if amount != edit.amount:
+        return None
+    facts_by_line = {item["line_id"]: item for item in facts["lines"]}
+    if len(facts_by_line) != len(context.visible_own_lines):
+        return None
+    for line in context.visible_own_lines:
+        row = facts_by_line.get(line.line_id)
+        if row is None or (
+            row["contributor"], row["dish_id"], row["quantity"], row["label"]
+        ) != (context.actor, line.dish_id, line.quantity, line.label):
+            return None
+    return QuantityQuestion(
+        actor=context.actor, cart=context.cart, revision=context.cart_revision,
+        expires_at=context.now + PENDING_TTL,
+        quantity=edit.amount, operation=edit.operation,
+        lines=[
+            LineOption(line_id=line.line_id, dish_id=line.dish_id, name=line.label)
+            for line in context.visible_own_lines
+        ],
+    )
+
+
 async def verified_turn(active, text, usage, user_id, kind):
     usage["conversation_path"] = "read_fallback" if kind == "read" else "edit_clarify"
     if not active.get("snapshot"):
@@ -335,6 +382,10 @@ async def verified_turn(active, text, usage, user_id, kind):
         return resolution.proposed_question
     facts = active["facts"]
     if kind == "quantity" and (len(facts["lines"]) != 1 or context.visible_options):
+        question = _quantity_line_question(context, facts, proposal, text)
+        if question is not None:
+            usage["conversation_path"] = "quantity_question"
+            return question
         return None
     plan = compile_plan(resolution, context, facts)
     decision = plan_write(plan, context, facts)
