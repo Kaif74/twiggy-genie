@@ -39,6 +39,14 @@ To empty a personal cart, send `clear my cart` and then `confirm clear` within 9
 
 The interpreter sends only the current eligible phrase to DeepSeek and shares the existing request quotas. Check `usage.conversation_path` in the final chat event for the selected path. A failed interpretation falls back to local search or stops the edit. Switch back to `reads` to disable the new edits, or `off` to disable both. The separate shadow observer does not activate these paths.
 
+The mode flag selects the opt-in typed routing path, not all provider use: `off` can still use configured meal-intent inference. The server keeps scoped browse, visible-option and pending-action context; it rechecks the current cart before a change. If a natural budget follow-up cannot resolve without a provider, use the complete literal command `set limit 900` for a current-order cap.
+
+### Checkout, order status and cancellation
+
+Review the cart, then give a current explicit confirmation such as `Yes please place it`, `haan order kar do` or `हाँ ऑर्डर कर दो`. These cannot turn a search result, stale quote, conditional request or budget offer into an order. Totals above ₹2,000 still require a separate second approval.
+
+After a simulated order, `what's the order status?` or `kitni der lagegi?` reads the exact owned receipt. The delivery estimate is the original recorded estimate, not a live remaining-time countdown. A polite cancellation question only reads the receipt and offers the exact `cancel order #<order-id>` command if eligible. Send that command separately; generic `yes` cannot cancel the order.
+
 ### Optional contextual browse replies
 
 Set `GENIE_CONTEXTUAL_REPLIES=1` only when you want a second, bounded model call for a successful, read-only discovery turn. The default is off. The intent model still extracts search criteria; after the actual catalogue lookup the response planner can select varied English, Hinglish or Hindi phrasing based on the result kind, count, dessert category and at most the previous turn’s bounded outcome/phrasing. It cannot send new tool calls, insert an invented dish, price, safety claim or approval, or change the cart. The structured result cards and all transaction, safety and clarification text remain authoritative and unchanged. This is intentionally constrained contextual phrasing, not unrestricted free-form LLM conversation or full dialogue history. No raw utterance, address, account identifiers, preferences, free-text catalogue data or credential is placed in the reply planner messages.
@@ -63,6 +71,24 @@ Both runs started all 100 cases. The live run made 66 direct `deepseek-flash` re
 The local run used $0 in model calls. The live run used 65,311 input and 4,916 output tokens. Estimated off-peak cost was **$0.0031–$0.0128** depending on cache hits. This is a range from [published Flash rates](https://api-docs.deepseek.com/quick_start/pricing/). Exact billing was unavailable. See [verification notes](docs/VERIFICATION.md) for the calculation and prior failures.
 
 Baseline cases 5, 6, 15, 20, 29 and 34 have no eligible catalogue match. They count separately from passes. For example, case 15 needs Delhi chicken biryani under INR 500. A different dish at a restaurant with biryani in its name cannot satisfy that request.
+
+### Local multi-turn acceptance
+
+A separate independent run against the [PR #71 product revision](https://github.com/Kaif74/twiggy-genie/commit/7228717769d5b33bd4aab26dbadf586569bd5ed2) and a repeat on the [PR #72 merged product revision](https://github.com/Kaif74/twiggy-genie/commit/b1dfa0ec04d4b85387cc74534c29d771c4b62cdf) used a disposable, migrated SQLite database and the pinned synthetic catalogue. Five English, Hinglish and Hindi stories were exercised in OFF, full without a provider, and full with an intercepted mock provider.
+
+| Fixed primary scenarios | Earlier baseline | Local retest |
+| --- | ---: | ---: |
+| Direct pass | 125 | 185 |
+| Guided pass (explicit cancellation follow-up) | 0 | 3 |
+| Safe quality gap | 61 | 1 |
+| Failed / blocked | 3 / 0 | 0 / 0 |
+| Total | 189 | 189 |
+
+**188/189 fulfilled** in this finite local matrix. Both recent runs recorded 205 turns, including 10/10 recovery or guided-follow-up controls and six supplemental checks (three ETA passes, three safe mixed-script discovery clarifications). The remaining primary gap was a natural budget-scope continuation with no provider; the complete literal order-limit command recovered it.
+
+Each run used 36 intercepted calls (17 meal, six typed intent, 13 reply) in the mock configuration. Per run, all nine intended simulated orders were created after explicit valid confirmation and subsequently cancelled. No unintended orders, real payments or external model requests occurred. Independent focused checkout checks passed 456/456 on the checkout revision.
+
+A separate targeted replacement retest passed 150/150 checks (50 per configuration), including 48 verified atomic replacements. One exact Kadai Paneer item at ₹272 is atomically replaced by the intended ₹409 Paneer Butter Masala variant under a ₹500 cap, rather than added for ₹681. The retest verified quantity preservation, a fresh preview, and unchanged carts for ambiguous, conditional or ineligible replacements. These local results do not prove the deployed revision, live model accuracy, speech quality, concurrency or production latency.
 
 ## Prerequisites and clean local setup
 
@@ -218,3 +244,4 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the test coverage matrix an
 - **Chat quotas** default to 1,000 attempts across the deployment per UTC day (`MODEL_DAILY_LIMIT`), 50 per account per UTC day (`MODEL_USER_DAILY_LIMIT`) and five per account per clock minute (`MODEL_USER_MINUTE_LIMIT`). Set these server environment variables to adjust the limits. Zero or invalid values disable calls for that scope. Run `alembic upgrade head` before serving requests. Limits survive restarts with a persistent shared database. Each guest account has its own allowance, so the global limit protects against repeated guest creation.
 - **Fallback** keeps local suggestions available. The UI distinguishes global and account limits, timeouts, configuration errors and provider failures. Failed outbound attempts count. Blocked requests, checkout commands that bypass inference and cached replays cost no model quota. Request counts cannot guarantee a dollar cap. `MODEL_REQUEST_BUDGET` applies only to the evaluator.
 - **No physical microphone, real speech synthesis or two-device group test:** voice checks use controlled browser mocks; group checks use separate authenticated HTTP sessions in one test process.
+- The browser provides SpeechRecognition and speechSynthesis (both request `en-IN`); mic audio may be sent to the browser speech service. Review and manually send the editable transcript. Physical-device Hindi/Hinglish accuracy, actual spoken-output quality and latency are unqualified.
