@@ -38,6 +38,7 @@ from .cart_actions import (
     ground_order,
     ground_replacement,
     line_matches_target,
+    literal_add_clause,
     natural_line_edit,
     negated_removal,
     negative_action,
@@ -550,6 +551,8 @@ class Turn:
         self.quantity_followup = None
         self.quantity_line_id = None
         self.current_choice_ref = None
+        self.literal_add = None
+        self.fresh_literal_add = None
         self.card_choice_source = None
         self.bare_choice_revision = None
         choice_error = None
@@ -557,6 +560,7 @@ class Turn:
         shown = self.mem.get("result_set") or {}
         options = shown.get("options", [])
         try:
+            self.literal_add = literal_add_clause(self.text)
             self.current_choice_ref = visible_choice_reference(
                 self.text, options if isinstance(options, list) else [], d.DISH, d.REST,
             )
@@ -1042,6 +1046,30 @@ class Turn:
             if choice.dish_id and re.match(r"^(?:add|order|shared)\s+d\d{4}", s):
                 self.mem.pop("require_explicit_dish", None)
             return {"phase": "choice"}
+        if self.literal_add is not None and self.literal_add.reference is None:
+            # No referential authority remains. Accept a *new* complete
+            # named Add only if the literal command grounds exactly one
+            # SKU at the named venue (or explicitly names the exact code).
+            # Never rank a repair, use a retired card, or consult the model.
+            if self.prior_visible is not None:
+                return result("Ask for fresh options or specify one exact dish and restaurant. I haven't changed your cart.", "clarify")
+            try:
+                target = ground_order(self.literal_add.command, d.DISH, d.REST)
+            except GroundingError as problem:
+                return result(str(problem), "clarify")
+            if target.operation != Operation.ADD or target.ranked or len(target.dish_ids) != 1:
+                return result("Name one exact dish variant and restaurant, or its exact menu code. I haven't changed your cart.", "clarify")
+            did = next(iter(target.dish_ids))
+            explicit_code = re.search(r"(?<!\w)" + re.escape(did) + r"(?!\w)", self.literal_add.command, re.IGNORECASE)
+            dish = d.DISH[did]
+            if not explicit_code and (
+                d.REST[dish["restaurant_id"]]["name"] != target.restaurant
+                or surface(target.query) not in {
+                    surface(dish["name"]), surface(dish["name"].split("(")[0]),
+                }
+            ):
+                return result("Name one exact dish variant and restaurant, or its exact menu code. I haven't changed your cart.", "clarify")
+            self.fresh_literal_add = target
         return {"phase": "discover"}
 
     @staticmethod
@@ -1689,10 +1717,13 @@ class Turn:
         shown = question.proof.model_dump(mode="json") if question else (self.mem.get("result_set") or {})
         options = shown.get("options", [])
         if (
-            choice.requires_unique and choice.visible_only and choice.quantity is not None
+            choice.requires_unique and choice.visible_only
             and not choice.shared and not choice.read_only and len(options) > 1 and question is None
         ):
-            return await self.ask_card_choice(shown, choice.quantity)
+            count = choice.quantity if choice.quantity is not None else shown.get("quantity")
+            if type(count) is not int or not 1 <= count <= 100:
+                return result("These options no longer have a valid quantity. Ask for fresh suggestions.", "clarify")
+            return await self.ask_card_choice(shown, count)
         if choice.dish_id:
             did = choice.dish_id
             if did not in d.DISH:
@@ -2036,11 +2067,28 @@ class Turn:
 
     async def discover(self, state):
         self.retire_options()
-        frame = BrowseFrame.load(self.mem.pop("browse_context", None))
+        raw_frame = self.mem.pop("browse_context", None)
+        frame = BrowseFrame.load(raw_frame)
         frame_epoch = self.mem.pop("browse_personalization_epoch", None)
         if requested_action(self.s) != "remove" and (clarification := self.restriction_clarification()):
             return clarification
-        source = self.swap_answer[0].text if self.swap_answer else self.text
+        source = self.swap_answer[0].text if self.swap_answer else (
+            self.literal_add.command if self.fresh_literal_add is not None else self.text
+        )
+        if self.fresh_literal_add is not None and raw_frame is not None and frame is None:
+            return result("Ask for fresh options first. I couldn't verify the earlier filters.", "clarify")
+        if self.fresh_literal_add is not None and frame and (
+            frame.money is not None or frame.spend is not None or frame.quantity != 1
+            or frame.add_on or frame.diet or frame.dish_type or frame.cuisine or frame.city or frame.minutes is not None
+            or frame.min_spice is not None or frame.max_spice is not None
+            or frame.min_dish_rating is not None or frame.min_restaurant_rating is not None
+            or frame.rating_pending or frame.exclude_cheapest or frame.excluded_restaurant
+            or frame.excluded_dish or frame.history_mode or frame.exclude_last
+        ):
+            self.mem["browse_context"] = frame.model_dump()
+            if frame_epoch is not None:
+                self.mem["browse_personalization_epoch"] = frame_epoch
+            return result("Your earlier filters are still relevant. Ask for fresh options with those filters before adding this dish.", "clarify")
         # Natural-language discovery/selection is currently private by default.
         # Do not promise a shared-compatible recommendation then lose sharing
         # scope on a refinement or a later "add it"; the explicit group menu
@@ -2098,9 +2146,9 @@ class Turn:
                 if full and self.usage.get("conversation_path") == "catalogue_constraints":
                     # Model guesses cannot broaden exclusions or replace an absent dish.
                     pass
-                elif self.active and self.active["kind"] == "read" and history_request is None:
+                elif self.active and self.active["kind"] == "read" and history_request is None and self.fresh_literal_add is None:
                     resolution = await self.interpret_candidate() or resolution
-                elif self.live and history_request is None:
+                elif self.live and history_request is None and self.fresh_literal_add is None:
                     kwargs = {"user_id": None if self.evaluation else self.user.id}
                     if frame and resolution.kind in ("refinement", "cheaper", "ambiguous"):
                         kwargs["browse_context"] = frame.model_context()
@@ -2218,6 +2266,8 @@ class Turn:
                 allowed_dishes = frozenset(history_order.quantities)
             elif ai.mode == "order":
                 target_order = ground_order(source, d.DISH, d.REST)
+                if self.fresh_literal_add is not None and target_order != self.fresh_literal_add:
+                    return result("Please state one exact Add again. I haven't changed your cart.", "clarify")
                 ai.query = target_order.query
                 ai.restaurant = target_order.restaurant
                 ai.quantity = target_order.quantity
