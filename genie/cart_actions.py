@@ -283,6 +283,46 @@ def _select_amount(value):
     return _amount(value)
 
 
+def pending_card_answer(text, option_ids, dishes, restaurants):
+    """One exact answer to an already issued, bounded card question.
+
+    Only non-question complete references are accepted; explicit new adds,
+    quantities, conditions, approval and arbitrary text are not answers.
+    """
+    if re.search(r"[?？]", text):
+        return None
+    s = subject(text)
+    if negative_action(s) or re.search(r"\b(?:don't|do not|never|not|if|unless|suppose|what if)\b", s):
+        return None
+    ordinal = re.fullmatch(
+        _SELECT_PREFIX + r"(?:the\s+)?(?P<ord>" + _ORDINAL_WORD
+        + r")(?:\s+(?:one|option|wala|waala|वाला|विकल्प))?" + _SELECT_SUFFIX, s,
+    )
+    if ordinal:
+        index = _SELECT_ORDINAL[ordinal["ord"]]
+        if ordinal["ord"] == "latter" and len(option_ids) != 2:
+            return None
+        return option_ids[index] if -len(option_ids) <= index < len(option_ids) else None
+    # Bare exact code, label, or label + exact venue. Remove only the same
+    # bounded polite/affirmative prefixes and article, not any action words.
+    target = re.sub(r"^" + _SELECT_PREFIX, "", s).strip()
+    target = re.sub(r"\s+please$", "", target)
+    target = re.sub(r"^(?:a|an|the)\s+", "", target)
+    if re.fullmatch(r"d\d{4}", target):
+        did = target.upper()
+        return did if did in option_ids else None
+    venue = None
+    if match := re.fullmatch(r"(.+?)\s+(?:from|at)\s+(.+)", target):
+        target, venue = match.groups()
+    label = norm(target)
+    matches = [
+        did for did in option_ids if did in dishes
+        and label in {norm(dishes[did]["name"]), norm(dishes[did]["name"].split("(")[0])}
+        and (venue is None or restaurants[dishes[did]["restaurant_id"]]["name"].casefold() == venue)
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def visible_choice_reference(text, option_ids, dishes, restaurants):
     """Resolve bounded text against the actual current result IDs only.
 
