@@ -25,7 +25,7 @@ from .money import (
     parse_browse_quantity,
     parse_money,
 )
-from .read_topics import explicit_generic, semantic_read_topic
+from .read_topics import explicit_generic, indic_dish_subject, semantic_read_topic
 
 
 class BrowseTask(BaseModel):
@@ -230,7 +230,20 @@ _CONTEXT_MARKER = re.compile(
     r"\b(?:same|these|those|they|there|ones|instead|what about|how about|what if|"
     r"only the|just the|aur|ab|different restaurant|another restaurant|cheaper|more affordable)\b"
 )
-_VENUE_REFERENCE = re.compile(r"\b(?:same restaurant|same place|same venue|do they have|at this place|from there)\b")
+_VENUE_REFERENCE = re.compile(
+    r"\b(?:same restaurant|same place|same venue|do they have|at this place|from there|"
+    r"usi restaurant|usi jagah)\b|उसी रेस्टोरेंट|उसी जगह"
+)
+# Explicit generic availability at a prior venue starts a broad topic at
+# that venue, retaining existing price/diet/ETA/exclusion filters. Never
+# interpret a bare deictic reference as a fresh unbounded search.
+_SAME_VENUE_GENERAL = re.compile(
+    r"(?:(?:same restaurant|same place|same venue|usi restaurant|usi jagah)\s+(?:se|mein|me)"
+    r"\s+(?:aur kya (?:available(?: hai)?|hai)|kya aur available(?: hai)?))"
+    r"|(?:what else is available|what else do they have)(?:\s+(?:at|from)\s+"
+    r"(?:the )?(?:same restaurant|same place|same venue|there))?"
+    r"|(?:उसी रेस्टोरेंट|उसी जगह)\s+(?:से|में)\s+और क्या (?:मिलता है|उपलब्ध है|है)"
+)
 _DIFFERENT_VENUE = re.compile(r"\b(?:different|another|other)\s+(?:restaurant|venue|place)\b")
 _ANY_VENUE = re.compile(r"\b(?:any|any other)\s+(?:restaurant|venue|place)\b")
 _EXCLUDE_LAST = re.compile(r"\b(?:not|except|excluding|without|skip)\s+(?:(?:my|the)\s+)?(?:last|most recent)\s+(?:item|dish|meal|order)\b")
@@ -384,6 +397,20 @@ def read_topic_subject(text):
     return " ".join(positive), rejected
 
 
+def explicit_excluded_alternative(text):
+    """A literal rejected dish followed by an explicit generic read.
+
+    This is not action authority. The negative-action guard may continue
+    into read-only discovery only after resolving a positive browse clause.
+    """
+    source = topic_text(text)
+    price = parse_money(source)
+    if price.error:
+        return False
+    positive, rejected = read_topic_subject(price.residue if price.money else source)
+    return bool(rejected and explicit_generic(positive, excluded=True))
+
+
 def grounded_dish(text):
     subject = surface(text)
     found = {}
@@ -395,7 +422,12 @@ def grounded_dish(text):
         for norm, value in ((full, name), (base, base_name)):
             if norm and norm not in found and re.search(r"(?<!\w)" + re.escape(norm) + r"(?!\w)", subject):
                 found[norm] = value
-    return max(found.items(), default=("", ""), key=lambda row: (len(row[0]), row[0]))[1]
+    named = max(found.items(), default=("", ""), key=lambda row: (len(row[0]), row[0]))[1]
+    indic, ambiguous, _ = indic_dish_subject(text)
+    # Name aliases ground a rejected object as well as a positive search,
+    # without trusting model translations. Semantic reconciliation still
+    # detects multiple competing topics on the full subject.
+    return named or (indic if not ambiguous and indic else "")
 
 
 def _city(text):
@@ -538,7 +570,10 @@ def resolve_browse(frame, text, inferred=None):
         topic_source, source, rating=rating.mentioned and not rating.error,
         delivery=bool(topic_duration.spans and not topic_duration.error),
     )
-    venue = venue_patch(topic_source, original=text)
+    same_venue_general = bool(_SAME_VENUE_GENERAL.fullmatch(topic_source.strip(" ,.!?")))
+    # An explicit "same restaurant" reference is not an unknown literal
+    # restaurant name (e.g. "at the same restaurant"). Bind below.
+    venue = VenuePatch(subject=topic_source) if same_venue_general else venue_patch(topic_source, original=text)
     if venue.ambiguous:
         return BrowseResolution(literal, frame, "ambiguous", "Which one restaurant should I look at?")
     positive_subject, excluded_dish = read_topic_subject(venue.subject)
@@ -547,6 +582,8 @@ def resolve_browse(frame, text, inferred=None):
     # A venue name, rejected dish or city name is not a positive topic.
     explicit_cuisine = positive.cuisine
     explicit_city = _city(source)
+    if same_venue_general:
+        explicit_query, explicit_cuisine = "", ""
     history = _history(source)
     # Both paths must respect explicit history refusals before grounding.
     # Keep existing browse alias modes, but the owned-history resolver can
@@ -608,7 +645,7 @@ def resolve_browse(frame, text, inferred=None):
         and _REFERENTIAL_PRICE_PATCH.fullmatch(surface(topic_source))
         and re.search(r"₹|\b(?:rs|inr|rupees?)\b", source)
     )
-    if action not in ("quantity", "swap", "remove") and not history and not price_reference:
+    if action not in ("quantity", "swap", "remove") and not history and not price_reference and not same_venue_general:
         # A venue's name has already been removed by venue_patch. Do the
         # same for a recognised city so it cannot be mistaken for food.
         semantic_subject = positive_subject
@@ -626,7 +663,8 @@ def resolve_browse(frame, text, inferred=None):
     if semantic and semantic.status != "unresolved" and (semantic.query or semantic.cuisine):
         explicit_query, explicit_cuisine = semantic.query, semantic.cuisine
     generic_read = bool(
-        _FRESH_GENERIC_READ.fullmatch(topic_source.strip())
+        same_venue_general
+        or _FRESH_GENERIC_READ.fullmatch(topic_source.strip())
         or explicit_generic(topic_source)
         or explicit_generic(positive_subject, excluded=bool(excluded_dish))
         or (semantic and semantic.generic)
@@ -663,7 +701,7 @@ def resolve_browse(frame, text, inferred=None):
     same_query = bool(frame and explicit_query and surface(explicit_query) == surface(frame.query))
     same_cuisine = bool(frame and explicit_cuisine and explicit_cuisine.casefold() == frame.cuisine.casefold())
     subset = bool(frame and explicit_query and frame.cuisine and _belongs_to(explicit_query, frame.cuisine))
-    venue_reference = bool(_VENUE_REFERENCE.search(source))
+    venue_reference = bool(_VENUE_REFERENCE.search(source) or same_venue_general)
     if frame:
         # A new explicit independent dish or category begins a new task;
         # a venue/date/quantity/cap refinement retains the relevant slots.
@@ -675,7 +713,7 @@ def resolve_browse(frame, text, inferred=None):
     else:
         contextual = False
     if generic_read or unresolved:
-        contextual = False
+        contextual = bool(frame and same_venue_general and not unresolved)
     if frame and explicit_add_on and not frame.add_on and not reference:
         contextual = False
     if not frame and (reference or cheaper or different or any_venue) and not has_current_topic:
@@ -742,7 +780,12 @@ def resolve_browse(frame, text, inferred=None):
             rejected_only = True
     if explicit_city is not None:
         changes["city"] = explicit_city
-    if history is not None:
+    if same_venue_general:
+        # Explicitly asks for other available foods, not the previous
+        # history subset or dish. Keep policy/filter slots, including
+        # excluded dish/restaurant, and re-resolve the exact prior venue.
+        changes.update(query="", cuisine="", history_mode=None, exclude_last=False)
+    elif history is not None:
         changes["history_mode"] = history
     if exclude_last is not None:
         changes["exclude_last"] = exclude_last
