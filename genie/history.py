@@ -236,6 +236,18 @@ _NEGATED_USUAL = re.compile(
     r"\b(?:don't|do not|never)\s+want\s+(?:my|the)?\s*usual\b"
     r"|\b(?:not|avoid|instead of|anything but|other than)\s+(?:my|the)?\s*usual\b"
 )
+# A refusal to display prior history is not a request to display it, and
+# unlike "anything but my usual" it need not request another dish at all.
+_HISTORY_DISPLAY_DECLINE = re.compile(
+    r"\b(?:don't|do not|never)\s+(?:"
+    r"show|display|tell|recommend|suggest|list|retrieve|bring up"
+    r"|want to (?:see|view|hear|look at))\s+(?:me\s+)?"
+    r"(?:my|our|the)\s+(?:usual|favou?rites?|fav|last order|go[- ]to order|regular order)\b"
+    r"|\b(?:mera|meri|mere|my)\s+(?:usual|favou?rite|fav)\s+"
+    r"(?:mat|nahi|nahin)\s+(?:dikhana|dikhao|dikhaiye|batana|batao|recommend karna|suggest karna)\b"
+    r"|(?:मेरा|मेरी|मेरे)\s+(?:पसंदीदा(?: खाना| डिश)?|पिछला ऑर्डर)\s+(?:मत|नहीं)"
+    r"\s+(?:दिखाना|दिखाओ|दिखाइए|बताना|बताओ)"
+)
 _FAVORITE = re.compile(r"\b(?:my|our)\s+(?:favou?rite|fav)\b")
 _UNTRIED = re.compile(r"\b(?:not tried|haven't tried|have not tried|never tried|never ordered|untried|not ordered before)\b")
 _VENUE = re.compile(r"\b(from|at)\s+(?!most\b|least\b|my last\b|the last\b|last time\b)")
@@ -245,19 +257,36 @@ _VENUE_STOP = re.compile(
 )
 
 
+# Suffix negation is a grammatical role, not a restaurant identity.
+# Avoid matching distant "nahi" after a different qualifier.
+_SUFFIX_VENUE_DECLINE = re.compile(
+    r"^\s*(?:(?:se|से)\s+)?(?:nahi|nahin|mat|नहीं|नही|मत)(?=$|[\s,.;!?])"
+)
+
+
+def venue_is_excluded(text, start, end):
+    """Exact venue occurrence negated by a prefix or immediate Hindi suffix."""
+    return bool(re.search(
+        r"\b(?:not|except|excluding|avoid)\s+(?:(?:from|at)\s+)?$", text[:start]
+    ) or _SUFFIX_VENUE_DECLINE.match(text[end:]))
+
+
 def _venue_slots(text):
     positive = None
     excluded = None
     for match in _VENUE.finditer(text):
         tail = text[match.end():]
-        is_negative = bool(re.search(r"\b(?:not|except|excluding|avoid)\s*$", text[:match.start()]))
         found = None
+        is_negative = False
         for rid, restaurant in d.REST.items():
             name = restaurant["name"].casefold()
-            if re.match(re.escape(name) + r"(?=$|[^\w])", tail) or re.match(
-                re.escape(rid.casefold()) + r"(?=$|[^\w])", tail
-            ):
+            exact_venue = re.match(
+                r"(?:" + re.escape(name) + "|" + re.escape(rid.casefold()) + r")(?=$|[^\w])",
+                tail,
+            )
+            if exact_venue:
                 found = rid
+                is_negative = venue_is_excluded(text, match.end(), match.end() + exact_venue.end())
                 break
         if not found:
             unknown = _VENUE_STOP.split(tail, maxsplit=1)[0].strip()[:80]
@@ -270,16 +299,21 @@ def _venue_slots(text):
             raise HistoryGroundingError("Which one restaurant should I use for your history?")
         else:
             positive = found
-    # Exact bare venue names in a historical query are also explicit.
-    if positive is None and excluded is None:
-        matches = [
-            rid for rid, restaurant in d.REST.items()
-            if re.search(r"(?<!\w)" + re.escape(restaurant["name"].casefold()) + r"(?!\w)", text)
-        ]
-        if len(matches) == 1:
-            positive = matches[0]
-        elif len(matches) > 1:
-            raise HistoryGroundingError("Which one restaurant should I use for your history?")
+    # Bare exact venues are explicit even alongside a from/at occurrence.
+    # Do not silently discard a second excluded venue or reverse its polarity.
+    for rid, restaurant in d.REST.items():
+        for match in re.finditer(
+            r"(?<!\w)(?:" + re.escape(restaurant["name"].casefold())
+            + "|" + re.escape(rid.casefold()) + r")(?!\w)", text,
+        ):
+            if venue_is_excluded(text, *match.span()):
+                if excluded is not None and excluded != rid:
+                    raise HistoryGroundingError("Which restaurant should I exclude?")
+                excluded = rid
+            else:
+                if positive is not None and positive != rid:
+                    raise HistoryGroundingError("Which one restaurant should I use for your history?")
+                positive = rid
     if positive and positive == excluded:
         raise HistoryGroundingError("The requested and excluded restaurant are the same. Which should I use?")
     return positive, excluded
@@ -300,6 +334,28 @@ def _dish_exclusion(text):
         canonical = norm(phrase)
         if canonical in known:
             exclusions.add(canonical)
+    # Hindi commonly puts negation after the exact object, sometimes with
+    # no following verb ("Gulab Jamun nahi"). Restrict to the immediate
+    # known dish ending at the negation, not every earlier dish mention.
+    venue_names = {norm(rid) for rid in d.REST}
+    venue_names.update(norm(r["name"]) for r in d.REST.values())
+    for clause in re.split(r"[,;.!?]+|\b(?:but|however|lekin|magar)\b", text):
+        denied = re.search(
+            r"\s+(?:nahi|nahin|mat|नहीं|नही|मत)"
+            r"(?=\s*(?:chahiye|chaahiye|karo|karna|चाहिए|करो|करना)?\s*$)",
+            clause,
+        )
+        if not denied:
+            continue
+        target = norm(clause[:denied.start()])
+        # An exact restaurant name ending just before "se nahi" is not
+        # a dish. The venue resolver already owns that exclusion.
+        without_se = re.sub(r"\s+(?:se|से)$", "", target)
+        if any(without_se == v or without_se.endswith(" " + v) for v in venue_names):
+            continue
+        candidates = [v for v in known if target == v or target.endswith(" " + v)]
+        if candidates:
+            exclusions.add(max(candidates, key=lambda v: (len(v), v)))
     if len(exclusions) > 1:
         raise HistoryGroundingError("Which exact dish should I exclude from your history?")
     return next(iter(exclusions), None)
@@ -308,6 +364,8 @@ def _dish_exclusion(text):
 def history_query(text):
     """Local bridge to typed BrowseTask.history_mode (not a model interpretation)."""
     s = subject(text)
+    if _HISTORY_DISPLAY_DECLINE.search(s):
+        raise HistoryGroundingError("I won't show that order history. What else would you like?")
     exclude_last = bool(_EXCLUDE_LAST.search(s))
     if _NEGATED_USUAL.search(s):
         mode = "untried"
@@ -336,12 +394,42 @@ def explicit_last_reorder(text):
     ))
 
 
+# Explicit privacy commands only; don't turn descriptions/questions about
+# memory into writes or delete order records. The new aliases opt out while
+# preserving unrelated saved preference fields, for a future explicit opt-in.
+_PERSONAL_HISTORY = r"(?:my\s+(?:(?:order|purchase) history|(?:previous|past) orders))"
+_MEMORY_TARGET = r"(?:(?:my\s+)?(?:preference\s+)?memory)"
+_REQUEST_COURTESY = r"(?:please\s+)?(?:(?:can|could|would|will) you\s+(?:please\s+)?)?"
+_MEMORY_OPTOUT_ALIAS = re.compile(
+    _REQUEST_COURTESY
+    + rf"(?:"
+    rf"(?:turn off|switch off|disable|stop using)\s+{_MEMORY_TARGET}"
+    rf"|(?:turn|switch)\s+{_MEMORY_TARGET}\s+off"
+    rf"|(?:stop using|forget)\s+{_PERSONAL_HISTORY}"
+    rf"|(?:don't|do not|never)\s+(?:use|remember)\s+(?:{_PERSONAL_HISTORY}|{_MEMORY_TARGET})"
+    rf"|i\s+(?:don't|do not)\s+want you to use\s+(?:{_PERSONAL_HISTORY}|{_MEMORY_TARGET})"
+    r"|(?:meri\s+|mera\s+)?memory\s+(?:band|off)\s+(?:karo|kar do|kijiye)"
+    r"|(?:मेरी\s+)?मेमोरी\s+बंद\s+(?:करो|कर दो|कीजिए))"
+    r"(?:\s+please)?"
+)
+
+
+def preference_command(text):
+    """Recognise an explicit preference instruction, not a food search."""
+    s = subject(text)
+    return bool(_MEMORY_OPTOUT_ALIAS.fullmatch(s) or s.startswith((
+        "remember ", "forget ", "disable memory", "enable memory", "turn on memory",
+    )))
+
+
 def preference_update(text, existing, cuisines):
     """Return an exact scoped preference update or None for clarification."""
     s = subject(text)
     prefs = dict(existing or {})
     if s in {"disable memory", "forget memory", "forget everything", "forget all preferences", "forget all memory"}:
         return {"enabled": False}
+    if _MEMORY_OPTOUT_ALIAS.fullmatch(s):
+        return {**prefs, "enabled": False}
     if s in {"enable memory", "turn on memory"}:
         return {**prefs, "enabled": True}
     if re.fullmatch(r"forget (?:only )?(?:my )?(?:spice|spiciness|spice level)(?: preference)?(?: only)?", s):
