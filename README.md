@@ -6,6 +6,10 @@ Twiggy Genie is a simulated food-ordering app. React chat, REST and eight typed 
 
 Connect to `https://twiggy-genie-a4yq.onrender.com/mcp` with a [per-user bearer token](#evaluation-token). The Render service follows `main` with manual releases. Allow time for a cold start.
 
+## Test access
+
+Open the live app in a private window to start with a fresh guest account. Use **Sign in or join** to create a test account with a synthetic address and try signing back in. For MCP or REST testing, [create a fresh test profile and bearer token](#evaluation-token).
+
 ## Try the checkout safeguards
 
 Use separate Bengaluru demo profiles with nonveg, no allergens and a budget of INR 5,000. The default guest is vegetarian.
@@ -200,6 +204,14 @@ See [docs/VERIFICATION.md](docs/VERIFICATION.md) for the test coverage matrix an
 | Remembered preferences, disabling memory, favourites invalidated by new restriction, meal-period ranking | Local-rule tests pass |
 | Weather preference with timeout/cache fallback | Mocked HTTP tests pass; `WEATHER=off` is the default |
 | Voice input, transcript correction, spoken output and denied-microphone fallback | Controlled browser API mocks pass; no physical microphone or real speech service was tested |
+
+## AI usage log
+
+| Where AI was used | How the output was checked |
+| --- | --- |
+| Development assistant for planning, code and documentation edits, and regression test drafts | Changes were reviewed through repository diffs and checked with automated tests and targeted smoke tests. |
+| DeepSeek for interpreting chat requests and wording replies | The server validates model output. Commerce rules, cart changes and approvals are enforced in code. |
+| DeepSeek evaluation on supplied and synthetic prompts | The evaluator records completion, constraint violations, latency and model usage. See the dated results above. |
 
 ## Model quotas and testing limits
 

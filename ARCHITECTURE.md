@@ -24,6 +24,18 @@ flowchart LR
 - `genie/db.py` holds the SQLAlchemy records and opaque-token identity. Alembic owns the schema (`migrations/versions/2693362e7bcf_initial_commerce_schema.py`).
 - `genie/intent.py` parses text with local rules by default. An explicitly configured OpenAI-compatible gateway can add model hints, but model output never authorizes a write; the server validates and re-checks every action through the shared policy.
 
+## Data model and trade-offs
+
+| Records | Relationships |
+| --- | --- |
+| Users and tokens | Users store delivery and dietary profiles. Each token belongs to one user. |
+| Restaurants and dishes | Each dish belongs to a restaurant and carries price, diet, allergen and preparation-time data. |
+| Carts, members and lines | A cart belongs to its host. Membership grants group access, and each line references a dish. |
+| Previews and orders | A preview binds the user to a cart revision and checkout snapshot. A unique checkout reference binds at most one order to that preview. |
+| Chats, requests and action receipts | Chat state is scoped to the actor and cart. Request and receipt records let the server recover safely from repeats and interruptions. |
+
+SQLite keeps local setup light. PostgreSQL provides row-level locking for concurrent checkout. Timestamp-derived order stages avoid a background worker and recover after restarts. The model can interpret flexible phrasing, while the shared policy validates actions against current database state.
+
 ## Public contracts
 
 | Contract | Meaning |
