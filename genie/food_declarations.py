@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from .catalog import normalize
+from .money import parse_money
 
 _ALIASES = {
     "moongfali": "peanut", "mungfali": "peanut", "moongphali": "peanut",
@@ -188,6 +189,40 @@ _NON_FOOD_CART_OPT_OUT = re.compile(
     r"(?:(?:hata|हटा)\s+mat\s*do|mat\s+(?:hatao|hata\s*do|हटाओ|हटा\s*do))"
     r"(?:\s+please)?"
 )
+# A complete conversational refusal to revise an order/filter is not an
+# ingredient named "change", "nothing else", or "more". Keep this strictly
+# bounded: "no more sesame", "allergic to change", and an unconsumed list
+# such as "no change and sesame" are not covered by this exception.
+_NON_FOOD_CONVERSATION_REFUSAL = re.compile(
+    r"(?:(?:please|actually)\s+)?(?:no\s*,\s*){0,2}no\s*,?\s+"
+    r"(?:"
+    r"(?:(?:other|more)\s+)?(?:changes?|modifications?|adjustments?|updates?|switch)"
+    r"(?:\s+(?:needed|required|necessary|mat karo|nahi(?:\s+chahiye)?|karna|karo|kar do))?"
+    r"(?:\s+(?:in|to|for)\s+(?:(?:my|the|this|our)\s+)?(?:saved\s+)?"
+    r"(?:cart|basket|order|budget|limit|filters?|preferences?|diet))?"
+    r"|(?:filter|budget|cart|order|preference)\s+changes?"
+    r"|other\s+filters?|(?:extra|new)\s+items?"
+    r"|(?:just\s+)?keep\s+(?:it|this|that|what (?:i|we) have|(?:the )?same (?:cart|basket|order))"
+    r"|nothing(?:\s+else)?|more(?:\s+(?:items?|food|dishes?))?|need\s+now"
+    r"|(?:koi|kuch|कुछ)\s+(?:change|changes|badlav|बदलाव)(?:\s+nahi)?"
+    r"|(?:kuch(?:\s+aur)?|कुछ(?:\s+aur)?|abhi)\s+nahi"
+    r"|(?:badlav|बदलाव)(?:\s+nahi)?|बस"
+    r")"
+    r"(?:\s*,?\s+(?:please(?:\s+ji)?|thanks|thank you|for now|right now|today)){0,3}"
+)
+# A mixed declaration may start with a no-change acknowledgement followed
+# by an independently expressed action or restriction. A bare ingredient
+# after the conjunction is not independent evidence and must stay in the
+# conservative ingredient-list parser.
+_DISCOURSE_BOUNDARY = re.compile(r"[,;.!?]+|\b(?:and|aur|but|however|lekin|magar)\b")
+_INDEPENDENT_REQUEST = re.compile(
+    r"^(?:(?:just|only|bas|please|actually|then)\s+)*"
+    r"(?:i|we|main|mujhe|mujhko|mere ko|hume|add|order|show|find|browse|"
+    r"get|remove|swap|replace|no|without|avoid|exclude|allergic)\b"
+)
+_POSTFIX_FOOD_EXCLUSION = re.compile(
+    r"\b(?:mat|nahi|nahin)\s+(?:dalna|daalna|dalo|daliye|dena|do|dijiye|rakhna)\b"
+)
 _MEDICAL_SCOPE = re.compile(
     r"\b(?:allerg\w*|intoleran\w*|reaction|hives|anaphylaxis|rash|medical|doctor|"
     r"cannot\s+eat|can't\s+eat|makes?\s+(?:me|us)\s+sick|"
@@ -235,7 +270,10 @@ def _without_non_food_scope(clause):
     # preference. Explicit statements like "allergic to biryani" hold.
     if _MEDICAL_SCOPE.search(clause):
         return clause
-    if _NON_FOOD_HISTORY_DISPLAY.fullmatch(clause.strip(" ,.;!?")):
+    if (
+        _NON_FOOD_HISTORY_DISPLAY.fullmatch(clause.strip(" ,.;!?"))
+        or _NON_FOOD_CONVERSATION_REFUSAL.fullmatch(clause.strip(" ,.;!?"))
+    ):
         return " "
     # A disjunction such as "no biryani or peanuts" retains the
     # exclusion cue for peanuts. A new positive request does not inherit it.
@@ -263,6 +301,127 @@ _CONTRAST = re.compile(
     r"(?:at\s+least|minimum|above|over|greater\s+than|at\s+most|below|under|around)\b)"
     r"|(?<=hai)\s+aur\s+(?=[^.?!;]*\bse\s+(?:bhi\s+)?allergy\b)"
 )
+# A distinct positive cuisine/category request must consume the complete
+# bounded subject, not just a prefix of an ingredient such as Chinese
+# cabbage, nor a bare ambiguous coordinated avoidance. Only the food
+# extractor is split; the untouched user turn still goes to browse/commerce.
+_BROWSE_CATEGORY = (
+    r"(?:chinese|चाइनीज|चाइनीज़|north indian|south indian|street food|seafood|biryani|"
+    r"healthy|desserts?|sweets?|meetha|mithai)"
+)
+_BROWSE_AMOUNT = (
+    r"(?:(?:₹|rs\.?|inr)\s*)?"
+    r"(?:\d(?:[\d,]*\d)?(?:\.\d+)?"
+    r"|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)"
+    r"(?:[ -]+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)){0,5})"
+    r"(?:\s+(?:rupees?|rupaye|rs\.?|inr))?"
+)
+_BROWSE_PRICE = (
+    rf"(?:(?:under|below|within|above|over|at most|at least)\s+{_BROWSE_AMOUNT}"
+    rf"|between\s+{_BROWSE_AMOUNT}\s+and\s+{_BROWSE_AMOUNT}"
+    rf"|{_BROWSE_AMOUNT}\s+(?:se\s+(?:kam|कम|neeche|नीचे)|ke\s+(?:andar|अंदर|under)|tak|तक))"
+)
+_POSITIVE_CATEGORY_BROWSE = re.compile(
+    rf"(?:(?P<quantifier>any|some|kuchh?|koi|कुछ|कोई)\s+)?{_BROWSE_CATEGORY}"
+    r"(?:\s+(?P<noun>food|dishes?|meals?|options?|items?|khana|khaana|खाना))?"
+    rf"(?:\s+(?P<price>{_BROWSE_PRICE}))?"
+    r"(?:\s+(?P<verb>dikhao|दिखाओ|show me|available(?:\s+hai\s+kya)?|"
+    r"hai\s+kya|mil\s+sakta\s+hai))?(?:\s+please)?"
+)
+_EXPLICIT_AVOIDANCE_HEAD = re.compile(r"\b(?:no|without|avoid(?:ing)?|exclude(?:ing)?)\s+")
+_NEW_RESTRICTION_TAIL = re.compile(
+    r"\s+(?=(?:no|without|avoid|exclude|allergic\s+to)\b)"
+)
+
+
+def _without_conversation_refusal(subject):
+    """Mask only complete acknowledgements, never the next food declaration."""
+    if _NON_FOOD_CONVERSATION_REFUSAL.fullmatch(subject.strip(" ,.;!?")):
+        return " "
+    for boundary in _DISCOURSE_BOUNDARY.finditer(subject):
+        if not _NON_FOOD_CONVERSATION_REFUSAL.fullmatch(subject[:boundary.start()].strip(" ,.;!?")):
+            continue
+        suffix = subject[boundary.end():].strip()
+        if (
+            _INDEPENDENT_REQUEST.match(suffix) or _SCOPE_CUE.search(suffix)
+            or _RESTRICTION_REF.search(suffix) or _POSTFIX_FOOD_EXCLUSION.search(suffix)
+        ):
+            return suffix
+    return subject
+
+
+def _positive_category_clause(clause):
+    read = _POSITIVE_CATEGORY_BROWSE.fullmatch(clause)
+    if read:
+        return read.groupdict()
+    # Reuse exact typed monetary evidence for compact/other supported price
+    # grammar; every non-price word must still be a complete positive
+    # category phrase. This is classification only, never price authority.
+    parsed = parse_money(clause)
+    if parsed.money is None or parsed.error or not parsed.explicit_comparator:
+        return None
+    residue = " ".join(parsed.residue.split()).strip(" ,.;!?")
+    read = _POSITIVE_CATEGORY_BROWSE.fullmatch(residue)
+    return {**read.groupdict(), "price": True} if read else None
+
+
+def _separate_positive_category_browse(subject):
+    """Keep a new bounded browse clause out of a preceding avoidance list."""
+    boundaries = []
+    for boundary in _DISCOURSE_BOUNDARY.finditer(subject):
+        if boundary.group() not in (",", "and", "aur"):
+            continue
+        suffix = subject[boundary.end():].strip()
+        # Avoid scanning every possible list separator when the following
+        # text does not even begin with a recognized browse category.
+        if not _POSITIVE_CATEGORY_BROWSE.match(suffix):
+            continue
+        prior = _CONTRAST.split(subject[:boundary.start()])[-1]
+        medical = bool(_MEDICAL_SCOPE.search(prior))
+        if not (medical or _EXPLICIT_AVOIDANCE_HEAD.search(prior)):
+            continue
+        # A subsequent explicit restriction remains in the source and is
+        # parsed normally; a bare ingredient or other unconsumed residue
+        # cannot make the category qualify as an independent positive read.
+        clause = _CONTRAST.split(suffix, maxsplit=1)[0].strip(" ,.;!?")
+        clause = _NEW_RESTRICTION_TAIL.split(clause, maxsplit=1)[0].strip()
+        read = _positive_category_clause(clause)
+        if not read:
+            # A comma-delimited explicit medical statement after a complete
+            # price- or verb-marked browse is independent too. Leave the
+            # actual statement in the source, including unknown ingredients.
+            for comma in re.finditer(",", clause):
+                candidate = _positive_category_clause(clause[:comma.start()].strip())
+                if (
+                    candidate and (candidate["price"] or candidate["verb"])
+                    and _SCOPE_CUE.search(clause[comma.end():])
+                ):
+                    read = candidate
+                    break
+        if not read or not any(read[name] for name in ("quantifier", "price", "verb")):
+            # "No peanuts, Chinese food" is not a distinct positive request;
+            # a bare noun can still be an ingredient/category avoidance.
+            continue
+        if medical and not (
+            boundary.group() == "," and read["quantifier"] and (read["price"] or read["verb"])
+        ):
+            # A medical declaration can name a whole cuisine. Only a
+            # comma-separated, positively quantified and price/verb-marked
+            # new read is independent; never split a medical conjunction.
+            continue
+        if boundary.group() != "," and not (
+            read["verb"] or (read["price"] and (read["quantifier"] or read["noun"]))
+        ):
+            # "no peanuts and Chinese dishes" is still an ambiguous list.
+            continue
+        boundaries.append(boundary.span())
+    for start, end in reversed(boundaries):
+        subject = subject[:start] + "; " + subject[end:]
+    return subject
+
+
 _QUESTION = re.compile(
     r"^(?:(?:please|can you)\s+)?(?:does|do(?!\s+not)|is|are|has|have|what|which|can (?:it|this|that|i))\b"
     r".*\b(?:contain\w*|ingredient\w*|allerg\w*|safe)\b"
@@ -382,6 +541,8 @@ def declarations(subject, legacy_extract):
     # Mask cart negation before generic postfix ingredient avoidance rewrites
     # turn "hata mat do" into "no hata". Only exact standalone segments qualify.
     subject = _without_cart_opt_out(subject)
+    subject = _without_conversation_refusal(subject)
+    subject = _separate_positive_category_browse(subject)
     # Preserve the existing explicit exception grammar before splitting on
     # contrast conjunctions (e.g. "no allergies but cashews").
     subject = re.sub(
