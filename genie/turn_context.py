@@ -1165,6 +1165,31 @@ def is_budget_command(text: str) -> bool:
     )
 
 
+_CANONICAL_SET_LIMIT = re.compile(r"set limit(?: to)? " + _BUDGET_NUMBER)
+
+
+def _canonical_limit_question(text: str) -> bool:
+    # Inspect original punctuation before normalization strips terminal or
+    # leading punctuation. Fullwidth questions normalize to ASCII too.
+    return (
+        "?" in unicodedata.normalize("NFKC", text)
+        and _CANONICAL_SET_LIMIT.fullmatch(_budget_text(text)) is not None
+    )
+
+
+def is_canonical_order_limit(text: str) -> bool:
+    """Identify the existing complete literal current-order limit command.
+
+    Only this narrow, unambiguous command can bypass model interpretation;
+    the amount and scope still come from the shared literal budget grammar.
+    A question or a new/compound scope is not the canonical command.
+    """
+    if not _CANONICAL_SET_LIMIT.fullmatch(_budget_text(text)) or _canonical_limit_question(text):
+        return False
+    scope, change, amount = literal_budget_claims(text)
+    return scope == "order_hard_cap" and change == "set" and amount is not None
+
+
 def _literal_money(text: str) -> int | None:
     if not re.fullmatch(_BUDGET_NUMBER, text):
         return None
@@ -1193,6 +1218,10 @@ def literal_budget_claims(text: str) -> tuple[str | None, str | None, int | None
     Literal values are authoritative only inside admitted context and the
     current/validated pending decision; this parser never grants write access.
     """
+    # A bare command-shaped question asks about the limit; stripping a
+    # question mark must not turn it into an affirmative policy write.
+    if _canonical_limit_question(text):
+        return None, None, None
     text = _budget_text(text)
     if local := _ROMAN_ORDER_BUDGET.fullmatch(text) or _INDIC_ORDER_BUDGET.fullmatch(text):
         amount = _literal_money(local["amount"])

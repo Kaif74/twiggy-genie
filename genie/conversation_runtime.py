@@ -11,7 +11,13 @@ from .intent import model_config, request_tool
 from .state_resolver import resolve_state
 from .turn_actions import plan_write
 from .turn_compiler import compile_plan
-from .turn_context import build_turn_context, is_budget_command, literal_budget_claims
+from .turn_context import (
+    MAX_MONEY,
+    build_turn_context,
+    is_budget_command,
+    is_canonical_order_limit,
+    literal_budget_claims,
+)
 from .turn_interpreter import decode_tool_object, interpret_turn, make_failure
 from .turn_reads import prepare_read_turn
 from .turn_types import InterpretationFailure, ProposedTurnV1
@@ -28,6 +34,15 @@ _EDIT = re.compile(
     r"iski quantity (?:ek|do|teen|[1-9]) kar (?:do|dena)|ek aur daa?l do)"
 )
 _NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "ek": 1, "do": 2, "teen": 3}
+
+
+# The bridge owns access to the pure turn contract. Production graph routing
+# consumes this nonmutating literal boundary instead of importing it directly.
+MAX_ORDER_LIMIT = MAX_MONEY
+
+
+def literal_budget_route(text):
+    return is_budget_command(text), *literal_budget_claims(text)
 
 
 def eligible(text, memory):
@@ -51,6 +66,11 @@ def eligible(text, memory):
             return None
         if _EDIT.fullmatch(s):
             return "quantity"
+        # Keep the historical, fully literal "set limit N" command on the
+        # authoritative deterministic graph, even if a provider is configured
+        # but unavailable. Never retry an admitted provider-backed action.
+        if is_canonical_order_limit(text):
+            return None
         scope, change, amount = literal_budget_claims(text)
         if (
             (is_budget_command(text) and change is not None)

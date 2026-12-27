@@ -88,7 +88,6 @@ from .pending import (
     scope_fields,
 )
 from .policy import group_browse_scope
-from .turn_context import MAX_MONEY, is_budget_command, literal_budget_claims
 
 log = logging.getLogger(__name__)
 weather_cache = {}
@@ -658,8 +657,9 @@ class Turn:
         # One literal grammar distinguishes order, saved and browse scope
         # in both legacy and provider-backed modes. Incomplete/invalid
         # budget requests are never partially reinterpreted as cart writes.
-        budget_command = is_budget_command(self.text)
-        budget_scope, budget_change, budget_amount = literal_budget_claims(self.text)
+        from .conversation_runtime import MAX_ORDER_LIMIT, literal_budget_route
+
+        budget_command, budget_scope, budget_change, budget_amount = literal_budget_route(self.text)
         if budget_scope == "saved_profile" and (budget_command or budget_change is None):
             self.discard_question()
             return result(
@@ -711,7 +711,7 @@ class Turn:
                 limit = current + budget_amount if budget_change == "raise_by" else current - budget_amount
             else:
                 limit = budget_amount
-            if not 0 <= limit <= MAX_MONEY:
+            if not 0 <= limit <= MAX_ORDER_LIMIT:
                 return result("Please specify an order limit from ₹0 to ₹1,000,000.", "clarify")
             revision = cart["revision"] if cart is not None else getattr(self.admission, "cart_revision", None)
             res = await self.tool(

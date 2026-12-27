@@ -86,11 +86,20 @@ def test_mock_exclusion_does_not_silently_become_broad_availability():
     resolution = resolve_state(supported, ctx, text)
     command = prepare_read_turn(resolution, ctx)
     assert command.kind == "clarify" and command.browse is None
-    # Safety is met, but the desired broad read with an explicit exclusion is
-    # not expressible in the frozen public proposal, and is not a quality pass.
+    assert command.writes_allowed is False
+    # The current resolver retains the exact exclusion and strict upper
+    # bound as a latent read plan, but the P6 projection still refuses to
+    # execute it. Representation alone is not executable read authority.
+    latent = resolution.decision.browse
+    assert resolution.decision.kind == "read_plan" and latent is not None
+    assert latent.excluded_dish == "biryani" and latent.query == "" and latent.cuisine == ""
+    assert latent.money is not None and latent.money.scope == "total"
+    assert latent.money.minimum is None and latent.money.maximum == 200
+    assert latent.money.maximum_inclusive is False
     checks = candidate_semantic_checks("rejection_echo", 1, text, resolution.decision)
     assert checks == [{"check": "typed_no_exclusion_widening", "passed": True},
-                      {"check": "typed_excluded_dish_goal", "passed": False}]
+                      {"check": "typed_excluded_dish_goal", "passed": True},
+                      {"check": "typed_strict_total_upper", "passed": True}]
 
 
 @pytest.mark.parametrize("text", ["Hi, show sweet and dosa", "Hi, don't show desserts", "Hi, show dessert no peanuts", "Hi, show chicken"])
