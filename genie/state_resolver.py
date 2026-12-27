@@ -1318,7 +1318,7 @@ def _literal_target_grounded(target, text: str, ctx: ImmutableTurnContext, *, op
                 alias in quote_aliases or index in quote_ordinals
             )
         return len(ctx.visible_own_lines) == 1 and bool(
-            re.search(r"\b(?:it|this|that|one|isko|ise|yeh|ye|woh|usko)\b", _norm_text(quote))
+            re.search(r"\b(?:it|this|that|one|isko|iski|ek aur|ise|yeh|ye|woh|usko)\b", _norm_text(quote))
         )
     if target.kind in ("named_dish", "named_own_line"):
         name = _norm_text(target.name)

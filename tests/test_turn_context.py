@@ -680,6 +680,11 @@ def test_pure_p2_modules_have_no_forbidden_imports_or_production_references(monk
             "turn_context", "state_resolver", "turn_compiler",
             "turn_shadow", "turn_integration", "turn_reads", "turn_actions",
         ):
+            if path.name == "conversation_runtime.py" and module in {
+                "turn_types", "turn_interpreter", "turn_context", "state_resolver",
+                "turn_compiler", "turn_reads", "turn_actions",
+            }:
+                continue
             if path.name in {"agent.py", "chat_replay.py"} and module == "turn_integration":
                 continue
             assert module not in source, (path.name, module)

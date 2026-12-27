@@ -415,6 +415,8 @@ class Turn:
 
     async def route(self, state):
         s = self.s
+        self.mem.pop("limit_question", None)
+        self.active = getattr(self.admission, "active", None) if self.live and not self.cart_id else None
         self.swap_answer = None
         self.quantity_followup = None
         self.quantity_line_id = None
@@ -577,11 +579,11 @@ class Turn:
                 self.retire_options()
                 self.clear_history_context()
             return answer
-        if m := re.fullmatch(
+        if not self.active and (m := re.fullmatch(
             r"(?:set|raise|change)(?: my| the)? (?P<group>group )?"
             r"(?:limit|budget)(?: to)? ₹?(?P<limit>\d{1,6})",
             s,
-        ):
+        )):
             if m["group"]:
                 if not self.cart_id:
                     return result(
@@ -607,6 +609,27 @@ class Turn:
                     cart=res,
                 )
             return result(res["message"], "blocked")
+        if self.active and self.active["kind"] in ("quantity", "limit"):
+            self.discard_question()
+            decision = await self.interpret_candidate()
+            if decision is None:
+                return result("I couldn’t verify that change. Review your cart and specify the exact item or order limit.", "clarify")
+            if decision.kind in ("which_budget_scope", "which_budget_amount"):
+                self.mem["limit_question"] = decision.model_dump(mode="json")
+                message = (
+                    "Is this just for this order? Reply ‘for this order’. To change a saved budget, use Profile."
+                    if decision.requested_field == "budget_scope" else "What is the rupee limit for this order?"
+                )
+                return result(message, "clarify")
+            args = decision.commerce_args()
+            if args["operation"] == "set":
+                return await self.edit(args)
+            res = await self.tool("add_to_cart", **args)
+            if not res["ok"]:
+                return result(res["message"], "blocked")
+            self.mem.setdefault("rules", {})["max_total"] = args["new_limit"]
+            self.mem.pop("options_spend", None)
+            return result(f"This order’s chat limit is ₹{args['new_limit']}. Your saved budget is unchanged.", "cart", cart=res)
         if limits := order_constraints(self.text):
             if limits.get("max_total", 0) > 1000000:
                 return result("Please specify a smaller order limit.", "clarify")
@@ -630,6 +653,18 @@ class Turn:
                 self.mem.pop("require_explicit_dish", None)
             return {"phase": "choice"}
         return {"phase": "discover"}
+
+    async def interpret_candidate(self):
+        from .conversation_runtime import verified_turn
+        try:
+            return await verified_turn(
+                self.active, self.text, self.usage,
+                None if self.evaluation else self.user.id, self.active["kind"],
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed at interpreter boundary
+            # No raw request, user details, or provider output in logs.
+            log.warning("Conversation validation failed (%s)", type(exc).__name__)
+            return None
 
     async def approval(self, state):
         question = self.question
@@ -1186,7 +1221,9 @@ class Turn:
                 if history_request and explicit_history and explicit_history.excluded_dish and not history_request.excluded_dish:
                     history_request = HistoryQuery(history_request.mode, history_request.restaurant_id, history_request.excluded_restaurant,
                                                    explicit_history.excluded_dish, history_request.exclude_last)
-                if self.live and history_request is None:
+                if self.active and self.active["kind"] == "read" and history_request is None:
+                    resolution = await self.interpret_candidate() or resolution
+                elif self.live and history_request is None:
                     kwargs = {"user_id": None if self.evaluation else self.user.id}
                     if frame and resolution.kind in ("refinement", "cheaper", "ambiguous"):
                         kwargs["browse_context"] = frame.model_context()
