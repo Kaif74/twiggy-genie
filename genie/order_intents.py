@@ -70,6 +70,73 @@ _FOLLOWUP = re.compile(
     r"kab\s+tak\s+(?:aayega|ayega)|यह\s+कब\s+आएगा|इसका\s+स्टेटस\s+बताओ)",
     re.IGNORECASE,
 )
+# Timing questions for an existing receipt are not catalogue ETA filters. A
+# bare timing/location follow-up requires the current visible order context;
+# a standalone timing read needs an explicit order reference.
+_ETA_CUE = re.compile(
+    r"\b(?:how\s+long|how\s+much\s+(?:time|longer)|how\s+many\s+minutes|eta|"
+    r"when\s+(?:will|would|is|should)|kitn[aei]\s+(?:time|samay|der|waqt|minute[s]?)|kab)\b"
+    r"|कब|कितन[ाेी]\s+(?:समय|देर|टाइम|मिनट)|ईटीए", re.IGNORECASE,
+)
+_ETA_FOLLOWUP = re.compile(
+    r"(?:how\s+(?:long|much\s+time|much\s+longer|many\s+minutes)"
+    r"(?:\s+(?:(?:will|would|does|did)\s+(?:it|that)\s+(?:take|need)|"
+    r"is\s+(?:it|that)\s+taking|(?:until|till)\s+(?:it\s+)?(?:arrives?|arrive|delivery)|"
+    r"left|remaining|for\s+delivery))?|(?:please\s+)?eta(?:\s+(?:please|batao|bataiye))?|ईटीए(?:\s+बताओ)?|"
+    r"when\s+(?:(?:will|would)\s+(?:it|that)\s+(?:arrive|come|get\s+here|reach\s+me|be\s+delivered)|"
+    r"is\s+(?:it|that)\s+(?:arriving|coming|being\s+delivered)|"
+    r"should\s+(?:i|we)\s+expect\s+(?:it|that))|"
+    r"(?:(?:iska|is\s+ka|uska|delivery)\s+)?kitn[aei]\s+(?:time|samay|der|waqt|minute[s]?)"
+    r"(?:\s+(?:aur\s+)?(?:lageg[ai]|lageng[ei]|lagenge|baaki\s+hai))?|"
+    r"(?:(?:इसमें|इसके लिए|इसको)\s+)?कितन[ाेी]\s+(?:समय|देर|टाइम|मिनट)"
+    r"(?:\s+(?:और\s+)?(?:लगेग[ाीे]|लगेंगे|बाकी\s+है))?)", re.IGNORECASE,
+)
+_LOCATION_FOLLOWUP = re.compile(
+    r"(?:where(?:'s|\s+is)\s+(?:it|that)|where\s+has\s+it\s+reached|"
+    r"is\s+(?:it|that)\s+(?:out\s+for\s+delivery|ready|on\s+the\s+way)(?:\s+yet)?|"
+    r"(?:yeh?|wo|woh|iska|uska)\s+kaha[n]?\s+hai|"
+    r"(?:abhi\s+tak\s+)?kaha[n]?\s+(?:pahuch(?:a|i)|pahunch(?:a|i)|pahuncha)(?:\s+hai)?|"
+    r"(?:यह|ये|वह|वो|इसका)\s+(?:कहाँ|कहां)\s+है)", re.IGNORECASE,
+)
+_CANCEL_STATUS = re.compile(
+    r"(?:(?:is|was|has|did)\s+(?:it|(?:my|the|this|that)\s+order|order)\s+"
+    r"(?:(?:been|be|get|got)\s+)?cancell?ed(?:\s+(?:now|yet|already))?|"
+    r"(?:ab\s+)?(?:(?:mera|mere|meri)\s+)?(?:order\s+)?cancel\s+ho\s+gay[ai]\s+kya|"
+    r"(?:(?:मेरा|मेरे|इस)\s+)?(?:ऑर्डर|आर्डर)\s+(?:रद्द|कैंसल|कैंसिल)\s+"
+    r"(?:हुआ|हो\s+गया)\s+क्या)", re.IGNORECASE,
+)
+_ORDER_REF = re.compile(
+    r"\b(?:my|our|the|this|that|latest|last|previous|current|mera|mere|meri|is|us)\s+"
+    r"(?:[\w() -]{1,100}\s+)?orders?\b|"
+    r"\b(?:order\s+(?:id|number|from|of|for)|(?:order\s+)?#[A-Za-z0-9_-]+)\b|"
+    r"\b(?:i|we)\s+(?:just\s+)?(?:ordered|placed\s+(?:my|our|the)\s+order)\b|"
+    r"(?:मेरा|मेरे|मेरी|इस|उस|आखिरी)\s+[^।?]{0,100}?(?:ऑर्डर|आर्डर|आदेश)",
+    re.IGNORECASE,
+)
+_PAST_ORDER = re.compile(r"\b(?:i|we)\s+(?:just\s+)?ordered\b", re.IGNORECASE)
+_PROSPECTIVE_TIME = re.compile(
+    r"\b(?:if|when|before)\s+(?:i|we)\s+(?:(?:were\s+to|want\s+to|were\s+going\s+to)\s+)?"
+    r"(?:order|place\s+(?:a|an|my|our)\s+order)\b|"
+    r"\b(?:to|can\s+i|could\s+i|should\s+i)\s+order\b", re.IGNORECASE,
+)
+_TIME_NAME_LEAD = re.compile(
+    r"^(?:how\s+(?:long|much\s+time|many\s+minutes)|when|where)\b"
+    r"(?:\s+(?:will|would|does|did|is|has|should))?"
+    r"(?:\s+(?:for|until|till|about))?\s*", re.IGNORECASE,
+)
+_PAST_MODIFIER = re.compile(
+    r"(?:(?:just\s+right\s+now|just\s+now|right\s+now|just|now|earlier|today|recently|"
+    r"a\s+moment\s+ago|a\s+few\s+minutes\s+ago|please)(?:[\s,;]+|$))+", re.IGNORECASE,
+)
+_POSSESSIVE_DISH = re.compile(
+    r"\b(?:my|mera|mere|meri)\s+(?P<dish>[^?!,;]{1,100}?)\s+order\b|"
+    r"(?:मेरा|मेरे|मेरी)\s+(?P<hi>[^?!,;।]{1,100}?)\s+(?:ऑर्डर|आर्डर)", re.IGNORECASE,
+)
+_TIMING_TAIL = re.compile(
+    r"\s+(?:(?:how\s+(?:long|much\s+time|many\s+minutes)|when\s+(?:will|would|is)|eta)\b.*|"
+    r"(?:(?:will|would|does)\s+)?(?:arrives?|arriving|take|reach(?:es)?|come[s]?|be\s+delivered)"
+    r"(?:\s+(?:to\s+deliver|to\s+me|please|yet))?|\bplease)$", re.IGNORECASE,
+)
 _DISH_STATUS = (
     re.compile(
         r"^(?:please\s+)?(?:track|where(?:'s|\s+is))\s+my\s+(?P<dish>.+?)\s+order$",
@@ -101,7 +168,7 @@ _SIDE_EFFECT = re.compile(
     re.IGNORECASE,
 )
 _HINGLISH = re.compile(
-    r"\b(?:mera|mere|meri|kaha[n]?|kab|aayeg[ai]|ayeg[ai]|batao|kya|kar\s*do|karo|bhai|hai|hua)\b",
+    r"\b(?:mera|mere|meri|kaha[n]?|kab|aayeg[ai]|ayeg[ai]|batao|kya|kar\s*do|karo|bhai|hai|hua|kitn[aei]|lageg[ai]|samay|der)\b",
     re.IGNORECASE,
 )
 _EXPLICIT_TARGET = re.compile(
@@ -133,6 +200,7 @@ _HINDI_DISHES = {
     "रसमलाई": "rasmalai",
     "वड़ा पाव": "vada pav",
     "पाव भाजी": "pav bhaji",
+    "वडा पाव": "vada pav",
 }
 
 
@@ -144,6 +212,9 @@ class OrderRequest:
     language: Language = "en"
     eta: bool = False
     qualifier: Literal["latest", "focus"] | None = None
+    # Additional exact read filters. Never use them to authorize cancellation.
+    dish: str | None = None
+    venue: str | None = None
 
 
 @dataclass(frozen=True)
@@ -240,6 +311,84 @@ def _target(
     return "current", None
 
 
+def _trim_read_name(value: str) -> str:
+    return _TIMING_TAIL.sub("", value.strip()).strip(" ,;?.!")
+
+
+def _read_names(text: str) -> tuple[str | None, str | None, bool]:
+    """Bounded exact dish/venue referents from an explicit receipt question.
+
+    Never match these against the live menu. The immutable owned receipt is
+    the only source from which a named tracking reference may be resolved.
+    """
+    if past := _PAST_ORDER.search(text):
+        # Past-tense references may put the exact name before or after
+        # "I ordered". Consume only recognized grammatical scaffolding;
+        # anything else must be grounded in the receipt, never dropped.
+        before = _TIME_NAME_LEAD.sub("", text[:past.start()].strip())
+        before = re.sub(r"\s+(?:that|which)$", "", before.strip(), flags=re.IGNORECASE)
+        after = text[past.end():].strip(" ,;?.!")
+        cues = [m.start() for pattern in (_ETA_CUE, _STATUS_CUE) if (m := pattern.search(after))]
+        if cues:
+            after = after[:min(cues)].strip(" ,;?.!")
+        after = _PAST_MODIFIER.sub("", after).strip(" ,;?.!")
+        after = re.sub(r"\s+(?:just\s+(?:right\s+)?now|right\s+now|earlier|today|recently|please)$", "", after, flags=re.IGNORECASE)
+        if after.casefold() in {"it", "that", "take", "arrive", "arrives", "come", "comes", "be delivered"}:
+            after = ""
+        before = re.sub(r"^(?:my|the|our)\s+", "", before, flags=re.IGNORECASE)
+        after = re.sub(r"^(?:my|the|our)\s+", "", after, flags=re.IGNORECASE)
+        generic = {"", "order", "food", "it", "that", "this", "i", "we"}
+        named = [x for x in (before, after) if x.casefold() not in generic]
+        # Do not silently drop the second competing subject or a clause
+        # that cannot be grounded to one exact receipt name.
+        if len(named) > 1:
+            return None, None, False
+        if not named:
+            return None, None, True
+        name = named[0]
+        pair = re.fullmatch(r"(.+?)\s+(?:from|at)\s+(.+)", name, re.IGNORECASE)
+        if pair:
+            dish, venue = pair[1].strip(), pair[2].strip()
+            if dish.casefold() in {"order", "food", "it", "that", "this"}:
+                return None, venue, True
+            return dish, venue, True
+        return name, None, True
+    named_dish = None
+    if possessive := _POSSESSIVE_DISH.search(text):
+        name = (possessive["dish"] or possessive["hi"]).strip()
+        name = re.sub(r"\s+(?:ka|ke|ki|का|के|की)$", "", name, flags=re.IGNORECASE)
+        if name.casefold() not in {"last", "latest", "most recent", "previous", "current", "this", "that"}:
+            named_dish = name
+    # If a named reference accompanies an exact order ID, both must agree.
+    # A conflicting dish/restaurant is never silently ignored in favor of ID.
+    if (explicit := _explicit_id(text)) and explicit[0] == "id" and explicit[1]:
+        ident = re.escape(explicit[1])
+        suffix = re.search(rf"(?<![\w-]){ident}\s+(?P<sep>from|at|of|for)\s+(?P<name>.+)", text, re.IGNORECASE)
+        if suffix:
+            name = _trim_read_name(suffix["name"])
+            if suffix["sep"].casefold() in {"from", "at"}:
+                return named_dish, name, True
+            if pair := re.fullmatch(r"(.+?)\s+(?:from|at)\s+(.+)", name, re.IGNORECASE):
+                return pair[1], pair[2], named_dish is None or _name(named_dish) == _name(pair[1])
+            return name, None, named_dish is None or _name(named_dish) == _name(name)
+        # Strip only the syntactically recognized explicit ID from a
+        # preceding named reference, retaining any exact dish or venue.
+        text = re.sub(rf"\s+(?:#|(?:id|number)\s*[:#]?\s*)?{ident}(?=\s|$|[?.,!])", "", text)
+    if venue := _VENUE_STATUS.search(text):
+        return named_dish, _trim_read_name(venue["venue"]), True
+    for pattern in _DISH_STATUS:
+        if match := pattern.search(text):
+            name = _trim_read_name(match["dish"])
+            # Relative order selectors are not literal dish names. Keep the
+            # pre-existing latest/focus resolver authoritative for them.
+            if name.casefold() in {"last", "latest", "most recent", "previous", "current", "the", "this", "that"}:
+                continue
+            if pair := re.fullmatch(r"(.+?)\s+(?:from|at)\s+(.+)", name, re.IGNORECASE):
+                return pair[1], pair[2], True
+            return name, None, True
+    return named_dish, None, True
+
+
 def parse_order_request(text: str, *, context: bool = False) -> OrderRequest | None:
     """Read the utterance only; no model response or memory can authorize a write."""
     s = _clean(text)
@@ -248,6 +397,11 @@ def parse_order_request(text: str, *, context: bool = False) -> OrderRequest | N
     language = _language(s)
     has_order = re.search(_ORDER, s, re.IGNORECASE) is not None
     cancel_cue = re.search(_CANCEL, s, re.IGNORECASE) is not None
+    # An exact status question after cancellation is a receipt read, not a
+    # disguised cancellation command. A pronoun requires visible context.
+    if (has_order or context) and _CANCEL_STATUS.fullmatch(s):
+        target, value = _target(s, context=context) if has_order else ("focus", None)
+        return OrderRequest("track", target, value, language)
     if cancel_cue and (has_order or (context and re.search(r"\bit\b|इसे|उसको", s))):
         # A question mark anywhere, a conditional, a negation/retraction, a
         # trailing noun such as `tracking`, and every compound phrase fail
@@ -269,11 +423,23 @@ def parse_order_request(text: str, *, context: bool = False) -> OrderRequest | N
             qualifier=relative if target == "id" else None,
         )
 
+    eta = bool(_ETA_CUE.search(s))
+    followup_eta = bool(_ETA_FOLLOWUP.fullmatch(s))
+    followup_location = bool(_LOCATION_FOLLOWUP.fullmatch(s))
+    # The existing order-status cues retain their meaning; new time queries
+    # are admitted only with a past/possessive/explicit-order anchor or an
+    # immediate complete deictic reference, not a prospective food action.
+    past_read = bool(_PAST_ORDER.search(s) and (eta or _STATUS_CUE.search(s)))
+    # A time filter for a not-yet-placed order stays in the browse workflow,
+    # even if a prior order exists. An explicit ID remains an owned read.
+    if eta and _PROSPECTIVE_TIME.search(s) and not _explicit_id(s) and not past_read:
+        return None
+    owned_time_ref = eta and bool(_ORDER_REF.search(s) or (has_order and _explicit_id(s)))
     status_read = bool(has_order and _STATUS_CUE.search(s)) or bool(
-        _FOOD_STATUS.fullmatch(s)
+        _FOOD_STATUS.fullmatch(s) or owned_time_ref or past_read
     )
     followup_read = context and bool(
-        _FOLLOWUP.fullmatch(s) or _FOLLOWUP_DISH.fullmatch(s)
+        _FOLLOWUP.fullmatch(s) or _FOLLOWUP_DISH.fullmatch(s) or followup_eta or followup_location
     )
     dish_read = any(p.fullmatch(s) for p in _DISH_STATUS[2:])
     if not (status_read or followup_read or dish_read):
@@ -284,12 +450,24 @@ def parse_order_request(text: str, *, context: bool = False) -> OrderRequest | N
         # No mixed read/write dispatch: the user can issue separate commands.
         return OrderRequest("clarify", language=language)
     target, value = _target(s, context=context)
-    eta = bool(re.search(r"\b(?:how\s+long|when\s+will|kab)\b|कब", s, re.IGNORECASE))
+    if context and (followup_eta or followup_location):
+        target, value = "focus", None
+    dish, venue = (None, None)
+    if owned_time_ref or past_read or (status_read and has_order and _ORDER_REF.search(s)):
+        dish, venue, grounded_shape = _read_names(s)
+        if not grounded_shape:
+            return OrderRequest("track", "invalid", language=language, eta=eta)
+        if target not in {"id", "invalid", "latest", "focus"}:
+            if dish is not None:
+                target, value = "dish", dish
+            elif venue is not None:
+                target, value = "venue", venue
     relative = _relative(s)
     if relative == "conflict":
         return OrderRequest("clarify", language=language)
     return OrderRequest(
-        "track", target, value, language, eta, relative if target == "id" else None
+        "track", target, value, language, eta, relative if target == "id" else None,
+        dish=dish, venue=venue,
     )
 
 
@@ -332,6 +510,15 @@ def select_owned_order(
             d.Preview.cart == cart_id
         )
     query = query.order_by(d.Order.created.desc(), d.Order.id.desc())
+    def matches_reference(row):
+        if request.dish is not None and not _dish_matches(request.dish, row):
+            return False
+        if request.venue is not None:
+            venue = _name(request.venue)
+            if not venue or _name(str((row.snapshot or {}).get("restaurant", ""))) != venue:
+                return False
+        return True
+
     if request.target == "invalid":
         return OrderSelection(reason="unavailable")
     if request.target in {"id", "focus"}:
@@ -339,7 +526,7 @@ def select_owned_order(
         if not identifier:
             return OrderSelection(reason="ambiguous")
         order = db.scalar(query.where(d.Order.id == identifier))
-        if order is None:
+        if order is None or not matches_reference(order):
             return OrderSelection(reason="unavailable")
         # An explicit ID must agree with every relative reference in the
         # utterance; an old ID cannot override 'latest' or 'this order'.
@@ -352,7 +539,9 @@ def select_owned_order(
         return OrderSelection(order.id)
     if request.target == "latest":
         order = db.scalar(query.limit(1))
-        return OrderSelection(order.id) if order else OrderSelection(reason="missing")
+        if order is None:
+            return OrderSelection(reason="missing")
+        return OrderSelection(order.id) if matches_reference(order) else OrderSelection(reason="unavailable")
 
     # Bound generic/history inspection. An incomplete candidate set cannot
     # safely resolve a supposedly unique target. Explicit IDs still work.
@@ -368,6 +557,7 @@ def select_owned_order(
             for row in orders
             if venue and _name(str((row.snapshot or {}).get("restaurant", ""))) == venue
         ]
+    orders = [row for row in orders if matches_reference(row)]
     if not orders:
         return OrderSelection(
             reason="unavailable" if request.target in {"dish", "venue"} else "missing"
@@ -405,4 +595,11 @@ def order_reply(receipt: dict, request: OrderRequest) -> str:
             message += f" Order karte waqt delivery estimate {eta} minute tha."
         else:
             message += f" ऑर्डर करते समय डिलीवरी का अनुमान {eta} मिनट था।"
+    if request.eta and state not in {"delivered", "cancelled"}:
+        if request.language == "en":
+            message += " I don't have a live remaining-time estimate."
+        elif request.language == "hinglish":
+            message += " Live remaining time available nahi hai."
+        else:
+            message += " अभी बचे हुए समय का लाइव अनुमान उपलब्ध नहीं है।"
     return message
