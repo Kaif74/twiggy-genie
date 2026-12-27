@@ -718,7 +718,8 @@ class Turn:
             else:
                 guidance = "Use the cart’s Remove controls first. Afterwards, ask for your next item."
             return result("I haven’t cleared or changed any items. These need separate actions. " + guidance, "clarify")
-        if full and re.search(
+        swap = named_swap(self.text, d.DISH, d.REST)
+        if full and not (swap and swap.single_unit) and re.search(
             r"\b(?:add|order|remove|swap|replace|increase|decrease|make)\b.*\b(?:and|aur|then)\s+"
             r"(?:(?:then|also|please) )?(?:add|remove|order|swap|replace|double|make|increase|decrease|isko|ise)\b", s,
         ):
@@ -734,7 +735,6 @@ class Turn:
             self.discard_question()
             self.retire_options()
             return await self.order_request(order_request, order_focus)
-        swap = named_swap(self.text)
         if swap and not comparative_swap(swap):
             if multi_target_replacement(swap.replacement, d.DISH, d.REST):
                 self.discard_question()
@@ -752,7 +752,7 @@ class Turn:
                 return result("Which exact cart item should I replace? Say ‘swap [item] for [replacement]’.", "clarify")
             self.discard_question()
             return await self.start_named_swap(swap)
-        if swap_shaped(self.text) and not comparative_swap(swap):
+        if swap_shaped(self.text, d.DISH, d.REST) and not comparative_swap(swap):
             self.discard_question()
             self.retire_options()
             return result("Please give one exact cart item and replacement. I haven’t changed your cart.", "clarify")
@@ -1394,7 +1394,19 @@ class Turn:
         cart = await self.tool("view_cart", **self.scope)
         if not cart["ok"] or cart["closed"]:
             return result(cart.get("message") or "The cart is unavailable.", "blocked")
+        if request.literal_repair and (
+            self.admission is None or self.admission.selection is not None
+            or cart["revision"] != self.admission.cart_revision
+        ):
+            return result("The cart changed. Review your cart and ask for a new replacement.", "clarify")
         owned = [item for item in cart["items"] if item["mine"]]
+        if request.previous_line and (
+            len(cart["items"]) != 1 or len(owned) != 1
+            or self.admission.previous_cart_line != (
+                owned[0]["line_id"], owned[0]["dish_id"], owned[0]["quantity"],
+            )
+        ):
+            return result("Review your cart and name the exact item to replace. Your cart is unchanged.", "clarify")
         if request.target:
             phrase, venue, valid = split_venue(request.target, d.REST)
             ids = exact_dish_ids(phrase, d.DISH) if valid else set()
@@ -1405,6 +1417,15 @@ class Turn:
             return result("Which exact item of your own cart should I replace?", "clarify")
         if len(owned) > 100:
             return result("Please name one exact cart item and its replacement.", "clarify")
+        if request.single_unit and (len(owned) != 1 or owned[0]["quantity"] != 1):
+            # "Remove X and add Y" is a safe atomic substitute only when
+            # the complete source is one item; do not silently preserve or
+            # change an unrequested quantity. A fresh explicit swap can
+            # express preservation of a larger line count instead.
+            return result(
+                "Name one exact item with quantity one, or ask me to swap a named cart item while keeping its quantity. Your cart is unchanged.",
+                "clarify",
+            )
         if len(owned) != 1 or ambiguous_reference:
             question = ReplacementQuestion(
                 **scope_fields(self.user, cart), stage="line", lines=line_options(owned),

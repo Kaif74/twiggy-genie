@@ -717,11 +717,16 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
             except Exception:  # noqa: BLE001 - never alter legacy admission
                 shadow = None
         from .cart_actions import literal_followup_quantity
+        from .swap_intents import named_swap
 
         literal_edit = literal_followup_quantity(text)
+        replacement = named_swap(text, d.DISH, d.REST)
         prior_line = (
             _previous_cart_line(db, chat, c, user, d.now())
-            if literal_edit is not None and not literal_edit.target and selection is None
+            if selection is None and (
+                (literal_edit is not None and not literal_edit.target)
+                or (replacement is not None and replacement.previous_line)
+            )
             else None
         )
         # A new turn supersedes this visible scope, not other tabs.
