@@ -470,13 +470,32 @@ def materialize_legacy_outcome(
         else:
             values["evidence_complete"] = False
     options = reply.get("options")
-    if isinstance(options, list):
+    if kind == "no_match":
+        # The committed graph's explicit no-match outcome emits no cards,
+        # normally omitting the options key. Its observed result count is
+        # zero, not unknown. Contradictory/malformed payloads remain incomplete.
+        if "options" not in reply or (type(options) is list and not options):
+            values["result_ids"] = []
+            values["result_count"] = 0
+        else:
+            values["evidence_complete"] = False
+    elif isinstance(options, list):
         ids = [item.get("id") for item in options if isinstance(item, dict)]
-        if len(ids) == len(options) <= 16 and all(type(did) is str for did in ids):
+        valid_ids = all(
+            type(did) is str and len(did) == 5 and did.startswith("D")
+            and did[1:].isascii() and did[1:].isdigit() for did in ids
+        )
+        if (
+            len(ids) == len(options) <= 16
+            and valid_ids and len(set(ids)) == len(ids)
+            and (kind != "options" or bool(ids))
+        ):
             values["result_ids"] = ids
             values["result_count"] = len(ids)
         else:
             values["evidence_complete"] = False
+    elif kind == "options":
+        values["evidence_complete"] = False
     # P4's read comparator receives the actual persisted browse frame, not an
     # inferred one. Compatibility during stacked independent review: only
     # fields defined by the current LegacyOutcome contract are populated.

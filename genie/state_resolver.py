@@ -1956,6 +1956,17 @@ def _resolve_validated(proposal, context: ImmutableTurnContext, original_evidenc
             result = _resolve_browse_act(act, context)
         else:
             result = _resolve_refine_act(act, context)
+        # The proposal language is presentation-only. A fresh Hindi or mixed
+        # turn should not be reset to English, and an English refinement can
+        # switch the reply language without dropping inherited search slots.
+        # An undetermined proposal leaves the established/default language.
+        if result.decision.kind == "read_plan" and proposal.language != "und":
+            language = "hi" if proposal.language in ("hi", "mixed") else "en"
+            browse = result.proposed_browse.model_copy(update={"language": language})
+            result = result.model_copy(update={
+                "decision": result.decision.model_copy(update={"browse": browse}),
+                "proposed_browse": browse,
+            })
         if pending_issue_clear:
             result = result.model_copy(update={"pending_action": "clear"})
         return result
