@@ -207,12 +207,13 @@ def test_strict_tool_response():
 
 
 async def test_read_cannot_replace_dish_or_budget(chat, monkeypatch):
-    provider(monkeypatch, ("browse", "food", 250), ("browse", "dosa", 500))
+    provider(monkeypatch, ("browse", "food", 300), ("browse", "dosa", 500))
     for _ in range(2):
-        answer = await ask(chat, "show dosa under 250")
+        answer = await ask(chat, "show dosa under 300")
         assert answer["usage"]["conversation_path"] == "read_fallback"
+        assert answer["options"]
         assert all(
-            "dosa" in item["name"].casefold() and item["price"] < 250
+            "dosa" in item["name"].casefold() and item["price"] < 300
             for item in answer["options"]
         )
     assert not (await chat.get("/api/cart")).json()["items"]
