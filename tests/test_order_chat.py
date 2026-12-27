@@ -823,12 +823,8 @@ async def test_exact_user_full_transcript(client, monkeypatch, mode):
     view = uuid4().hex
     async with a.app.router.lifespan_context(a.app):
         raw_transcript = []
-        for prompt in [
-            "hi kaise ho?",
-            "any dessert under 240",
-            "add 2 gulab jamun",
-            "Yes",
-        ]:
+
+        async def turn(prompt):
             ans = await speak(client, raw, prompt, view=view)
             # Keep synthetic ids, card names/prices and kind, no account/profile.
             raw_transcript.append(
@@ -844,7 +840,30 @@ async def test_exact_user_full_transcript(client, monkeypatch, mode):
                     "order": ans.get("order") or None,
                 }
             )
-        placed = ans
+            return ans
+
+        await turn("hi kaise ho?")
+        options = await turn("any dessert under 240")
+        # The original reported transcript silently substituted a different
+        # ₹187 Gulab Jamun. The corrected current-card path binds the actual
+        # shown ₹148 D0169 and refuses two units under the ₹240 limit.
+        assert [(x["id"], x["price"]) for x in options["options"]
+                if "gulab jamun" in x["name"].casefold()] == [("D0169", 148)]
+        before = snapshot(raw)
+        blocked = await turn("add 2 gulab jamun")
+        assert blocked["kind"] == "clarify", raw_transcript
+        assert "₹148" in blocked["text"] and "₹296" in blocked["text"]
+        assert snapshot(raw) == before, raw_transcript
+        assert (await turn("Yes"))["kind"] == "clarify", raw_transcript
+        assert snapshot(raw) == before, raw_transcript
+
+        # Continue the unchanged tracking scenario with a deliberately
+        # authorized single unit of the exact visible SKU within that cap.
+        preview = await turn("add 1 D0169")
+        assert preview["kind"] == "preview", raw_transcript
+        lines = snapshot(raw)["lines"]
+        assert [(line[1], line[2]) for line in lines] == [("D0169", 1)]
+        placed = await turn("Yes")
         assert placed.get("kind") == "order" and placed.get("order", {}).get(
             "order_id"
         ), raw_transcript

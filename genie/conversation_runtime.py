@@ -1,11 +1,10 @@
 """Opt-in chat bridge. Provider proposals never contain commerce arguments."""
 
-import json
 import os
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .browse import BrowseResolution, BrowseTask, resolve_browse
 from .intent import model_config, request_tool
@@ -13,9 +12,9 @@ from .state_resolver import resolve_state
 from .turn_actions import plan_write
 from .turn_compiler import compile_plan
 from .turn_context import build_turn_context, literal_budget_claims
-from .turn_interpreter import interpret_turn
+from .turn_interpreter import decode_tool_object, interpret_turn, make_failure
 from .turn_reads import prepare_read_turn
-from .turn_types import ProposedTurnV1
+from .turn_types import InterpretationFailure, ProposedTurnV1
 
 _PRICE = r"(?:under ₹?[1-9]\d{0,4}|[1-9]\d{0,4} ke under)"
 _READ = re.compile(
@@ -80,6 +79,24 @@ def route_search(frame, text, inferred, usage):
     )
     usage["conversation_path"] = "grounded_search"
     return resolved
+
+
+def presentation_language(text):
+    """Ground presentation language in the current literal utterance only.
+
+    This is never an action, quantity, budget or catalogue authority. A
+    numeric-only answer does not reset an established language; an explicit
+    English or Hinglish turn can switch it without another model call.
+    """
+    if re.search(r"[\u0904-\u0939\u0958-\u0961]", text):
+        return "hi"
+    if re.search(
+        r"\b(?:kuchh?|meetha|mitha|mithai|hai\s+kya|ke\s+under|ke\s+andar|"
+        r"isko|ise|iski|kar\s*do|karo|mujhe|chahiye|ek\s+aur|teekha|tikha|"
+        r"se\s+kam|se\s+upar|se\s+neeche)\b", text, re.IGNORECASE,
+    ):
+        return "mixed"
+    return "en" if re.search(r"\b[A-Za-z]{2,}\b", text) else "und"
 
 
 class Interpretation(BaseModel):
@@ -171,31 +188,38 @@ class Interpretation(BaseModel):
         else:
             raise ValueError
         return ProposedTurnV1.model_validate(
-            {"schema_version": 1, "language": "und", "acts": [a]}
+            {"schema_version": 1, "language": presentation_language(text), "acts": [a]}
         )
 
 
-def _unique(pairs):
-    if len(dict(pairs)) != len(pairs):
-        raise ValueError
-    return dict(pairs)
+class BridgeDecodeError(ValueError):
+    """Typed, sanitized provider decoding failure; no raw output in errors."""
+
+    def __init__(self, failure: InterpretationFailure):
+        self.failure = failure
+        super().__init__(failure.code)
 
 
 def decode(data):
-    (choice,) = data["choices"]
-    message = choice["message"]
-    (call,) = message["tool_calls"]
-    if (
-        choice["finish_reason"] != "tool_calls"
-        or call["type"] != "function"
-        or message.get("refusal")
-        or message.get("content")
-        or call["function"]["name"] != "interpret_turn"
-    ):
-        raise ValueError
-    return Interpretation.model_validate(
-        json.loads(call["function"]["arguments"], object_pairs_hook=_unique)
-    )
+    arguments = decode_tool_object(data, tool_name="interpret_turn")
+    if isinstance(arguments, InterpretationFailure):
+        raise BridgeDecodeError(arguments)
+    try:
+        return Interpretation.model_validate(arguments)
+    except (ValidationError, TypeError, ValueError):
+        raise BridgeDecodeError(make_failure("invalid_proposal")) from None
+
+
+# The HTTP transport gives this strict decoder the original bytes instead of
+# first calling response.json(), which would silently discard duplicate keys.
+decode.requires_raw_response = True
+
+
+def _failure_code(error):
+    return error.failure.code if type(error) is BridgeDecodeError else None
+
+
+decode.failure_code = _failure_code
 
 
 async def propose(text, usage, user_id, kind):

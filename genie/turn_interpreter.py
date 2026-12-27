@@ -483,8 +483,13 @@ def _decode_arguments(arguments):
     return make_failure("invalid_arguments")
 
 
-def decode_wire_output(raw):
-    """Validate one provider response envelope and decode its single tool call."""
+def validate_tool_arguments(raw, *, tool_name):
+    """Validate the bounded provider envelope and return its single argument payload.
+
+    Schema-specific argument decoding remains a separate pure step. Both the
+    frozen proposal wire format and the compact conversation bridge share
+    these exact checks; neither can silently accept a weaker envelope.
+    """
     envelope, failure = _decode_envelope(raw)
     if failure is not None:
         return failure
@@ -545,11 +550,43 @@ def decode_wire_output(raw):
     function = call.get("function")
     if not isinstance(function, dict):
         return make_failure("invalid_response")
-    if function.get("name") != tt.TOOL_NAME:
+    if function.get("name") != tool_name:
         return make_failure("wrong_function")
     if "arguments" not in function or function.get("arguments") is None:
         return make_failure("missing_arguments")
-    return _decode_arguments(function["arguments"])
+    return function["arguments"]
+
+
+def decode_wire_output(raw):
+    """Validate one provider response envelope and decode its single tool call."""
+    arguments = validate_tool_arguments(raw, tool_name=tt.TOOL_NAME)
+    if isinstance(arguments, tt.InterpretationFailure):
+        return arguments
+    return _decode_arguments(arguments)
+
+
+def decode_tool_object(raw, *, tool_name):
+    """Decode a live function-call JSON object before schema-specific validation.
+
+    Live provider arguments must be JSON text, not an already parsed mapping.
+    The shared strict JSON parser applies the same bounds, duplicate-key,
+    Unicode, shape, finite-number and nesting checks as P1.
+    """
+    arguments = validate_tool_arguments(raw, tool_name=tool_name)
+    if isinstance(arguments, tt.InterpretationFailure):
+        return arguments
+    if type(arguments) is not str:
+        return make_failure("invalid_arguments")
+    if len(arguments) > MAX_ARGUMENTS_CHARS:
+        return make_failure("oversized_output")
+    value, failure = _strict_loads(
+        arguments, max_chars=MAX_ARGUMENTS_CHARS, shape_code="invalid_proposal",
+    )
+    if failure is not None:
+        return failure
+    if not isinstance(value, dict):
+        return make_failure("non_object_json")
+    return value
 
 
 def _plain_instance(value):

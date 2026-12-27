@@ -234,6 +234,11 @@ async def request_tool(body, usage, user_id, config, decode):
                 path, json=body, headers={"Authorization": f"Bearer {key}"}
             )
             res.raise_for_status()
+            raw_decode = getattr(decode, "requires_raw_response", False) is True
+            # The strict typed bridge validates original provider bytes
+            # before ordinary JSON parsing can erase duplicate-key evidence.
+            # Legacy decoders retain their existing parsed-mapping contract.
+            intent = decode(res.content) if raw_decode else None
             data = res.json()
             usage["served_model"] = data.get("model")
             usage.update(
@@ -243,7 +248,8 @@ async def request_tool(body, usage, user_id, config, decode):
                     if isinstance(v, int)
                 }
             )
-            intent = decode(data)
+            if not raw_decode:
+                intent = decode(data)
             usage["live"] = True
             return intent
     except (httpx.HTTPError, ValueError, KeyError, AttributeError, IndexError, TypeError) as e:
@@ -253,6 +259,9 @@ async def request_tool(body, usage, user_id, config, decode):
             error=type(e).__name__,
             status=getattr(getattr(e, "response", None), "status_code", None),
         )
+        failure_code = getattr(decode, "failure_code", None)
+        if callable(failure_code) and (code := failure_code(e)):
+            usage["decode_failure"] = code
         return None
 
 

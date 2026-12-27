@@ -187,7 +187,7 @@ def test_strict_tool_response():
             "arguments": '{"operation":"set_total","subject":"","value":2}',
         },
     }
-    message = {"tool_calls": [call]}
+    message = {"role": "assistant", "tool_calls": [call]}
     choice = {"message": message, "finish_reason": "tool_calls"}
     data = {"choices": [choice]}
     assert runtime.decode(data).value == 2
