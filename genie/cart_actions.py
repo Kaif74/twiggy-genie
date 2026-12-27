@@ -113,6 +113,46 @@ def negative_action(text):
     )
 
 
+# Detect a clear mixed with another cart operation only to decline it.
+# A separated cart clause never authorizes a clear or the other operation.
+_CLEAR_CART_CLAUSE = (
+    r"(?:\b(?:clear|empty)\s+(?:(?:my|the|our|this)\s+)?(?:entire\s+)?(?:cart|basket)(?:\s+items)?\b"
+    r"|\b(?:cart|basket)\s+(?:clear|khali|khaali|empty)\s+(?:kar\s*(?:do|dena)|karo)\b"
+    r"|कार्ट\s+(?:खाली|क्लियर)\s+कर\s*(?:दो|देना))"
+)
+_CLEAR_CART_JOIN = r"(?:\s*[,;:.&+]\s*|\s+(?:and(?:\s+then)?|then|but|aur|phir|plus)\s+|\s*(?:और|फिर)\s*)"
+_OTHER_CART_ACTION = (
+    r"(?:\b(?:add|order|get me|remove|swap|replace|make|increase|decrease|double|"
+    r"set|change|show|search|find|browse|checkout|confirm clear)\b|जोड़|हटा|बदल)"
+)
+
+
+def compound_clear_edit(text):
+    """Fail closed on a clear combined with another requested operation."""
+    # Keep explicit newlines as command separators before subject()
+    # normalizes ordinary whitespace. Period/colon are separators too.
+    s = subject(text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "; "))
+    # Once a literal clear clause leads a request, any substantive remainder
+    # is an unsupported compound, including wish phrases and speech without
+    # punctuation. No list of second-action verbs can safely exhaust that.
+    lead = re.match(
+        r"(?:(?:please|actually|now|just|kindly)\s+)*"
+        r"(?:(?:(?:can|could|would|will)\s+you|i (?:want|would like) to)\s+)?"
+        r"(?:(?:please|mera|meri|mere)\s+)*" + _CLEAR_CART_CLAUSE, s,
+    )
+    if lead:
+        tail = s[lead.end():].strip(" ,;:.!?&+-")
+        polite = r"(?:please|now|thanks|thank you|kindly)"
+        return bool(tail and not re.fullmatch(polite + r"(?:\s+" + polite + r")*", tail))
+    # Keep explicit reverse/mixed clear-action clauses fail-closed as well.
+    # This guard only refuses; a standalone clear uses the existing exact
+    # confirmation path and this classifier never grants its authority.
+    return bool(
+        re.search(_CLEAR_CART_CLAUSE + _CLEAR_CART_JOIN + r".{0,240}?" + _OTHER_CART_ACTION, s)
+        or re.search(_OTHER_CART_ACTION + r".{0,240}?" + _CLEAR_CART_JOIN + _CLEAR_CART_CLAUSE, s)
+    )
+
+
 def quantity_operation(text):
     """Only complete supported clauses can authorize a set/increment/multiply."""
     try:
@@ -343,6 +383,18 @@ def visible_choice_reference(text, option_ids, dishes, restaurants):
     # quoted commands. The fullmatches below also reject unconsumed text.
     if negative_action(s) or re.search(r"\b(?:don't|do not|never|not|if|unless|suppose|what if)\b", s):
         return None
+
+    # A conversational affirmative plus an explicit Add verb is a current
+    # card selection, not a checkout approval. Unlike the documented bare
+    # "add it" shortcut, new pronoun forms require exactly one shown item.
+    affirmative_add = re.fullmatch(
+        r"(?:yes|yeah|yep|haan|ha|हाँ|हां)[,]?\s+" + _POLITE
+        + r"add\s+(?:it|this|that|this one|that one)" + _SELECT_SUFFIX, s,
+    )
+    if affirmative_add:
+        if re.search(r"[?？]", text):
+            return ChoiceReference(ambiguous=True, visible_only=True)
+        return ChoiceReference(index=0, requires_unique=True, visible_only=True)
 
     def ordinal(word, quantity=None, read_only=False):
         return ChoiceReference(
