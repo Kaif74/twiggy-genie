@@ -783,6 +783,7 @@ function App() {
   const activeModal = useRef(modal);
   activeModal.current = modal;
   const recoveryAccount = useRef<string | null>(null);
+  const recoveryRead = useRef<{ owner: string; scope: string; cartId: string } | null>(null);
   const checking = useRef(false),
     sending = useRef(false);
   const view = useRef({ user: user?.id, group });
@@ -820,6 +821,13 @@ function App() {
     window.speechSynthesis?.cancel();
   }
   const recoveryPending = recovery === "checking" || recovery === "unavailable";
+  // A current-state read is not a receipt proving that the interrupted action
+  // completed. Only describe a cart read in the account and view it verified.
+  const recoveredCart = recovery === "checked" && historyState === "ready" &&
+    recoveryRead.current?.owner === user?.id && recoveryRead.current?.scope === chatView.current &&
+    recoveryRead.current?.cartId === (group || user?.id) && cart?.cart_id === recoveryRead.current?.cartId
+    ? cart : undefined;
+  const recoveredCount = recoveredCart?.items.reduce((n, item) => n + item.quantity, 0) ?? 0;
 
   // A prepared limit command is bound to the view that requested it. A
   // customer can edit the amount, but must not carry that command into a
@@ -979,7 +987,9 @@ function App() {
     if (checking.current || owner !== view.current.user) return;
     checking.current = true;
     recoveryAccount.current = owner;
+    recoveryRead.current = null;
     const selected = view.current.group;
+    const scope = chatView.current;
     const orderVersion = ++orderRead.current;
     const cartVersion = ++cartRead.current;
     setRecovery("checking");
@@ -988,9 +998,24 @@ function App() {
       const sameAccount = async () =>
         (await api("me")).id === owner && view.current.user === owner;
       if (!(await sameAccount())) throw Error("Account changed");
-      async function readCart(path: string): Promise<Basket> {
+      async function readCart(path: string, expectedCart: string): Promise<Basket> {
         const basket = await api(path);
-        if (!Array.isArray(basket?.items)) throw Error("Cart unavailable.");
+        const integer = (value: unknown, minimum = 0): value is number =>
+          typeof value === "number" && Number.isSafeInteger(value) && value >= minimum;
+        // A successful transport alone does not qualify malformed/faulted data
+        // to describe the current cart or enable a new Review action.
+        if (!Array.isArray(basket?.items) || basket.cart_id !== expectedCart ||
+            !integer(basket.total) || !integer(basket.revision) || !integer(basket.budget) ||
+            typeof basket.host !== "boolean" || typeof basket.closed !== "boolean" ||
+            typeof basket.group !== "boolean" || !Array.isArray(basket.blockers) ||
+            !basket.blockers.every((item: unknown) => typeof item === "string") ||
+            !Array.isArray(basket.members) || !basket.members.every((item: unknown) => typeof item === "string") ||
+            !basket.items.every((line: Line) => line && typeof line.line_id === "string" &&
+              typeof line.name === "string" && integer(line.quantity, 1) && integer(line.subtotal) &&
+              typeof line.mine === "boolean" && typeof line.shared === "boolean" &&
+              typeof line.contributor === "string") ||
+            basket.total !== basket.items.reduce((sum: number, line: Line) => sum + line.subtotal, 0))
+          throw Error("Cart unavailable or changed.");
         return basket;
       }
       const results = await Promise.allSettled([
@@ -998,10 +1023,10 @@ function App() {
           if (!Array.isArray(list)) throw Error("Order history unavailable.");
           return list;
         }),
-        readCart("cart" + (selected ? "?cart_id=" + selected : "")).then(
+        readCart("cart" + (selected ? "?cart_id=" + selected : ""), selected || owner).then(
           async (basket) => {
             if (selected && basket.closed)
-              return { basket: await readCart("cart"), closed: true };
+              return { basket: await readCart("cart", owner), closed: true };
             return { basket, closed: false };
           },
         ),
@@ -1009,6 +1034,7 @@ function App() {
       if (
         !(await sameAccount()) ||
         selected !== view.current.group ||
+        scope !== chatView.current ||
         orderVersion !== orderRead.current ||
         cartVersion !== cartRead.current
       )
@@ -1030,11 +1056,10 @@ function App() {
           share(false);
         }
       }
-      setRecovery(
-        history.status === "fulfilled" && basket.status === "fulfilled"
-          ? "checked"
-          : "unavailable",
-      );
+      if (history.status === "fulfilled" && basket.status === "fulfilled") {
+        recoveryRead.current = { owner, scope: chatView.current, cartId: basket.value.basket.cart_id };
+        setRecovery("checked");
+      } else setRecovery("unavailable");
     } catch {
       if (owner === view.current.user) {
         if (orderVersion === orderRead.current) {
@@ -1050,6 +1075,7 @@ function App() {
   useEffect(() => {
     if (recoveryAccount.current && recoveryAccount.current !== user?.id) {
       recoveryAccount.current = null;
+      recoveryRead.current = null;
       setRecovery(null);
     }
   }, [user?.id]);
@@ -1919,9 +1945,20 @@ function App() {
                   ? "Checking order history and cart. An action may already have completed."
                   : recovery === "unavailable"
                     ? "Could not verify the last action. Orders may still exist. Retry the status check before continuing."
-                    : "Order history and cart refreshed. Check them, then review the current cart or start a new chat before continuing."}
+                    : recoveredCart
+                      ? `Order history and cart refreshed. Your current cart ${recoveredCount
+                          ? `has ${recoveredCount} ${recoveredCount === 1 ? "item" : "items"} totaling ₹${recoveredCart.total}`
+                          : "is empty"}. This does not confirm the interrupted action. Review the current cart or check your order history before trying again.`
+                      : "The cart or chat changed after the check. Check the current cart and order history before continuing."}
               </p>
-              {recovery === "unavailable" && user && (
+              {recovery === "checked" && recoveredCart && recoveredCount > 0 && recoveredCart.host &&
+                !recoveredCart.closed && !recoveredCart.blockers.length && (
+                  <button type="button" disabled={busy || resetInFlight || sessionChanging}
+                    onClick={() => send("Review cart")}>
+                    Review current cart
+                  </button>
+                )}
+              {(recovery === "unavailable" || (recovery === "checked" && !recoveredCart)) && user && (
                 <button onClick={() => reconcileInterruptedTurn(user.id)}>
                   Retry status check
                 </button>
