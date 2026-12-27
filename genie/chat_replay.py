@@ -20,6 +20,7 @@ from . import db as d
 from .catalog import catalogue
 from .history_epoch import CAPABILITY_EPOCH, memory_epoch, memory_epoch_matches
 from .pending import (
+    PENDING_TTL,
     BudgetQuestion,
     CardChoiceQuestion,
     CheckoutFirst,
@@ -60,6 +61,8 @@ class Admission:
     # In-memory shadow-only observation envelope; never persisted or used by commerce.
     shadow: dict | None = None
     active: dict | None = None
+    # Exact, recent previous cart line displayed in this visible chat.
+    previous_cart_line: tuple[str, str, int] | None = None
 
 
 def hash_object(value):
@@ -379,6 +382,35 @@ def _shadow_state(db, c, owner, memory, lines):
     }
 
 
+def _previous_cart_line(db, chat, c, user, now):
+    """One recent owned line from the actual durable, same-view cart reply."""
+    old = db.get(d.ChatRequest, chat.last_id) if chat.last_id else None
+    if (
+        old is None or old.status != "done" or old.owner != user.id
+        or old.cart != c.id or old.chat_scope != chat.id
+        or old.generation != chat.generation or old.revision != chat.revision
+        or old.cart_revision != c.revision
+        or old.reply_expires is None or old.reply_expires <= now
+        or not old.created <= now < old.created + PENDING_TTL
+        or not isinstance(old.reply, dict) or old.reply.get("kind") not in ("cart", "preview")
+    ):
+        return None
+    cart = old.reply.get("cart")
+    if not isinstance(cart, dict) or cart.get("cart_id") != c.id or cart.get("revision") != c.revision:
+        return None
+    items = cart.get("items")
+    if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+        return None
+    line = items[0]
+    if (
+        line.get("mine") is not True or not isinstance(line.get("line_id"), str)
+        or not isinstance(line.get("dish_id"), str) or type(line.get("quantity")) is not int
+        or not 1 <= line["quantity"] <= 100
+    ):
+        return None
+    return line["line_id"], line["dish_id"], line["quantity"]
+
+
 def _shadow_cards(db, chat, c, user, now):
     """Prove the *previous displayed* cards from its scoped durable reply.
 
@@ -684,6 +716,14 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
                     shadow = _shadow_admission(db, c, chat, user, rid, payload, text)
             except Exception:  # noqa: BLE001 - never alter legacy admission
                 shadow = None
+        from .cart_actions import literal_followup_quantity
+
+        literal_edit = literal_followup_quantity(text)
+        prior_line = (
+            _previous_cart_line(db, chat, c, user, d.now())
+            if literal_edit is not None and not literal_edit.target and selection is None
+            else None
+        )
         # A new turn supersedes this visible scope, not other tabs.
         discard_visible_reply(db, chat)
         chat.busy = d.now() + LEASE_SECONDS
@@ -702,7 +742,7 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
             user.id, c.id, key, rid, chat.revision, chat.generation,
             raw_lease, dict(chat.state), view_id, selection, c.revision,
             payload, enabled, memory_epoch(preferences) if enabled else None,
-            getattr(user, "version", None), shadow, active,
+            getattr(user, "version", None), shadow, active, prior_line,
         )
 
 
