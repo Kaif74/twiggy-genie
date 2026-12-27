@@ -39,6 +39,8 @@ from .cart_actions import (
     ground_replacement,
     line_matches_target,
     literal_add_clause,
+    literal_followup_quantity,
+    natural_cart_request,
     natural_line_edit,
     negated_removal,
     negative_action,
@@ -600,7 +602,8 @@ class Turn:
                 self.retire_options()
                 return problem
             return {"phase": "approval"}
-        if s in CART_READ:
+        cart_request = natural_cart_request(self.text)
+        if s in CART_READ or cart_request == "read":
             if isinstance(self.question, (CheckoutFirst, CheckoutSecond, BudgetQuestion, CardChoiceQuestion)):
                 self.discard_question()
             cart = await self.tool("view_cart", **self.scope)
@@ -616,6 +619,8 @@ class Turn:
             # Keep typed line/read-offer questions, but a prior recommendations
             # list is no longer implicit authority for "add it"/ordinal picks.
             self.retire_options()
+            if cart_request == "read" and "order total" in s and (order_focus or not cart["items"]):
+                return result("Do you mean a placed order or the current cart? Name its order ID or ask for the cart total.", "clarify")
             return result(f"Your cart totals ₹{cart['total']}.", "cart", cart=cart)
         # Social turns are a local read-only acknowledgement, not a food
         # inference. Preserve the current read task and safe questions, but
@@ -697,6 +702,11 @@ class Turn:
             self.discard_question()
             self.retire_options()
             return result("Please ask for one cart change at a time. I haven’t changed any items.", "clarify")
+        if cart_request == "review":
+            # The complete literal request asks for a current quote only.
+            # Existing review policy, capability generation and subsequent
+            # checkout confirmation remain unchanged.
+            return {"phase": "review"}
         if order_request is not None:
             self.discard_question()
             self.retire_options()
@@ -796,6 +806,8 @@ class Turn:
                     return result("The cart changed. Review it again.", "clarify")
                 return result("Which cart item should I change? Use its exact name or code.", "clarify")
             self.discard_question()
+        if literal_edit := literal_followup_quantity(self.text):
+            return await self.edit_literal_followup(literal_edit)
         if choice_error is not None:
             self.retire_options()
             return result(choice_error, "clarify")
@@ -1213,6 +1225,42 @@ class Turn:
         if scope != "order_hard_cap" or amount is None:
             return stale
         return scope, change, amount
+
+    async def edit_literal_followup(self, edit):
+        """Use the ordinary cart edit fence; never reinterpret a referent as ADD."""
+        self.discard_question()
+        self.retire_options()
+        if self.admission is None or self.admission.selection is not None:
+            return result("Review your cart and name the exact item first.", "clarify")
+        cart = await self.tool("view_cart", **self.scope)
+        if not cart["ok"] or cart["closed"]:
+            return result(cart.get("message") or "Cart unavailable.", "blocked")
+        if cart["revision"] != self.admission.cart_revision:
+            return result("The cart changed. Review it again.", "clarify")
+        if edit.target:
+            selected = [item for item in cart["items"] if line_matches_target(item, edit.target)]
+        else:
+            proof = self.admission.previous_cart_line
+            selected = [item for item in cart["items"] if proof == (
+                item["line_id"], item["dish_id"], item["quantity"],
+            )]
+            if len(cart["items"]) != 1:
+                selected = []
+        if len(selected) != 1 or not selected[0]["mine"]:
+            return result("Review your cart and name the exact item you want to change.", "clarify")
+        line = selected[0]
+        final = edit.final_quantity(line["quantity"])
+        if not 0 <= final <= 100:
+            return result("Choose a quantity within the current cart count and 100-item limit. Your cart is unchanged.", "clarify")
+        # As with the existing counted-removal route, zero means remove only
+        # when one exact owned line and its current count have been resolved.
+        return await self.edit({
+            **self.scope,
+            "line_id": line["line_id"],
+            "operation": "remove" if final == 0 else "set",
+            **({"quantity": final} if final else {}),
+            "expected_revision": cart["revision"],
+        })
 
     async def clear_personal(self, pending):
         from .commerce import clear_personal_lines
@@ -2946,7 +2994,8 @@ class Turn:
             final.get("phase") != "discover"
             and answer["kind"] not in ("options", "no_match")
             and not getattr(self, "social_turn", False)
-            and self.s not in ("cart", "view cart", "show cart", "show my cart")
+            and self.s not in CART_READ
+            and natural_cart_request(self.text) != "read"
         ):
             # A cart action, decline, unrelated command or completed order
             # ends the browse context. Existing exact option and approval
