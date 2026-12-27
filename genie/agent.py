@@ -212,6 +212,15 @@ DECLINE = NO | {
 }
 CART_READ = {"cart", "view cart", "show cart", "show my cart"}
 
+# Only an entire authored statement starts/consumes a clear capability.
+# A normalized question/quoted/conditional instruction is not authority.
+_CLEAR_START = re.compile(
+    r"(?:please\s+)?(?:clear\s+(?:(?:my|the)\s+)?cart(?:\s+items)?"
+    r"|empty\s+my\s+cart)(?:\s+please)?[.!]*",
+    re.IGNORECASE,
+)
+_CLEAR_CONFIRM = re.compile(r"confirm clear[.!]*", re.IGNORECASE)
+
 
 class Turn:
     def __init__(
@@ -462,9 +471,13 @@ class Turn:
             return result("Preference memory changed. Ask for fresh options or review your current cart.", "clarify")
         if full:
             self.usage["conversation_path"] = "policy"
-        if full and s in {"clear my cart", "empty my cart", "clear cart", "confirm clear"}:
+        if _CLEAR_START.fullmatch(s) or _CLEAR_CONFIRM.fullmatch(s):
+            if not full:
+                self.discard_question()
+                self.retire_options()
+                return result("I can’t clear the whole cart by chat here. Use the cart’s Remove controls.", "clarify")
             return await self.clear_personal(clear_request)
-        if full and clear_request and s in YES:
+        if full and clear_request and s in (YES | READ_YES | BUDGET_YES):
             self.discard_question()
             return result("Nothing was cleared or ordered. Say ‘clear my cart’ to start again.", "clarify")
         if s in DECLINE:
@@ -787,14 +800,14 @@ class Turn:
         self.retire_options()
         if self.cart_id or not self.admission:
             return result("Only personal carts can be cleared here.", "clarify")
-        if self.s == "confirm clear" and not re.fullmatch(
-            r"confirm clear[.!]*", self.text.strip(), re.IGNORECASE,
-        ):
+        original = self.text.strip()
+        confirming = bool(_CLEAR_CONFIRM.fullmatch(original))
+        if not confirming and not _CLEAR_START.fullmatch(original):
             return result(
-                "Nothing was cleared. Ask to clear the cart again, then reply ‘confirm clear’ as a statement.",
+                "Nothing was cleared. Say ‘clear the cart’ as a statement, then reply ‘confirm clear’.",
                 "clarify",
             )
-        if self.s != "confirm clear":
+        if not confirming:
             cart = await self.tool("view_cart", **self.scope)
             if not cart["ok"] or cart.get("group") or not cart["items"]:
                 return result("There are no personal items to clear.", "clarify")

@@ -156,10 +156,12 @@ _GREETING = re.compile(
     r"good (?:morning|afternoon|evening)|शुभ प्रभात|सुप्रभात)(?:\s+(?:genie|there|ji|जी))?"
 )
 _WELLBEING = re.compile(
-    r"(?:how (?:are you|is it going|are things|do you do)|how's (?:it going|everything)|"
+    r"(?:(?:aaj|आज)\s+)?"
+    r"(?:how (?:are you(?: doing)?|is it going|are things|do you do)|how's (?:it going|everything)|"
     r"(?:kaise|kaisi) (?:ho|hain|hai|he)|kya haal (?:hai|hain)|"
-    r"(?:aap|tum) (?:kaise|kaisi) (?:ho|hain|hai)|"
-    r"(?:आप |तुम )?कैसे (?:हैं|हो|है)|क्या हाल है)(?:\s+(?:genie|ji|जी))?"
+    r"(?:aap|tum)(?: aaj)? (?:kaise|kaisi) (?:ho|hain|hai)|"
+    r"(?:(?:आप|तुम) (?:आज )?)?कैसे (?:हैं|हो|है)|क्या हाल है)"
+    r"(?:\s+(?:today|this (?:morning|afternoon|evening)|aaj|आज))?(?:\s+(?:genie|ji|जी))?"
 )
 _ACK = re.compile(
     r"^(?:thank(?:s| you)(?: so much)?|great|nice|cool|good|sounds good|alright|"
