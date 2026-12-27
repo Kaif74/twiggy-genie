@@ -104,6 +104,10 @@ with sync_playwright() as p:
 
     check_composer_layout(browser, url)
 
+    from pane_collapse_check import check_pane_collapse
+
+    check_pane_collapse(browser, url)
+
     from checkout_recovery_check import check_interrupted_checkout
 
     check_interrupted_checkout(browser, url)

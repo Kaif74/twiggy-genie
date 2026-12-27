@@ -21,6 +21,10 @@ import {
   X,
   LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Search,
   Trash2,
   Utensils,
@@ -243,17 +247,26 @@ function IconBtn({
   onClick,
   cls = "",
   disabled = false,
+  expanded,
+  controls,
+  buttonRef,
 }: {
   title: string;
   children: React.ReactNode;
   onClick: React.MouseEventHandler<HTMLButtonElement>;
   cls?: string;
   disabled?: boolean;
+  expanded?: boolean;
+  controls?: string;
+  buttonRef?: React.Ref<HTMLButtonElement>;
 }) {
   return (
     <button
+      ref={buttonRef}
       className={"icon " + cls}
       aria-label={title}
+      aria-expanded={expanded}
+      aria-controls={controls}
       title={title}
       disabled={disabled}
       onClick={onClick}
@@ -680,12 +693,62 @@ function App() {
     [inviting, setInviting] = useState(false),
     [groupNotice, setGroupNotice] = useState(""),
     [sessionChanging, setSessionChanging] = useState(false);
+  const [navigationCollapsed, setNavigationCollapsed] = useState(false);
+  const [cartCollapsed, setCartCollapsed] = useState(false);
+  const navigationPane = useRef<HTMLElement>(null),
+    cartPane = useRef<HTMLElement>(null),
+    navigationToggle = useRef<HTMLButtonElement>(null),
+    cartPaneToggle = useRef<HTMLButtonElement>(null),
+    navigationDrawerToggle = useRef<HTMLButtonElement>(null),
+    cartDrawerToggle = useRef<HTMLButtonElement>(null);
   const bootstrapping = useRef(false),
     issuingInvite = useRef(false);
   const scroll = useRef<HTMLDivElement>(null),
     rec = useRef<any>(null),
     textbox = useRef<HTMLInputElement>(null),
     modalOpener = useRef<HTMLButtonElement>(null);
+
+  // Keep keyboard focus on a usable control when the responsive breakpoint
+  // replaces a desktop pane with its existing drawer (or vice versa).
+  useEffect(() => {
+    if (!user?.id) return;
+    let lastFocused = document.activeElement;
+    const remember = (event: FocusEvent) => {
+      if (event.target instanceof Element) lastFocused = event.target;
+    };
+    document.addEventListener("focusin", remember);
+    const panes = [
+      {
+        media: window.matchMedia("(max-width: 1040px)"),
+        pane: navigationPane,
+        desktop: navigationToggle,
+        drawer: navigationDrawerToggle,
+      },
+      {
+        media: window.matchMedia("(max-width: 810px)"),
+        pane: cartPane,
+        desktop: cartPaneToggle,
+        drawer: cartDrawerToggle,
+      },
+    ];
+    const cleanups = panes.map(({ media, pane, desktop, drawer }) => {
+      const onChange = () => {
+        const active = document.activeElement;
+        const focused = active === document.body ? lastFocused : active;
+        const wasInPane = focused === desktop.current || (focused && pane.current?.contains(focused));
+        const target = media.matches
+          ? (wasInPane ? drawer.current : null)
+          : (focused === drawer.current ? desktop.current : null);
+        if (target?.getClientRects().length) target.focus({ preventScroll: true });
+      };
+      media.addEventListener("change", onChange);
+      return () => media.removeEventListener("change", onChange);
+    });
+    return () => {
+      document.removeEventListener("focusin", remember);
+      cleanups.forEach((cleanup) => cleanup());
+    };
+  }, [user?.id]);
 
   // A mobile drawer can be replaced by another dialog. Return to the
   // original page control, not a button inside that now-unmounted drawer.
@@ -701,6 +764,8 @@ function App() {
       getComputedStyle(el).visibility !== "hidden";
     const target = [
       opener,
+      opener === navigationDrawerToggle.current ? navigationToggle.current : null,
+      opener === cartDrawerToggle.current ? cartPaneToggle.current : null,
       textbox.current,
       document.querySelector<HTMLButtonElement>("header .location"),
     ].find(canFocus);
@@ -1667,12 +1732,33 @@ function App() {
     );
   }
   return (
-    <div className="shell">
-      <aside className="sidebar">{side}</aside>
+    <div className={
+      "shell" + (navigationCollapsed ? " navigation-collapsed" : "") +
+      (cartCollapsed ? " cart-collapsed" : "")
+    }>
+      <aside
+        ref={navigationPane} id="workspace-navigation"
+        className="sidebar" aria-label="Workspace navigation"
+      >
+        {side}
+      </aside>
       <main>
         <header>
-          <IconBtn title="Navigation" cls="mobile" disabled={resetInFlight} onClick={open("menu")}>
+          <IconBtn
+            title="Navigation" cls="mobile" buttonRef={navigationDrawerToggle}
+            disabled={resetInFlight} onClick={open("menu")}
+          >
             <Menu />
+          </IconBtn>
+          <IconBtn
+            title={navigationCollapsed ? "Expand navigation" : "Collapse navigation"}
+            cls="pane-toggle navigation-pane-toggle"
+            buttonRef={navigationToggle}
+            expanded={!navigationCollapsed}
+            controls="workspace-navigation"
+            onClick={() => setNavigationCollapsed((collapsed) => !collapsed)}
+          >
+            {navigationCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
           </IconBtn>
           <div className="status">
             <b>Genie</b>
@@ -1685,7 +1771,20 @@ function App() {
             {profile?.city || "Locating…"}
             <ChevronDown />
           </button>
-          <IconBtn cls="carttoggle" title="Open cart" disabled={resetInFlight} onClick={open("cart")}>
+          <IconBtn
+            title={cartCollapsed ? "Expand cart" : "Collapse cart"}
+            cls="pane-toggle cart-pane-toggle"
+            buttonRef={cartPaneToggle}
+            expanded={!cartCollapsed}
+            controls="workspace-cart"
+            onClick={() => setCartCollapsed((collapsed) => !collapsed)}
+          >
+            {cartCollapsed ? <PanelRightOpen /> : <PanelRightClose />}
+          </IconBtn>
+          <IconBtn
+            cls="carttoggle" title="Open cart" buttonRef={cartDrawerToggle}
+            disabled={resetInFlight} onClick={open("cart")}
+          >
             <ShoppingBag />
             {!!cart?.items.length && <em>{cart.items.length}</em>}
           </IconBtn>
@@ -1909,7 +2008,9 @@ function App() {
           </p>
         </footer>
       </main>
-      <aside className="cart">{basket}</aside>
+      <aside ref={cartPane} id="workspace-cart" className="cart" aria-label="Cart">
+        {basket}
+      </aside>
       {err && !modal && (
         <div className="toast" role="alert">
           {err}
