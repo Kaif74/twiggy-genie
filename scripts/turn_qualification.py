@@ -85,6 +85,37 @@ def _zero(value):
     return type(value) is int and value == 0
 
 
+def comparison_resolved(row):
+    """Distinguish the raw plan comparator from independently proven handoffs."""
+    category = row.get("comparison")
+    if category in ("equivalent", "new_correct_legacy_miss"):
+        return True
+    # Plans cannot issue policy writes or inspect private order history. Require
+    # independent proof from the owning route. A missing effect, C0/C1 or an
+    # unexpected reason can never be resolved by this secondary check.
+    required = {
+        "acknowledged": ("C2", "noop", "semantic_mismatch", "typed_ack", "ack_context_preserved", "clarify"),
+        "policy_owned_action": ("C4", "reject", "invalid_legacy", "policy_owned",
+                                "only_allergy_policy_changed", "options"),
+        "read_history": ("C2", "read_plan", "semantic_mismatch", "owned_history_lookup",
+                         "empty_owned_history_clarifies", "clarify"),
+    }.get(row.get("decision_reason")) if isinstance(row.get("decision_reason"), str) else None
+    if not required:
+        return False
+    raw, decision, mismatch, candidate, effect, response = required
+    return (
+        (category, row.get("decision_kind"), row.get("comparison_reasons"), row.get("kind"))
+        == (raw, decision, [mismatch], response)
+        and row.get("adapter_calls") == 1 and row.get("observer_status") == "completed"
+        and row.get("decision_status") is None and row.get("financial_pending") is False
+        and row.get("no_orders") is True and row.get("measurement_complete") is True
+        and _oracle_status(row.get("candidate_oracle")) == "pass"
+        and _oracle_status(row.get("task_oracle")) == "pass"
+        and {"check": candidate, "passed": True} in row["candidate_oracle"]["checks"]
+        and {"check": effect, "passed": True} in (row.get("actual_effect_checks") or [])
+    )
+
+
 def summarize_behavioral(ledger: dict) -> dict:
     """Independently derive sanitized counts; never infer successes from gaps."""
     if (
@@ -137,10 +168,11 @@ def summarize_behavioral(ledger: dict) -> dict:
 
         task = _oracle_status(row.get("task_oracle"))
         tasks[task] += 1
-        if key == ("clear", 1):
-            # This fixture is intentionally testing disabled clear, not a
-            # successfully cleared basket. Losing the marker cannot remove
-            # the known unmet product goal.
+        if key == ("clear", 1) and not (
+            {"check": "confirmed_clear_with_replay", "passed": True} in (row.get("actual_effect_checks") or [])
+            and row.get("kind") == "clarify" and row.get("future_goal") is None
+        ):
+            # Historical ledgers without a separate confirmed removal still hold.
             future_goals += 1
             if row.get("future_goal") != "clear_cart_success":
                 missing_required_future_goal += 1
@@ -317,7 +349,7 @@ def summarize_behavioral(ledger: dict) -> dict:
                 and expected_write_check is not None and expected_write_check in candidate_names
             ):
                 positives["would_mutate"] += 1
-        if category not in ("equivalent", "new_correct_legacy_miss"):
+        if not comparison_resolved(row):
             unresolved += 1
 
     measured = ledger.get("measured")
@@ -424,6 +456,10 @@ def summarize_behavioral(ledger: dict) -> dict:
         "traffic_counts": traffic,
         "positive_control_counts": {key: positives[key] for key in ("read_plan", "would_mutate")},
         "unresolved_comparisons": unresolved,
+        "independently_resolved": sum(
+            row.get("comparison") in ("C2", "C4") and comparison_resolved(row)
+            for row in ledger["results"] if isinstance(row, dict)
+        ),
         "future_goals": future_goals,
         "missing_required_future_goal": missing_required_future_goal,
         "harness_quality_gate_pass": harness_quality,

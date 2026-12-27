@@ -492,6 +492,12 @@ def _shadow_admission(db, c, chat, user, rid, payload, text, *, active=False):
         payload_fingerprint=payload, memory_enabled=enabled, memory_epoch=epoch,
         visible_cards=cards, own_lines=own_lines,
     )
+    # Only the server can attest to missing topics in the complete catalogue.
+    from .browse import resolve_browse
+    if len(text) <= 200 and not financial_pending:
+        task = resolve_browse(None, text).task
+        if task and task.topic_status == "unavailable" and task.query:
+            snap["unavailable_topic"] = task.query
     facts = {
         **origin, "is_group": bool(c.group), "is_host": c.owner == actor.id,
         "is_member": True, "closed": bool(c.closed), "original_text": text,
@@ -602,7 +608,7 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
             ))
             return problem
         active = None
-        if not c.group and selection is None and os.getenv("GENIE_CONVERSATION_MODE") in {"reads", "verified"}:
+        if not c.group and selection is None and os.getenv("GENIE_CONVERSATION_MODE") in {"reads", "verified", "full"}:
             from .conversation_runtime import eligible
             if kind := eligible(text, chat.state):
                 active = {}

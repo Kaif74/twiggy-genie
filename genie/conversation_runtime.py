@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .browse import BrowseResolution, BrowseTask
+from .browse import BrowseResolution, BrowseTask, resolve_browse
 from .intent import model_config, request_tool
 from .state_resolver import resolve_state
 from .turn_actions import plan_write
@@ -25,7 +25,7 @@ _READ = re.compile(
     rf"(?: {_PRICE})?"
 )
 _EDIT = re.compile(
-    r"(?:make it (?:[1-9]|one|two|three|four)|one more|"
+    r"(?:(?:isko|ise) [1-9] kar ?do|make it (?:[1-9]|one|two|three|four)|one more|"
     r"iski quantity (?:ek|do|teen|[1-9]) kar (?:do|dena)|ek aur daa?l do)"
 )
 _BUDGET = re.compile(
@@ -38,12 +38,24 @@ _NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "ek": 1, "do": 2, "teen":
 
 
 def eligible(text, memory):
-    if os.getenv("GENIE_CONVERSATION_MODE") not in {"reads", "verified"}:
+    if os.getenv("GENIE_CONVERSATION_MODE") not in {"reads", "verified", "full"}:
         return None
     s = text.casefold().strip(" \n.!?,")
+    if os.getenv("GENIE_CONVERSATION_MODE") == "full":
+        if re.fullmatch(
+            r"(?:what about |how about |instead )?" + _PRICE, s
+        ) and memory.get("browse_context"):
+            return "read"
+        if re.fullmatch(r"(?:isko|ise) [1-9] kar ?do", s):
+            return "quantity"
     if _READ.fullmatch(s) or (memory.get("browse_context") and re.fullmatch(_PRICE, s)):
         return "read"
-    if os.getenv("GENIE_CONVERSATION_MODE") == "verified":
+    if os.getenv("GENIE_CONVERSATION_MODE") in {"verified", "full"}:
+        if (
+            s.startswith(("isko ", "ise "))
+            and os.getenv("GENIE_CONVERSATION_MODE") != "full"
+        ):
+            return None
         if _EDIT.fullmatch(s):
             return "quantity"
         if _BUDGET.fullmatch(s) or (
@@ -51,6 +63,23 @@ def eligible(text, memory):
         ):
             return "limit"
     return None
+
+
+def route_search(frame, text, inferred, usage):
+    """Combine catalogue facts and explicit constraints with a bounded model hint."""
+    baseline = resolve_browse(frame, text)
+    task = baseline.task
+    if task and (task.excluded_dish or task.topic_status == "unavailable"):
+        usage["conversation_path"] = "catalogue_constraints"
+        return baseline
+    if baseline.kind == "ack" or (task and task.history_mode):
+        usage["conversation_path"] = "context"
+        return baseline
+    resolved = (
+        resolve_browse(frame, text, inferred) if inferred is not None else baseline
+    )
+    usage["conversation_path"] = "grounded_search"
+    return resolved
 
 
 class Interpretation(BaseModel):
@@ -71,7 +100,11 @@ class Interpretation(BaseModel):
 
         op = self.operation
         if op in ("browse", "refine"):
-            if not (_READ.fullmatch(s) if op == "browse" else re.fullmatch(_PRICE, s)):
+            if not (
+                _READ.fullmatch(s)
+                if op == "browse"
+                else re.fullmatch(r"(?:what about |how about |instead )?" + _PRICE, s)
+            ):
                 raise ValueError
             a = {"kind": op, "evidence": ev(), "patches": {}}
             if op == "browse":
@@ -182,7 +215,7 @@ async def propose(text, usage, user_id, kind):
         "quantity": (
             ["increment", "set_total"],
             (
-                "Cart quantities. Empty subject. Make it N / iski quantity teen kar dena = set_total "
+                "Cart quantities. Empty subject. Make it N / isko N kardo / iski quantity teen kar dena = set_total "
                 "(teen=3, do=2, ek=1). One more / ek aur daal do = increment by 1. Value is the count."
             ),
         ),

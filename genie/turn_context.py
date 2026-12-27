@@ -1444,6 +1444,7 @@ _pending_adapter = TypeAdapter(PendingQuestionState)
 
 
 class AdmittedSnapshot(StrictModel):
+    unavailable_topic: str | None = Field(default=None, max_length=90)
     actor: str = Field(min_length=1, max_length=128)
     cart: str = Field(min_length=1, max_length=128)
     scope_key: str = Field(min_length=1, max_length=128)
@@ -1524,6 +1525,7 @@ ContextIssue = Literal[
 
 
 class ImmutableTurnContext(StrictModel):
+    unavailable_topic: str | None = Field(default=None, max_length=90)
     actor: str = Field(min_length=1, max_length=128)
     cart: str = Field(min_length=1, max_length=128)
     scope_key: str = Field(min_length=1, max_length=128)
@@ -2212,6 +2214,7 @@ def build_turn_context(admitted_snapshot) -> ImmutableTurnContext:
     )
 
     projected = ImmutableTurnContext.model_construct(
+        unavailable_topic=raw.unavailable_topic,
         actor=raw.actor,
         cart=raw.cart,
         scope_key=raw.scope_key,

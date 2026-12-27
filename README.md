@@ -29,6 +29,10 @@ Set `GENIE_CONVERSATION_MODE` on the server and restart. The default `off` keeps
 
 The `verified` mode also supports order-limit clarification and changes to a single personal cart line. Try `change my budget limit to 900` followed by `for this order`, or `iski quantity teen kar dena` followed by `ek aur daal do`. Each edit requires literal evidence and the current cart revision. Ambiguous edits ask for clarification. Group carts, saved profiles and checkout approvals stay on their existing paths.
 
+Use `full` for conversational routing. Follow a search with `how about under 195`, exclude a dish with `no biryani, any other food under 200`, or edit a single cart line with `isko 2 kardo`. Catalogue availability and exclusions take priority over model hints. Ask for one cart change at a time. Checkout, group permissions and personal history still use the authenticated application routes.
+
+To empty a personal cart, send `clear my cart` and then `confirm clear` within 90 seconds in the same chat. A plain `yes` cancels this request. Changes to the cart or another message invalidate the confirmation. Clearing preserves dietary restrictions and order limits. Switch to `verified` and redeploy to roll back full routing.
+
 The interpreter sends only the current eligible phrase to DeepSeek and shares the existing request quotas. Check `usage.conversation_path` in the final chat event for the selected path. A failed interpretation falls back to local search or stops the edit. Switch back to `reads` to disable the new edits, or `off` to disable both. The separate shadow observer does not activate these paths.
 
 ### Optional contextual browse replies

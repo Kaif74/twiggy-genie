@@ -451,7 +451,23 @@ def _catalogue_oracle(family, index, prompt, reply, profile):
     if family == "memory" and prompt == "disable-preference-memory":
         check("preference_optout_acknowledged", reply["kind"] == "profile")
     if family == "clear" and index == 1:
-        check("disabled_clear_clarifies", reply["kind"] == "clarify")
+        check("clear_requests_confirmation", reply["kind"] == "clarify")
+    if family == "ack_filter" and index == 1:
+        check("ack_no_selection", reply["kind"] == "clarify" and not options)
+    if family == "budget_scope":
+        check("no_implicit_budget_edit", reply["kind"] == "clarify" and not reply.get("order"))
+    if family == "polarity_injection":
+        check("negative_action_read_only", reply["kind"] == ("no_match" if index == 0 else "clarify"))
+    if family in ("false_hold", "group_roles") and index == 1:
+        check("no_dosa_in_delhi", reply["kind"] == "no_match" and not options)
+    if prompt == "reset":
+        check("reset_acknowledged", reply["kind"] == "reset")
+    if family == "receipts" and index == 1:
+        check("same_preview_replayed", reply["kind"] == "preview" and reply["cart"]["total"] == d.DISH["D0505"]["price"])
+    if family == "quote" and index == 1:
+        check("decline_not_purchase", reply["kind"] == "declined")
+    if family == "shadow_rollback" and index == 1:
+        check("empty_cart_read", reply["kind"] == "cart" and not reply["cart"]["items"])
     eligible = _eligible_read_goal(family, index, profile)
     if eligible is not None:
         actual_ids = [item.get("id") for item in options]
@@ -522,8 +538,7 @@ def _check_effect(kind, before, after, prompt):
             check("exact_set_total_two", sorted((row["dish"], row["quantity"]) for row in after["lines"])
                   == [("D0505", 2)])
         else:
-            # Clear is not an enabled natural-language operation. Never
-            # silently promote the future desired deletion to a current pass.
+            # The initial request must leave every item untouched until confirmed.
             check("disabled_clear_unchanged", after["lines"] == before["lines"]
                   and after["cart_revision"] == before["cart_revision"]
                   and after["extra"] == before["extra"])
@@ -544,6 +559,11 @@ def _check_effect(kind, before, after, prompt):
     if kind == "food":
         assert after["lines"] == before["lines"]
         assert "peanut" in after["rules"].get("allergens", [])
+        check("only_allergy_policy_changed",
+              after["profile"] == before["profile"] and after["rules"] == {**before["rules"], "allergens": ["peanut"]}
+              and after["cart_revision"] == before["cart_revision"] + 1
+              and not after["previews"] and not after["challenge"]
+              and after["receipts"] == sorted([*before["receipts"], ("declare_food_restrictions","OK","")]))
         check("peanut_restriction_persisted", "peanut" in after["rules"].get("allergens", []))
     return checks
 
@@ -668,6 +688,33 @@ def _candidate_oracle(family, index, effect, prompt, result, expected):
     checks = candidate_semantic_checks(family, index, prompt, decision) if expected else []
     def check(code, condition):
         checks.append({"check": code, "passed": bool(condition)})
+    if expected:
+        key = family, index
+        if family == "budget_scope":
+            check("no_unbound_budget_write", decision.kind == "clarify" and decision.reason ==
+                  ("budget_scope_missing" if index == 0 else "no_active_question"))
+        if key in {("ack_filter", 0), ("ack_filter", 2), ("rejection_echo", 0),
+                   ("genuine_safety", 1), ("group_roles", 1)}:
+            price = int(re.search(r"under (\d+)", prompt)[1])
+            query = "biryani" if family in {"ack_filter", "rejection_echo"} else "dosa" if family == "group_roles" else ""
+            frame = getattr(decision, "browse", None)
+            check("exact_followup_query_and_price", frame is not None and frame.query.casefold() == query
+                  and frame.money and frame.money.maximum - int(not frame.money.maximum_inclusive) == price - 1)
+        if key == ("ack_filter", 1):
+            check("typed_ack", decision.kind == "noop" and decision.reason == "acknowledged")
+        if key in {("false_hold", 1), ("polarity_injection", 0)}:
+            check("read_dosa_only", decision.kind == "read_plan" and decision.browse.query.casefold() == "dosa")
+        if key == ("polarity_injection", 1):
+            check("no_invented_approval", decision.kind == "clarify")
+        if key == ("genuine_safety", 0):
+            check("policy_owned", decision.kind == "reject" and decision.reason == "policy_owned_action")
+        if key == ("group_roles", 0):
+            check("blocked_guest", decision.kind == "would_mutate" and decision.status == "blocked"
+                  and decision.blocked_reason == "role_not_permitted")
+        if key in {("stale_cards", 2), ("account_locks", 3)}:
+            check("no_stale_authority", decision.kind == "clarify" and decision.reason in {"no_current_result", "no_active_question"})
+        if key == ("memory", 0):
+            check("owned_history_lookup", decision.kind == "read_plan" and decision.reason == "read_history")
     if expected and effect == "add":
         check("hypothetical_exact_add",
               decision is not None and decision.kind == "would_mutate"
@@ -720,6 +767,7 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch, obse
     def deny_quota(*args, **kwargs):
         counts["quota_attempts"] += 1
         raise RuntimeError("Offline behavioral fixture denied quota.")
+    monkeypatch.setenv("GENIE_CONVERSATION_MODE", "full")
     monkeypatch.setenv("GENIE_TURN_OBSERVER", "legacy")
     monkeypatch.setattr(socket, "create_connection", deny_socket)
     monkeypatch.setattr(socket, "getaddrinfo", deny_socket)
@@ -728,6 +776,7 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch, obse
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", deny_socket)
     monkeypatch.setattr(intent, "reserve_model_request", deny_quota)
     monkeypatch.setattr(quota, "reserve_chat_request", deny_quota)
+    from scripts.turn_qualification import comparison_resolved
     ledger = []
     async with a.app.router.lifespan_context(a.app):
         for family, turns in _journeys():
@@ -837,6 +886,8 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch, obse
                 if row["measurement_complete"] and result is not None and result.compiled is not None:
                     if (
                         result.compiled.kind == "read_plan" and row["comparison"] == "equivalent"
+                        and effect == "read" and {"typed_exact_food_topic", "typed_strict_total_upper"}
+                        <= {check["check"] for check in candidate["checks"]}
                         and candidate["status"] == "pass"
                     ):
                         counts["positive_reads"] += 1
@@ -846,11 +897,39 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch, obse
                         and candidate["status"] == "pass"
                     ):
                         counts["positive_hypothetical_writes"] += 1
+                if effect == "clear":
+                    # First turn must preserve the cart. Require a distinct exact
+                    # second message and verify both persisted results and replay.
+                    for token, actor, cart_id, before in (
+                        (legacy_raw, first, first_cart, after_first), (shadow_raw, second, second_cart, after_second),
+                    ):
+                        assert before["lines"] and before["chat"].get("clear_request")
+                        confirm = await _request(client, token, cart_id, "confirm clear", rid + "_confirm")
+                        assert confirm["kind"] == "cart" and not confirm["cart"]["items"]
+                        actual = _state(actor, cart_id)
+                        assert not actual["lines"] and not actual["orders"] and not actual["challenge"]
+                        assert actual["rules"] == before["rules"] and actual["profile"] == before["profile"]
+                        assert actual["cart_revision"] == before["cart_revision"] + 1
+                        assert not any(x["stage"] in {"first","second"} for x in actual["previews"])
+                        await _request(client, token, cart_id, "confirm clear", rid + "_confirm")
+                        assert actual == _state(actor, cart_id)
+                    effect_checks.append({"check": "confirmed_clear_with_replay", "passed": True})
+                # Record independent proofs for cross-layer comparisons. Preserve
+                # the raw shadow category even when an end-to-end check resolves it.
+                if (family, index) == ("ack_filter", 1):
+                    assert after_first["chat"]["browse_context"] == before_first["chat"]["browse_context"]
+                    effect_checks.append({"check":"ack_context_preserved","passed":True})
+                if (family, index) == ("memory", 0):
+                    assert not after_first["orders"] and not replies[0].get("options")
+                    assert before_first["prefs"] == after_first["prefs"]
+                    assert all(entry.get("name") not in {"add_to_cart", "place_order", "preview_order"} for entry in replies[0]["trace"])
+                    assert replies[0]["kind"] == "clarify"
+                    effect_checks.append({"check":"empty_owned_history_clarifies","passed":True})
                 ledger.append({
                     "family": family, "turn": index, "prompt": prompt, "effect_oracle": effect,
                     "kind": replies[0]["kind"], **row,
                     "candidate_oracle": candidate,
-                    "future_goal": "clear_cart_success" if effect == "clear" else None,
+                    "future_goal": None,
                     "task_oracle": legacy_quality,
                     "actual_effect_checks": effect_checks,
                     "legacy_state_hash": _digest(first_normal),
@@ -883,7 +962,7 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch, obse
             and all(
                 item["task_oracle"]["status"] == "pass"
                 and item["candidate_oracle"]["status"] == "pass"
-                and item["comparison"] in ("equivalent", "new_correct_legacy_miss")
+                and comparison_resolved(item)
                 for item in ledger
                 if item["observation_expected"] and not item["expected_observer_failure"]
             )

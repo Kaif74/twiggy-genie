@@ -47,14 +47,20 @@ jobs:
           mkdir -p test-results
           python -m pytest -q
 
-      # Default-off code can pass CI while activation quality remains HOLD.
-      # Report the actual ledger produced by the tests, not the classifier smoke.
-      - name: Report turn behavioral evidence (not activation qualification)
+      - name: Require offline conversation qualification
         run: |
           python scripts/turn_scenario_runner.py \
             --report-ledger test-results/turn-behavioral-ledger.json \
             --output test-results/turn-qualification-summary.json \
             --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+          python - <<'PY'
+          import json
+          with open("test-results/turn-qualification-summary.json", encoding="utf8") as f:
+              report = json.load(f)
+          if report["qualification_gate_pass"] is not True:
+              raise SystemExit(report["hold_reasons"])
+          PY
 
       - name: Save synthetic turn evidence
         if: always()

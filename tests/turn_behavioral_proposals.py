@@ -45,7 +45,8 @@ def corrected_browse_proposal(family, index, prompt):
     if key in _DESSERT_REFINES:
         return p.proposal(p.refine_act({"money": _upper(160, "under 160")}, quote=prompt))
     if key in _EXCLUSIONS:
-        return _unsupported(prompt)
+        return p.proposal(p.browse_act(p.broad_subject(),
+                          {"money": _upper(200, "under 200")}, quote=prompt))
     if key == ("topic_chain", 0):
         return p.proposal(p.browse_act(p.named_subject("biryani"),
                                       {"money": _upper(100, "under 100")}, quote=prompt),
@@ -71,7 +72,7 @@ def candidate_semantic_checks(family, index, prompt, decision):
     """Independent *plan* goals; no claim that an inert command executed.
 
     The observed-result oracle remains separate. In particular, exclusions
-    and authoritative unavailable-topic status stay unmet until representable.
+    and authoritative unavailable-topic status require explicit proof.
     Language is a separate check from food, price, and eligibility semantics.
     """
     key = (family, index)

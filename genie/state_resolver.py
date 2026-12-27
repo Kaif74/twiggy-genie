@@ -1032,9 +1032,18 @@ def _browse_refine_money(ctx, amount, change):
     )
 
 
-def _resolve_browse_act(act, ctx: ImmutableTurnContext) -> Resolution:
+def _resolve_browse_act(act, ctx: ImmutableTurnContext, text: str) -> Resolution:
     data = BrowseState().model_dump(mode="json")
     _apply_subject(data, act.subject)
+    if data["query"] and data["query"] == ctx.unavailable_topic:
+        data["topic_status"] = "unavailable"
+    exclusion = re.fullmatch(
+        r"no ([a-z]+(?: [a-z]+)?),? (?:any )?other (?:food|foods|dishes|options) under ₹?\d+[?]?",
+        text.strip().casefold(),
+    )
+    if exclusion and act.subject.kind == "broad_availability":
+        data["excluded_dish"] = exclusion[1]
+        data["provenance"]["excluded_dish"] = "explicit"
     base = BrowseState.model_validate(data)
     patched = _apply_patches(ctx, base, act.patches)
     if isinstance(patched, Resolution):
@@ -1953,7 +1962,7 @@ def _resolve_validated(proposal, context: ImmutableTurnContext, original_evidenc
         else:
             pending_issue_clear = False
         if kind == "browse":
-            result = _resolve_browse_act(act, context)
+            result = _resolve_browse_act(act, context, original_evidence)
         else:
             result = _resolve_refine_act(act, context)
         # The proposal language is presentation-only. A fresh Hindi or mixed
