@@ -25,7 +25,6 @@ from .cart_actions import (
     Operation,
     QuantityOperation,
     category_only_order,
-    choice_reference,
     ground_order,
     ground_replacement,
     line_matches_target,
@@ -34,6 +33,7 @@ from .cart_actions import (
     quantity_like,
     quantity_operation,
     restaurant_only_order,
+    visible_choice_reference,
 )
 from .catalog import combine, normalize
 from .commerce import clear_unverified_food_restriction, declare_chat_allergens
@@ -345,12 +345,14 @@ class Turn:
         stale_selection = False
         epoch = shown.get("personalization_epoch")
         if epoch is not None and not self.personalization_current(epoch):
-            reference = choice_reference(self.s)
+            reference = self.current_choice_ref
             explicit = bool(re.match(r"^(?:add|order|shared)\s+d\d{4}", self.s))
             token = self.admission.selection and self.admission.selection.get("result_set_id")
-            stale_selection = bool(reference and (reference.index is not None or token or (
-                not explicit and reference.dish_id in shown.get("options", [])
-            )))
+            stale_selection = bool(reference and (
+                reference.visible_only or reference.index is not None or token or (
+                    not explicit and reference.dish_id in shown.get("options", [])
+                )
+            ))
             self.retire_options()
             self.clear_history_context()
         epoch = self.mem.get("pending_personalization_epoch")
@@ -423,6 +425,17 @@ class Turn:
         self.swap_answer = None
         self.quantity_followup = None
         self.quantity_line_id = None
+        self.current_choice_ref = None
+        choice_error = None
+        self.prior_visible = None
+        shown = self.mem.get("result_set") or {}
+        options = shown.get("options", [])
+        try:
+            self.current_choice_ref = visible_choice_reference(
+                s, options if isinstance(options, list) else [], d.DISH, d.REST,
+            )
+        except GroundingError as problem:
+            choice_error = str(problem)
         self.init_pending()
         order_focus = self.mem.get("order_status_context")
         order_request = parse_order_request(self.text, context=bool(order_focus))
@@ -547,12 +560,28 @@ class Turn:
             )
             # An ordinal/deictic answer by itself cannot silently target
             # an unrelated displayed dish while the cart question is open.
-            if not new_action or (choice_reference(s) and not re.fullmatch(r"(?:add|order|shared) d\d{4}", s)):
+            if not new_action or (self.current_choice_ref and not re.fullmatch(r"(?:add|order|shared) d\d{4}", s)):
                 if not await self.current_question_cart(line_question):
                     return result("The cart changed. Review it again.", "clarify")
                 return result("Which cart item should I change? Use its exact name or code.", "clarify")
             self.discard_question()
-        if not choice_reference(s):
+        if choice_error is not None:
+            self.retire_options()
+            return result(choice_error, "clarify")
+        # Preserve the actual current server-owned display identity until
+        # literal intent/reference arbitration is complete. A fresh search
+        # may legitimately change the topic; it cannot re-rank a current
+        # named card into an unshown dish.
+        self.prior_visible = self.mem.get("result_set")
+        if not self.current_choice_ref:
+            if not self.active and self.prior_visible and self.prior_visible.get("options"):
+                try:
+                    line_edit = quantity_operation(self.text)
+                except ValueError:
+                    line_edit = None
+                if line_edit is not None and not line_edit.target:
+                    self.retire_options()
+                    return result("Do you mean a displayed option or an item in your cart? Name the exact item first.", "clarify")
             self.retire_options()
         if s in (
             "review",
@@ -646,7 +675,7 @@ class Turn:
                 reasons = ", ".join(updated["blockers"])
                 return result(f"Checkout blocked ({reasons}). Remove or replace conflicting items.", "blocked", cart=updated)
             return result("Order restrictions saved. Review your cart before ordering.", "cart", cart=updated)
-        if choice := choice_reference(s):
+        if choice := self.current_choice_ref:
             if (
                 choice.dish_id and re.fullmatch(r"d\d{4}(?: please)?", s)
                 and choice.dish_id not in self.mem.get("options", [])
@@ -666,6 +695,13 @@ class Turn:
         self.retire_options()
         if self.cart_id or not self.admission:
             return result("Only personal carts can be cleared here.", "clarify")
+        if self.s == "confirm clear" and not re.fullmatch(
+            r"confirm clear[.!]*", self.text.strip(), re.IGNORECASE,
+        ):
+            return result(
+                "Nothing was cleared. Ask to clear the cart again, then reply ‘confirm clear’ as a statement.",
+                "clarify",
+            )
         if self.s != "confirm clear":
             cart = await self.tool("view_cart", **self.scope)
             if not cart["ok"] or cart.get("group") or not cart["items"]:
@@ -924,9 +960,9 @@ class Turn:
     async def choice(self, state):
         # Use 2A's typed, user-grounded reference grammar; token validation
         # from 3A narrows the exact result-set authority, never replaces it.
-        choice = choice_reference(self.s)
-        if choice is None:
-            return result("Which dish would you like?", "clarify")
+        choice = self.current_choice_ref
+        if choice is None or choice.ambiguous:
+            return result("Which exact displayed dish would you like? Name its variant, restaurant or option number.", "clarify")
         selected = self.admission.selection
         shown = self.mem.get("result_set") or {}
         options = shown.get("options", [])
@@ -937,11 +973,18 @@ class Turn:
             from_result = bool(selected["result_set_id"]) if selected else did in options
         else:
             idx = choice.index
-            if idx is None or not options or idx >= len(options) or (choice.requires_two and len(options) != 2):
-                return result("Which dish would you like?", "clarify")
+            if (
+                idx is None or not options or not -len(options) <= idx < len(options)
+                or (choice.requires_two and len(options) != 2)
+                or (choice.requires_unique and len(options) != 1)
+            ):
+                return result("Which exact displayed option do you mean? Say its name or option number.", "clarify")
             did, from_result = options[idx], True
+        if choice.visible_only and not from_result:
+            return result("I don't have a current displayed option for that reference. Ask for fresh suggestions.", "clarify")
         if from_result and (
             shown.get("generation") != self.admission.generation
+            or shown.get("origin_revision") != self.admission.revision - 1
             or shown.get("expires", 0) <= d.now()
             or did not in options
         ):
@@ -954,13 +997,14 @@ class Turn:
             self.personalization_epoch = epoch
         rules = self.mem.get("rules", {})
         spend = shown.get("spend") if from_result else None
-        quantity = shown.get("quantity", 1) if from_result else 1
+        displayed_quantity = shown.get("quantity", 1) if from_result else 1
+        quantity = choice.quantity if choice.quantity is not None else displayed_quantity
         host = self.mem.get("host")
         if spend is not None:
             rules = combine(rules, {"max_total": spend})
         if from_result:
-            origin = BrowseFrame.load(shown.get("frame")) if shown.get("frame") else BrowseFrame(quantity=quantity, spend=spend)
-            if origin is None or origin.quantity != quantity:
+            origin = BrowseFrame.load(shown.get("frame")) if shown.get("frame") else BrowseFrame(quantity=displayed_quantity, spend=spend)
+            if origin is None or origin.quantity != displayed_quantity:
                 return result("These options no longer have a valid quantity or filter. Ask for fresh suggestions.", "clarify")
             if origin.history_mode:
                 with d.transaction(False) as db:
@@ -991,6 +1035,12 @@ class Turn:
                 basket_total=cart["total"], basket_budget=cart["budget"], add_on=origin.add_on,
             )
             if (lower is not None and dish["price"] < lower) or (upper is not None and dish["price"] > upper):
+                if choice.quantity is not None and quantity != displayed_quantity:
+                    return result(
+                        f"{dish['name']} is ₹{dish['price']} each; {quantity} costs ₹{dish['price'] * quantity}. "
+                        "That quantity conflicts with your current price or budget limit. Change the quantity or filter explicitly; your cart is unchanged.",
+                        "clarify",
+                    )
                 return result("The selected item no longer fits the price and quantity shown. Ask for fresh options.", "blocked")
             if origin.rating_pending or (origin.exclude_cheapest and (
                 origin.excluded_cheapest_price is None or dish["price"] <= origin.excluded_cheapest_price
@@ -1011,6 +1061,23 @@ class Turn:
                 return result(menu.get("message") or "That selected item no longer matches the current filters. Ask for fresh options.", "blocked")
             if origin.min_restaurant_rating is not None and menu["restaurant"]["rating"] < origin.min_restaurant_rating:
                 return result("That restaurant no longer matches your rating filter. Ask for fresh options.", "blocked")
+            if choice.read_only:
+                # Answer about one visible card using the same scoped live
+                # menu checks. Returning it as a new one-card display creates
+                # fresh read-only provenance, not an ADD or checkout receipt.
+                row = next(x for x in menu["dishes"] if x["id"] == did)
+                entry = {**row, "restaurant": menu["restaurant"]["name"],
+                         "cuisine": menu["restaurant"]["cuisine"],
+                         "restaurant_rating": menu["restaurant"]["rating"], "why": []}
+                self.mem.update(
+                    options=[did], quantity=displayed_quantity,
+                    options_revision=cart["revision"], options_spend=spend,
+                    browse_context=origin.with_results([entry]).model_dump(),
+                )
+                return result(
+                    f"{entry['name']} from {entry['restaurant']} is ₹{entry['price']} each.",
+                    "options", options=[entry],
+                )
             if host:
                 rules = combine(rules, {"diet": origin.diet, "max_eta": origin.minutes})
         if spend is not None:
@@ -1416,6 +1483,25 @@ class Turn:
                 ai.quantity = target_order.quantity
                 ai.spend = target_order.spend
                 allowed_dishes = target_order.dish_ids if not target_order.ranked else None
+                if (
+                    target_order.operation == Operation.ADD and allowed_dishes and self.prior_visible
+                    and any(
+                        target_order.query in {
+                            surface(d.DISH[did]["name"]),
+                            surface(d.DISH[did]["name"].split("(")[0]),
+                        }
+                        for did in set(self.prior_visible.get("options", [])).intersection(allowed_dishes)
+                    )
+                ):
+                    return result(
+                        "That dish matches your displayed options. Please choose its exact card or code and quantity, "
+                        "or ask for fresh options with the new filters. I haven't changed your cart.",
+                        "clarify",
+                    )
+                if not ai.restaurant and allowed_dishes and len(allowed_dishes) == 1:
+                    exact_dish = next(iter(allowed_dishes))
+                    if re.search(r"(?<!\w)" + re.escape(exact_dish) + r"(?!\w)", source, re.IGNORECASE):
+                        ai.restaurant = d.REST[d.DISH[exact_dish]["restaurant_id"]]["name"]
                 # Rank only variants that match the explicit item; filters
                 # inferred from words in a dish/venue must not erase it.
             elif ai.mode == "swap":
@@ -1614,6 +1700,10 @@ class Turn:
                         "constraints": rules if cart["host"] else None,
                     }
                 )
+        if target_order and target_order.operation == Operation.ADD:
+            matches = [item for item in lines if item["dish_id"] in target_order.dish_ids]
+            if len(matches) > 1:
+                return result("Which existing dish variant should I add? Use its exact name or code.", "clarify")
         if target_order and target_order.operation in (Operation.INCREMENT, Operation.SET_TOTAL):
             selected = [item for item in lines if item["dish_id"] in target_order.dish_ids]
             if len(selected) > 1 or (target_order.operation == Operation.INCREMENT and not selected):
