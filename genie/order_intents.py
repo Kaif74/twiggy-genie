@@ -16,7 +16,7 @@ from sqlalchemy import select
 from . import db as d
 from .commerce import status
 
-OrderOperation = Literal["track", "cancel", "clarify", "decline"]
+OrderOperation = Literal["track", "cancel", "cancel_help", "clarify", "decline"]
 TargetKind = Literal["current", "latest", "id", "dish", "venue", "focus", "invalid"]
 Language = Literal["en", "hinglish", "hi"]
 
@@ -43,6 +43,26 @@ _HINDI_CANCEL = re.compile(
     rf"(?:(?:कृपया|प्लीज)\s+)?(?:(?:मेरा|मेरे|इस|उस)\s+)?"
     rf"(?:{_LATEST}\s+)?(?:ऑर्डर|आर्डर|आदेश){_ID_SUFFIX}(?:\s+को)?\s+"
     r"(?:रद्द|कैंसल|कैंसिल|कैन्सल)\s+(?:कर\s*(?:दो|दीजिए|दें|देना)|करो)",
+    re.IGNORECASE,
+)
+
+# A complete second-person polite request is an owned receipt read only.
+# Unlike the imperative patterns above, these phrases never grant cancellation
+# authority. An explicit command for the selected receipt is a separate turn.
+_EN_CANCEL_HELP = re.compile(
+    rf"(?:(?:please|kindly)\s+)?(?:could|would|can)\s+you\s+"
+    rf"(?:(?:please|kindly)\s+)?cancel\s+(?:(?:my|the|this|that)\s+)?"
+    rf"(?:{_LATEST}\s+)?order{_ID_SUFFIX}(?:\s+please)?", re.IGNORECASE,
+)
+_HINGLISH_CANCEL_HELP = re.compile(
+    rf"(?:kya\s+)?(?:aap|tum)\s+(?:(?:please|mera|mere|meri|is|us)\s+)?"
+    rf"(?:{_LATEST}\s+)?order{_ID_SUFFIX}(?:\s+ko)?\s+"
+    r"cancel\s+kar\s+sakt(?:e|i)\s+(?:hain?|ho)(?:\s+kya)?", re.IGNORECASE,
+)
+_HINDI_CANCEL_HELP = re.compile(
+    rf"(?:क्या\s+)?(?:आप|तुम)\s+(?:(?:मेरा|मेरे|इस|उस)\s+)?"
+    rf"(?:{_LATEST}\s+)?(?:ऑर्डर|आर्डर|आदेश){_ID_SUFFIX}(?:\s+को)?\s+"
+    r"(?:रद्द|कैंसल|कैंसिल|कैन्सल)\s+कर\s+सकत(?:े|ी)\s+(?:हैं|है|हो)(?:\s+क्या)?",
     re.IGNORECASE,
 )
 
@@ -403,6 +423,15 @@ def parse_order_request(text: str, *, context: bool = False) -> OrderRequest | N
         target, value = _target(s, context=context) if has_order else ("focus", None)
         return OrderRequest("track", target, value, language)
     if cancel_cue and (has_order or (context and re.search(r"\bit\b|इसे|उसको", s))):
+        if any(p.fullmatch(s) for p in (_EN_CANCEL_HELP, _HINGLISH_CANCEL_HELP, _HINDI_CANCEL_HELP)):
+            target, value = _target(s, context=context, cancellation=True)
+            relative = _relative(s)
+            if relative == "conflict":
+                return OrderRequest("clarify", language=language)
+            return OrderRequest(
+                "cancel_help", target, value, language,
+                qualifier=relative if target == "id" else None,
+            )
         # A question mark anywhere, a conditional, a negation/retraction, a
         # trailing noun such as `tracking`, and every compound phrase fail
         # these full-utterance command patterns. Do not dispatch cancellation
@@ -585,6 +614,33 @@ def order_reply(receipt: dict, request: OrderRequest) -> str:
             "cancelled": "रद्द हो गया है",
         }
         message = f"आपका ऑर्डर {state_hi.get(state, state)}।"
+    if request.operation == "cancel_help":
+        # The receipt came from the same actor-scoped tracking tool as an
+        # ordinary status read. Do not manufacture a pending question or yes
+        # capability. Offer only the already-supported literal command with
+        # the server's exact ID and current eligibility; commerce revalidates
+        # eligibility independently if the user actually sends that command.
+        identifier = receipt.get("order_id")
+        eligible = receipt.get("can_cancel") is True and isinstance(identifier, str) and re.fullmatch(_ID, identifier)
+        if request.language == "en":
+            message += " I haven’t changed this order."
+            message += (
+                f" To cancel this exact order, type: cancel order #{identifier}"
+                if eligible else " This order is not eligible for cancellation now."
+            )
+        elif request.language == "hinglish":
+            message += " Maine is order ko badla nahi hai."
+            message += (
+                f" Isi order ko cancel karne ke liye likhiye: cancel order #{identifier}"
+                if eligible else " Ab is order ko cancel nahi kar sakte."
+            )
+        else:
+            message += " मैंने इस ऑर्डर में कोई बदलाव नहीं किया है।"
+            message += (
+                f" इसी ऑर्डर को रद्द करने के लिए लिखें: cancel order #{identifier}"
+                if eligible else " अभी इस ऑर्डर को रद्द नहीं किया जा सकता।"
+            )
+        return message
     # eta_minutes is the recorded original estimate, not an observed live
     # countdown; don't invent remaining minutes or promise a delivery time.
     eta = receipt.get("eta_minutes")
