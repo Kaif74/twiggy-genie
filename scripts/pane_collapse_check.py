@@ -1,4 +1,4 @@
-"""Independent desktop pane toggles preserve the live chat and mobile drawers."""
+"""Desktop rail and panel-edge controls preserve cart, chat and mobile drawers."""
 
 from urllib.parse import urlsplit
 
@@ -41,7 +41,8 @@ def check_pane_collapse(browser, url):
         def no_overflow():
             assert page.evaluate(
                 """() => document.documentElement.scrollWidth <= innerWidth + 1
-                && [...document.querySelectorAll('.shell > main, .shell > main > header')]
+                && [...document.querySelectorAll('.shell > main, .shell > main > header, .shell > aside')]
+                   .filter(el => el.getClientRects().length)
                    .every(el => el.scrollWidth <= el.clientWidth + 1)"""
             )
 
@@ -49,11 +50,37 @@ def check_pane_collapse(browser, url):
             expect(toggle).to_have_attribute("aria-expanded", str(expanded).lower())
             expect(toggle).to_have_attribute("aria-controls", pane_id)
             expect(toggle).to_have_accessible_name(label)
-            if expanded:
-                expect(pane).to_be_visible()
-            else:
-                expect(pane).to_be_hidden()
+            expect(pane).to_be_visible()
+            expect(toggle).to_be_visible()
+            if not expanded:
+                rail_width = 76 if pane_id == "workspace-navigation" else 45
+                assert abs(width(pane) - rail_width) <= 1
             no_overflow()
+
+        rail_labels = ("New chat", "Genie chat", "Explore menus", "My orders",
+                       "Group order", "Preferences", "Sign in or join")
+
+        def rail_controls():
+            expect(nav.locator(".brand > svg")).to_be_visible()
+            expect(nav.locator(".brand b")).to_be_hidden()
+            expect(nav.locator("section > small")).to_be_hidden()
+            expect(nav.locator(".pane-label").first).to_be_hidden()
+            expect(nav.locator(".user span")).to_be_hidden()
+            expect(nav.locator(".user i")).to_be_visible()
+            expect(nav.locator("section .nav")).to_have_count(4)
+            for label in rail_labels:
+                control = nav.get_by_role("button", name=label, exact=True)
+                expect(control).to_be_visible()
+                expect(control).to_have_attribute("title", label)
+                if label != "Sign in or join":
+                    expect(control.locator("svg")).to_be_visible()
+                    expect(control.locator(".pane-label")).to_be_hidden()
+            expect(nav.get_by_role("button", name="Genie chat", exact=True)).to_have_attribute("aria-current", "page")
+            expect(nav.get_by_role("button", name="Genie chat", exact=True)).to_have_class("nav current")
+
+        expect(nav.locator(".brand .navigation-pane-toggle")).to_have_count(1)
+        expect(cart.locator(".carttitle .cart-pane-toggle")).to_have_count(1)
+        expect(page.locator(".shell > main > header .pane-toggle")).to_have_count(0)
 
         state(left, nav, True, "Collapse navigation", "workspace-navigation")
         state(right, cart, True, "Collapse cart", "workspace-cart")
@@ -68,10 +95,18 @@ def check_pane_collapse(browser, url):
         state(left, nav, False, "Expand navigation", "workspace-navigation")
         expect(left).to_be_focused()
         expect(cart).to_be_visible()
-        assert width(main) >= initial + nav_width - 1
-        for _ in range(5):
+        assert width(main) >= initial + nav_width - 76 - 1
+        rail_controls()
+        # Every rail icon remains reachable and has its original action/name.
+        for label in rail_labels:
             page.keyboard.press("Tab")
-            assert not page.evaluate("!!document.activeElement?.closest('#workspace-navigation')")
+            expect(nav.get_by_role("button", name=label, exact=True)).to_be_focused()
+        explore = nav.get_by_role("button", name="Explore menus", exact=True)
+        explore.click()
+        expect(page.get_by_role("dialog", name="Explore menus")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(explore).to_be_focused()
+        rail_controls()
 
         # One local simulated cart preview only: no order placement.
         field.fill("add D0001")
@@ -86,11 +121,19 @@ def check_pane_collapse(browser, url):
         page.keyboard.press("Space")
         state(right, cart, False, "Expand cart", "workspace-cart")
         expect(right).to_be_focused()
-        expect(nav).to_be_hidden()
-        assert width(main) >= initial + nav_width + cart_width - 2
+        expect(nav).to_be_visible()
+        rail_controls()
+        assert width(main) >= initial + nav_width + cart_width - 76 - 45 - 2
+        expect(cart.locator(".carttitle h2")).to_be_hidden()
+        expect(cart.locator(".lines")).to_be_hidden()
+        expect(cart.locator(".budget")).to_be_hidden()
+        expect(cart.get_by_role("button")).to_have_count(1)
         for _ in range(5):
             page.keyboard.press("Tab")
-            assert not page.evaluate("!!document.activeElement?.closest('#workspace-cart')")
+            focused_in_hidden_content = page.evaluate(
+                "!!document.activeElement?.closest('#workspace-cart') && !document.activeElement?.matches('.cart-pane-toggle')"
+            )
+            assert not focused_in_hidden_content
         expect(field).to_have_value("unsent draft")
         assert page.locator(".messages").inner_text() == conversation
 
@@ -106,6 +149,13 @@ def check_pane_collapse(browser, url):
         expect(field).to_have_value("unsent draft")
         assert page.locator(".messages").inner_text() == conversation
 
+        # Compact desktop widths must fit the moved controls before the
+        # existing drawer breakpoint replaces the whole left pane.
+        for desktop_width in (1600, 1500, 1499, 1241, 1240, 1041):
+            page.set_viewport_size({"width": desktop_width, "height": 900})
+            expect(left).to_be_visible()
+            expect(right).to_be_visible()
+            no_overflow()
         # When tablet replaces left pane with its existing dialog opener,
         # keyboard focus transfers instead of disappearing with the pane.
         page.set_viewport_size({"width": 1041, "height": 900})
@@ -122,6 +172,8 @@ def check_pane_collapse(browser, url):
         drawer.click()
         menu = page.get_by_role("dialog", name="Menu")
         expect(menu.get_by_role("button", name="Genie chat")).to_be_visible()
+        expect(menu.locator(".pane-label").first).to_be_visible()
+        expect(menu.locator(".pane-toggle")).to_have_count(0)
         page.keyboard.press("Escape")
         expect(menu).to_be_hidden()
         expect(drawer).to_be_focused()
@@ -140,6 +192,7 @@ def check_pane_collapse(browser, url):
         basket = page.get_by_role("dialog", name="Cart")
         expect(basket.locator(".line b")).to_have_text("Mysore Masala Dosa")
         expect(basket.locator(".sum")).to_contain_text("₹343")
+        expect(basket.locator(".pane-toggle")).to_have_count(0)
         page.keyboard.press("Escape")
         expect(basket).to_be_hidden()
         expect(cart_drawer).to_be_focused()
@@ -178,6 +231,20 @@ def check_pane_collapse(browser, url):
         expect(right).to_be_focused()
         state(left, nav, False, "Expand navigation", "workspace-navigation")
         state(right, cart, False, "Expand cart", "workspace-cart")
+        rail_controls()
+        # A modal opened from an icon rail can close after resizing to mobile.
+        nav.get_by_role("button", name="Preferences", exact=True).click()
+        expect(page.get_by_role("dialog", name="Your preferences")).to_be_visible()
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.keyboard.press("Escape")
+        expect(drawer).to_be_focused()
+        drawer.click()
+        expect(menu.locator(".pane-label").first).to_be_visible()
+        expect(menu.locator(".pane-toggle")).to_have_count(0)
+        page.keyboard.press("Escape")
+        page.set_viewport_size({"width": 1920, "height": 1080})
+        expect(left).to_be_focused()
+        rail_controls()
         right.click()
         left.click()
         expect(cart.locator(".sum")).to_contain_text("₹343")

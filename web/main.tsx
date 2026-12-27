@@ -766,6 +766,8 @@ function App() {
       opener,
       opener === navigationDrawerToggle.current ? navigationToggle.current : null,
       opener === cartDrawerToggle.current ? cartPaneToggle.current : null,
+      navigationPane.current?.contains(opener) ? navigationDrawerToggle.current : null,
+      cartPane.current?.contains(opener) ? cartDrawerToggle.current : null,
       textbox.current,
       document.querySelector<HTMLButtonElement>("header .location"),
     ].find(canFocus);
@@ -1521,16 +1523,30 @@ function App() {
       if (id === "budget") refreshBudget();
       if (id === "profile") refreshProfile();
     };
-  const side = (
+  const side = (desktop = false) => (
     <>
       <div className="brand">
         <Genie size={43} />
         <b>
           Twiggy<span>.</span>
         </b>
+        {desktop && (
+          <IconBtn
+            title={navigationCollapsed ? "Expand navigation" : "Collapse navigation"}
+            cls="pane-toggle navigation-pane-toggle"
+            buttonRef={navigationToggle}
+            expanded={!navigationCollapsed}
+            controls="workspace-navigation"
+            onClick={() => setNavigationCollapsed((collapsed) => !collapsed)}
+          >
+            {navigationCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+          </IconBtn>
+        )}
       </div>
       <button
         className="new"
+        aria-label="New chat"
+        title={desktop && navigationCollapsed ? "New chat" : undefined}
         disabled={!user || busy || recoveryPending || sessionChanging}
         onClick={async () => {
           if (resetting.current || sending.current || !user) return;
@@ -1559,36 +1575,43 @@ function App() {
         }}
       >
         <Plus />
-        New chat
+        <span className="pane-label">New chat</span>
       </button>
-      {resetInFlight && <small role="status">Starting a new chat…</small>}
+      {resetInFlight && <small className="pane-status" role="status">Starting a new chat…</small>}
       <section>
         <small>Workspace</small>
-        <button disabled={resetInFlight} onClick={open("")} className="nav current">
+        <button disabled={resetInFlight} onClick={open("")} className="nav current"
+          aria-label="Genie chat" aria-current="page" title={desktop && navigationCollapsed ? "Genie chat" : undefined}>
           <MessageCircle />
-          Genie chat
+          <span className="pane-label">Genie chat</span>
         </button>
-        <button disabled={resetInFlight} onClick={open("browse")} className="nav">
+        <button disabled={resetInFlight} onClick={open("browse")} className="nav"
+          aria-label="Explore menus" title={desktop && navigationCollapsed ? "Explore menus" : undefined}>
           <Utensils />
-          Explore menus
+          <span className="pane-label">Explore menus</span>
         </button>
-        <button disabled={resetInFlight} onClick={open("orders")} className="nav">
+        <button disabled={resetInFlight} onClick={open("orders")} className="nav"
+          aria-label="My orders" title={desktop && navigationCollapsed ? "My orders" : undefined}>
           <History />
-          My orders
+          <span className="pane-label">My orders</span>
         </button>
-        <button disabled={resetInFlight} onClick={open("group")} className="nav">
+        <button disabled={resetInFlight} onClick={open("group")} className="nav"
+          aria-label="Group order" title={desktop && navigationCollapsed ? "Group order" : undefined}>
           <Users />
-          Group order
+          <span className="pane-label">Group order</span>
         </button>
       </section>
       <div className="userbottom">
-        <button className="nav" disabled={resetInFlight} onClick={open("profile")}>
+        <button className="nav" disabled={resetInFlight} onClick={open("profile")}
+          aria-label="Preferences" title={desktop && navigationCollapsed ? "Preferences" : undefined}>
           <Settings2 />
-          Preferences
+          <span className="pane-label">Preferences</span>
         </button>
         <button
           className="user"
           disabled={resetInFlight}
+          aria-label={desktop && navigationCollapsed ? (user?.demo ? "Sign in or join" : "Manage account") : undefined}
+          title={desktop && navigationCollapsed ? (user?.demo ? "Sign in or join" : "Manage account") : undefined}
           onClick={open(user?.demo ? "auth" : "profile")}
         >
           <i>{user?.name.charAt(0).toUpperCase()}</i>
@@ -1601,6 +1624,8 @@ function App() {
         {user && !user.demo && (
           <button
             className="nav"
+            aria-label="Log out"
+            title={desktop && navigationCollapsed ? "Log out" : undefined}
             onClick={() =>
               api("auth/logout?as_guest=true", {})
                 .then(publishAccountChange)
@@ -1608,13 +1633,13 @@ function App() {
             }
           >
             <LogOut />
-            Log out
+            <span className="pane-label">Log out</span>
           </button>
         )}
       </div>
     </>
   );
-  const basket = (
+  const basket = (desktop = false) => (
     <>
       <div className="carttitle">
         <ShoppingBag />
@@ -1624,6 +1649,18 @@ function App() {
             ? "…"
             : cart?.items.reduce((n, i) => n + i.quantity, 0) || 0}
         </span>
+        {desktop && (
+          <IconBtn
+            title={cartCollapsed ? "Expand cart" : "Collapse cart"}
+            cls="pane-toggle cart-pane-toggle"
+            buttonRef={cartPaneToggle}
+            expanded={!cartCollapsed}
+            controls="workspace-cart"
+            onClick={() => setCartCollapsed((collapsed) => !collapsed)}
+          >
+            {cartCollapsed ? <PanelRightOpen /> : <PanelRightClose />}
+          </IconBtn>
+        )}
       </div>
       {group && (
         <button className="groupinfo" disabled={resetInFlight} onClick={open("group")}>
@@ -1766,7 +1803,7 @@ function App() {
         ref={navigationPane} id="workspace-navigation"
         className="sidebar" aria-label="Workspace navigation"
       >
-        {side}
+        {side(true)}
       </aside>
       <main>
         <header>
@@ -1775,16 +1812,6 @@ function App() {
             disabled={resetInFlight} onClick={open("menu")}
           >
             <Menu />
-          </IconBtn>
-          <IconBtn
-            title={navigationCollapsed ? "Expand navigation" : "Collapse navigation"}
-            cls="pane-toggle navigation-pane-toggle"
-            buttonRef={navigationToggle}
-            expanded={!navigationCollapsed}
-            controls="workspace-navigation"
-            onClick={() => setNavigationCollapsed((collapsed) => !collapsed)}
-          >
-            {navigationCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
           </IconBtn>
           <div className="status">
             <b>Genie</b>
@@ -1797,16 +1824,6 @@ function App() {
             {profile?.city || "Locating…"}
             <ChevronDown />
           </button>
-          <IconBtn
-            title={cartCollapsed ? "Expand cart" : "Collapse cart"}
-            cls="pane-toggle cart-pane-toggle"
-            buttonRef={cartPaneToggle}
-            expanded={!cartCollapsed}
-            controls="workspace-cart"
-            onClick={() => setCartCollapsed((collapsed) => !collapsed)}
-          >
-            {cartCollapsed ? <PanelRightOpen /> : <PanelRightClose />}
-          </IconBtn>
           <IconBtn
             cls="carttoggle" title="Open cart" buttonRef={cartDrawerToggle}
             disabled={resetInFlight} onClick={open("cart")}
@@ -2046,7 +2063,7 @@ function App() {
         </footer>
       </main>
       <aside ref={cartPane} id="workspace-cart" className="cart" aria-label="Cart">
-        {basket}
+        {basket(true)}
       </aside>
       {err && !modal && (
         <div className="toast" role="alert">
@@ -2078,8 +2095,8 @@ function App() {
             )[modal]
           }
         >
-          {modal === "menu" && <div className="mobilemenu">{side}</div>}
-          {modal === "cart" && basket}
+          {modal === "menu" && <div className="mobilemenu">{side()}</div>}
+          {modal === "cart" && basket()}
           {modal === "budget" && (
             freshBudget ? (
               <BudgetDetails
