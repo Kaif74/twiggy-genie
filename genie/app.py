@@ -22,7 +22,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import chat_replay as replay
 from . import commerce as co
 from . import db as d
-from .catalog import Diet, Profile, Restrictions, Strict, catalogue
+from .catalog import Diet, DishType, Profile, Restrictions, Strict, catalogue
 from .history_epoch import public_preferences, with_memory_epoch
 from .tools import bearer, execute, hosts, mcp, transport
 
@@ -343,6 +343,7 @@ def search(
     cuisine: str | None = None,
     city: str | None = None,
     diet: Diet | None = None,
+    dish_type: DishType | None = None,
     allergens: Annotated[list[str] | None, Query()] = None,
     max_price: Annotated[int | None, Query(ge=0)] = None,
     min_price: Annotated[int | None, Query(ge=0)] = None,
@@ -370,6 +371,7 @@ def menu(
     restaurant_id: str,
     query: str = "",
     diet: Diet | None = None,
+    dish_type: DishType | None = None,
     allergens: Annotated[list[str] | None, Query()] = None,
     max_price: Annotated[int | None, Query(ge=0)] = None,
     min_price: Annotated[int | None, Query(ge=0)] = None,

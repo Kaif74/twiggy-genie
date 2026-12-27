@@ -25,7 +25,14 @@ from .money import (
     parse_browse_quantity,
     parse_money,
 )
-from .read_topics import explicit_generic, indic_dish_subject, semantic_read_topic
+from .read_topics import (
+    explicit_generic,
+    explicit_type_generic,
+    indic_dish_subject,
+    jain_generic,
+    requested_dish_type,
+    semantic_read_topic,
+)
 
 
 class BrowseTask(BaseModel):
@@ -52,6 +59,7 @@ class BrowseTask(BaseModel):
     exclude_cheapest: bool = False
     excluded_cheapest_price: int | None = Field(None, ge=0)
     diet: Literal["veg", "nonveg", "eggetarian", "jain"] | None = None
+    dish_type: Literal["veg", "egg", "nonveg"] | None = None
     city: str | None = Field(None, max_length=60)
     restaurant_id: str | None = Field(None, max_length=12)
     excluded_restaurant: str | None = Field(None, max_length=80)
@@ -60,9 +68,9 @@ class BrowseTask(BaseModel):
     exclude_last: bool = False
     venues: list[str] = Field(default_factory=list, max_length=3)
     provenance: dict[
-        Literal["query", "cuisine", "restaurant", "spend", "money", "add_on", "quantity", "spice", "min_spice", "max_spice", "min_dish_rating", "min_restaurant_rating", "rating_pending", "exclude_cheapest", "minutes", "diet", "city", "history_mode", "exclude_last", "excluded_restaurant", "excluded_dish"],
+        Literal["query", "cuisine", "restaurant", "spend", "money", "add_on", "quantity", "spice", "min_spice", "max_spice", "min_dish_rating", "min_restaurant_rating", "rating_pending", "exclude_cheapest", "minutes", "diet", "dish_type", "city", "history_mode", "exclude_last", "excluded_restaurant", "excluded_dish"],
         Literal["explicit", "inherited"],
-    ] = Field(default_factory=dict, max_length=22)
+    ] = Field(default_factory=dict, max_length=23)
 
     @model_validator(mode="after")
     def legacy_spice_bounds(self):
@@ -579,6 +587,10 @@ def resolve_browse(frame, text, inferred=None):
     if venue.ambiguous:
         return BrowseResolution(literal, frame, "ambiguous", "Which one restaurant should I look at?")
     positive_subject, excluded_dish = read_topic_subject(venue.subject)
+    dish_type, type_ambiguous = requested_dish_type(source)
+    if type_ambiguous:
+        return BrowseResolution(literal, frame, "ambiguous", "Do you want non-vegetarian dishes specifically, or another dietary type?")
+    generic_jain = jain_generic(positive_subject)
     positive = parse(positive_subject, Intent())
     explicit_query = grounded_dish(positive_subject) or positive.query
     # A venue name, rejected dish or city name is not a positive topic.
@@ -634,6 +646,10 @@ def resolve_browse(frame, text, inferred=None):
     # Existing cart-action resolver owns explicit edits. Read-only quantity
     # phrases ("for two") and filter/deictic references are not edits.
     action = requested_action(source)
+    if (generic_jain or dish_type) and action == "order" and not re.search(r"\b(?:add|order|get me)\b", source):
+        action = "search"
+    if dish_type and action != "search":
+        return BrowseResolution(literal, frame, "ambiguous", "I can show matching non-vegetarian dishes; choose an exact menu item before changing the cart.")
     if action in ("order", "quantity", "swap", "remove") and (rating.mentioned or exclude_cheapest is not None or ranking_error):
         return BrowseResolution(literal, frame, "ambiguous", "I can show options using that rating or price preference. Choose the exact dish before changing your cart.")
     if action in ("quantity", "swap", "remove"):
@@ -670,6 +686,7 @@ def resolve_browse(frame, text, inferred=None):
         or explicit_generic(topic_source)
         or explicit_generic(positive_subject, excluded=bool(excluded_dish))
         or (semantic and semantic.generic)
+        or (dish_type is not None and not explicit_query and not explicit_cuisine and explicit_type_generic(positive_subject))
     )
     if generic_read:
         semantic = None
@@ -689,7 +706,7 @@ def resolve_browse(frame, text, inferred=None):
     ):
         action = "search"
     filter_patch = (
-        explicit_eta is not None or explicit_money is not None or explicit_spice or explicit_diet
+        explicit_eta is not None or explicit_money is not None or explicit_spice or explicit_diet or dish_type is not None
         or quantity_explicit or bool(explicit_city) or bool(literal.allergens)
         or numeric_spice is not None or rating.mentioned or exclude_cheapest is not None or bool(ranking_error) or exclude_last is not None
         or explicit_add_on
@@ -820,6 +837,10 @@ def resolve_browse(frame, text, inferred=None):
         changes["exclude_cheapest"] = exclude_cheapest
     if explicit_diet:
         changes["diet"] = literal.diet
+        if dish_type is None:
+            changes["dish_type"] = None
+    if dish_type is not None:
+        changes["dish_type"] = dish_type
     if quantity_explicit:
         changes["quantity"] = requested_qty
     if cheaper:

@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .db import CENTRES, DISH, REST, Problem, Restaurant, select
 
 Diet = Literal["veg", "nonveg", "eggetarian", "jain"]
+DishType = Literal["veg", "egg", "nonveg"]
 ALLERGENS = {"peanut", "tree_nut", "gluten", "dairy", "egg", "shellfish", "soy"}
 
 
@@ -149,6 +150,7 @@ def catalogue(
     cuisine=None,
     veg_only=False,
     diet=None,
+    dish_type: DishType | None = None,
     allergens=None,
     max_price=None,
     min_price=None,
@@ -201,6 +203,8 @@ def catalogue(
         raise Problem("NOT_FOUND", "Restaurant not found.", 404)
     if diet is not None and diet not in ("veg", "nonveg", "eggetarian", "jain"):
         raise ValueError("Unsupported diet")
+    if dish_type is not None and dish_type not in ("veg", "egg", "nonveg"):
+        raise ValueError("Unsupported dish type")
     area = (city or p["city"]).lower().replace("bangalore", "bengaluru")
     rules = combine(policy_rules, {"diet": diet, "allergens": normalize(allergens or [])})
     matches = {}
@@ -244,6 +248,8 @@ def catalogue(
         if max_spice != None and d["spice_level"] > max_spice:
             continue
         if veg_only and d["veg_type"] != "veg":
+            continue
+        if dish_type is not None and d["veg_type"] != dish_type:
             continue
         if violations(d, [p], rules):
             continue

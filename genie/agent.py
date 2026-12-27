@@ -1175,6 +1175,7 @@ class Turn:
                 or (origin.restaurant_id and origin.restaurant_id != rid)
                 or (origin.restaurant and d.REST[rid]["name"].casefold() != origin.restaurant.casefold())
                 or origin.excluded_restaurant == rid
+                or (origin.dish_type is not None and dish["veg_type"] != origin.dish_type)
                 or (origin.excluded_dish and (origin.excluded_dish.casefold() == did.casefold() or all(
                     word in surface(dish["name"]) for word in surface(origin.excluded_dish).split()
                 )))
@@ -1202,7 +1203,7 @@ class Turn:
             menu = await self.tool(
                 "get_menu", restaurant_id=rid,
                 query=origin.query, cuisine=origin.cuisine or None, query_scope="dish",
-                diet=origin.diet, max_eta=origin.minutes,
+                diet=origin.diet, dish_type=origin.dish_type, max_eta=origin.minutes,
                 min_spice=origin.min_spice, max_spice=origin.max_spice,
                 min_dish_rating=origin.min_dish_rating, min_price=lower, max_price=upper,
                 cart_id=cart["cart_id"], expected_revision=shown["cart_revision"],
@@ -1326,6 +1327,7 @@ class Turn:
             "cuisine": task.cuisine or None,
             "query_scope": "dish",
             "diet": rules.get("diet"),
+            "dish_type": task.dish_type,
             "allergens": rules.get("allergens"),
             "max_eta": rules.get("max_eta"),
             "min_price": lo,
@@ -1371,6 +1373,8 @@ class Turn:
                     continue
                 for dish in menu["dishes"]:
                     if (lo is not None and dish["price"] < lo) or (hi is not None and dish["price"] > hi):
+                        continue
+                    if task.dish_type is not None and dish["veg_type"] != task.dish_type:
                         continue
                     if task.min_dish_rating is not None and dish["rating"] < task.min_dish_rating:
                         continue
@@ -1973,6 +1977,7 @@ class Turn:
         filters["min_price"] = min_price
         filters["max_price"] = maximum
         if browse_task:
+            filters["dish_type"] = browse_task.dish_type
             filters["min_dish_rating"] = browse_task.min_dish_rating
             filters["min_spice"] = browse_task.min_spice
             filters["max_spice"] = browse_task.max_spice
@@ -2098,6 +2103,8 @@ class Turn:
                 if min_price is not None and dish["price"] < min_price:
                     continue
                 if filters.get("max_price") is not None and dish["price"] > filters["max_price"]:
+                    continue
+                if browse_task and browse_task.dish_type is not None and dish["veg_type"] != browse_task.dish_type:
                     continue
                 if browse_task and browse_task.min_dish_rating is not None and dish["rating"] < browse_task.min_dish_rating:
                     continue

@@ -366,6 +366,7 @@ LegacyBrowseSlot = Literal[
     "excluded_cheapest_price",
     "minutes",
     "diet",
+    "dish_type",
     "city",
     "history_mode",
     "exclude_last",
@@ -405,6 +406,7 @@ class BrowseState(StrictModel):
     ranking_mode: Literal["default", "cheapest", "highest_rating", "fastest"] | None = None
     excluded_cheapest_price: int | None = Field(default=None, ge=0, le=MAX_MONEY)
     diet: Literal["veg", "nonveg", "eggetarian", "jain"] | None = None
+    dish_type: Literal["veg", "egg", "nonveg"] | None = None
     city: str | None = Field(default=None, max_length=60)
     restaurant_id: str | None = Field(default=None, max_length=12)
     excluded_restaurant: str | None = Field(default=None, max_length=80)
@@ -412,7 +414,7 @@ class BrowseState(StrictModel):
     history_mode: Literal["usual", "last", "untried", "favorite"] | None = None
     exclude_last: bool = False
     venues: tuple[str, ...] = Field(default=(), max_length=3)
-    provenance: tuple[BrowseProvenance, ...] = Field(default=(), max_length=22)
+    provenance: tuple[BrowseProvenance, ...] = Field(default=(), max_length=23)
 
     @model_validator(mode="before")
     @classmethod
@@ -649,6 +651,8 @@ class BrowseState(StrictModel):
             "max_restaurant_rating", "ranking_mode",
         ):
             data.pop(field, None)
+        if data.get("dish_type") is None:
+            data.pop("dish_type", None)
         money = data.get("money")
         if isinstance(money, dict):
             data["money"] = {
