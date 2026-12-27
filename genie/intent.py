@@ -146,7 +146,7 @@ async def model_intent(text, usage, *, user_id=None, browse_context=None):
     if not config:
         usage.update(live=False, error="Missing API key", reason="configuration")
         return Intent()
-    model, base, key = config["model"], config["base"], config["key"]
+    model = config["model"]
     schema = Intent.model_json_schema()
     task = {
         "type": "function",
@@ -196,6 +196,18 @@ async def model_intent(text, usage, *, user_id=None, browse_context=None):
             "role": "user",
             "content": json.dumps({"prior_browse": browse_context}, ensure_ascii=False),
         })
+    return await request_tool(body, usage, user_id, config, _decode_intent) or Intent()
+
+
+def _decode_intent(data):
+    msg = data["choices"][0]["message"]
+    values = msg["tool_calls"][0]["function"]["arguments"]
+    return Intent.model_validate_json(values) if isinstance(values, str) else Intent.model_validate(values)
+
+
+async def request_tool(body, usage, user_id, config, decode):
+    """One quota reservation and one provider request, including on parse failure."""
+    model, base, key = config["model"], config["base"], config["key"]
     usage["model"] = model
     try:
         if user_id is None:
@@ -204,13 +216,13 @@ async def model_intent(text, usage, *, user_id=None, browse_context=None):
             reserve_chat_request(user_id)
     except QuotaExceeded as e:
         usage.update(live=False, reason=str(e))
-        return Intent()
+        return None
     except SQLAlchemyError:
         usage.update(live=False, reason="quota_check")
-        return Intent()
+        return None
     except (OSError, RuntimeError) as e:
         usage.update(live=False, error=str(e))
-        return Intent()
+        return None
     try:
         async with httpx.AsyncClient(timeout=35) as client:
             path = base.rstrip("/")
@@ -231,23 +243,17 @@ async def model_intent(text, usage, *, user_id=None, browse_context=None):
                     if isinstance(v, int)
                 }
             )
-            msg = data["choices"][0]["message"]
-            values = msg["tool_calls"][0]["function"]["arguments"]
-            intent = (
-                Intent.model_validate_json(values)
-                if isinstance(values, str)
-                else Intent.model_validate(values)
-            )
+            intent = decode(data)
             usage["live"] = True
             return intent
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError, IndexError, TypeError) as e:
         usage.update(
             live=False,
             reason="timeout" if isinstance(e, httpx.TimeoutException) else "provider",
             error=type(e).__name__,
             status=getattr(getattr(e, "response", None), "status_code", None),
         )
-        return Intent()
+        return None
 
 
 YES_WORDS = {

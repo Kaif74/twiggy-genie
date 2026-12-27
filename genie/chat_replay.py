@@ -57,6 +57,7 @@ class Admission:
     profile_version: int | None = None
     # In-memory shadow-only observation envelope; never persisted or used by commerce.
     shadow: dict | None = None
+    active: dict | None = None
 
 
 def hash_object(value):
@@ -401,11 +402,11 @@ def _shadow_policy(db, c, people, actor):
     return combined, diets, actor_diet
 
 
-def _shadow_admission(db, c, chat, user, rid, payload, text):
+def _shadow_admission(db, c, chat, user, rid, payload, text, *, active=False):
     from . import turn_integration as observer
     from .catalog import open_ids, travel
 
-    if not observer.observer_can_accept():
+    if not active and not observer.observer_can_accept():
         return None
     now = d.now()
     # co.members refreshes and locks only users belonging to this cart under
@@ -420,6 +421,8 @@ def _shadow_admission(db, c, chat, user, rid, payload, text):
         return None
     proven_result, cards = _shadow_cards(db, chat, c, actor, now)
     memory = dict(chat.state)
+    if active and memory.get("limit_question") and not memory.get("pending"):
+        memory["pending"] = memory["limit_question"]
     if proven_result is not None:
         memory["result_set"] = proven_result
     # These are actual known rows, not a claim about the complete menu.
@@ -598,6 +601,19 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
                 reply_expires=d.now() + REPLY_SECONDS,
             ))
             return problem
+        active = None
+        if not c.group and selection is None and os.getenv("GENIE_CONVERSATION_MODE") in {"reads", "verified"}:
+            from .conversation_runtime import eligible
+            if kind := eligible(text, chat.state):
+                active = {}
+                try:
+                    with db.begin_nested():
+                        active = _shadow_admission(db, c, chat, user, rid, payload, text, active=True) or {}
+                except Exception:  # noqa: BLE001 - fail closed on snapshot errors
+                    # Distinguish a failed snapshot from a non-candidate. Never
+                    # retry an admitted edit through another interpreter.
+                    active = {}
+                active["kind"] = kind
         shadow = None
         if os.getenv("GENIE_TURN_OBSERVER", "legacy").strip().lower() == "shadow":
             try:
@@ -625,7 +641,7 @@ def reserve(raw, expected_user, text, request_id, cart_id, view_id=None, selecti
             user.id, c.id, key, rid, chat.revision, chat.generation,
             raw_lease, dict(chat.state), view_id, selection, c.revision,
             payload, enabled, memory_epoch(preferences) if enabled else None,
-            getattr(user, "version", None), shadow,
+            getattr(user, "version", None), shadow, active,
         )
 
 

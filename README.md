@@ -23,6 +23,14 @@ External assistants can call `add_to_cart` with `operation="restrict"` and `cons
 
 To enable direct inference, set `DEEPSEEK_API_KEY` as a server secret, `DEEPSEEK_BASE_URL=https://api.deepseek.com`, and `DEEPSEEK_MODEL=deepseek-flash`. Set `EVAL_MODEL=deepseek-flash` for live evaluations. Leave gateway overrides unset. Explicit checkout commands and MCP tool calls can run without inference.
 
+### Conversation modes
+
+Set `GENIE_CONVERSATION_MODE` on the server and restart. The default `off` keeps the original chat flow. Use `reads` to enable verified personal searches and price follow-ups. Try `show desserts under 250` followed by `under 180`.
+
+The `verified` mode also supports order-limit clarification and changes to a single personal cart line. Try `change my budget limit to 900` followed by `for this order`, or `iski quantity teen kar dena` followed by `ek aur daal do`. Each edit requires literal evidence and the current cart revision. Ambiguous edits ask for clarification. Group carts, saved profiles and checkout approvals stay on their existing paths.
+
+The interpreter sends only the current eligible phrase to DeepSeek and shares the existing request quotas. Check `usage.conversation_path` in the final chat event for the selected path. A failed interpretation falls back to local search or stops the edit. Switch back to `reads` to disable the new edits, or `off` to disable both. The separate shadow observer does not activate these paths.
+
 ### Optional contextual browse replies
 
 Set `GENIE_CONTEXTUAL_REPLIES=1` only when you want a second, bounded model call for a successful, read-only discovery turn. The default is off. The intent model still extracts search criteria; after the actual catalogue lookup the response planner can select varied English, Hinglish or Hindi phrasing based on the result kind, count, dessert category and at most the previous turn’s bounded outcome/phrasing. It cannot send new tool calls, insert an invented dish, price, safety claim or approval, or change the cart. The structured result cards and all transaction, safety and clarification text remain authoritative and unchanged. This is intentionally constrained contextual phrasing, not unrestricted free-form LLM conversation or full dialogue history. No raw utterance, address, account identifiers, preferences, free-text catalogue data or credential is placed in the reply planner messages.

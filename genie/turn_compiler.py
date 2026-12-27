@@ -556,6 +556,10 @@ def _literal_action(text, context, facts, decision):
     # means SET_TOTAL; "reduce BY" means a decrement. Canonicalize only a
     # full recognized clause, reusing its quantity parsing.
     q = ca.quantity_operation(residue)
+    if hindi := re.fullmatch(r"iski quantity (ek|do|teen|[1-9]) kar (?:do|dena)", residue):
+        q = ca.QuantityOperation(ca.Operation.SET_TOTAL, "", int({"ek": "1", "do": "2", "teen": "3"}.get(hindi[1], hindi[1])))
+    elif residue in {"one more", "ek aur daal do", "ek aur dal do"}:
+        q = ca.QuantityOperation(ca.Operation.INCREMENT, "", 1)
     operation = q.operation.value if q else None
     extra_q = re.fullmatch(
         r"(?:(?:please|actually|now)\s+)*(?P<verb>increase|raise|reduce|decrease|lower)\s+"
@@ -1366,6 +1370,12 @@ def _compile_verified(resolution, context, facts) -> CompileDecision:
             ),
             None,
         )
+        # A scope-only answer has no verb. _literal_budget has already
+        # validated the prior question, its lineage and its original verb.
+        if (evidence_change == "unspecified" and decision.pending_proof
+                and decision.pending_lineage and context.pending is not None
+                and context.pending.fields.budget_change == decision.budget_change):
+            evidence_change = decision.budget_change
         if decision.budget_change not in ("set", "raise_by", "lower_by") or (
             evidence_change is not None
             and evidence_change not in ("set", "raise_by", "lower_by")
