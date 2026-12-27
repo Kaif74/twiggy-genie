@@ -6,7 +6,7 @@ confer authority. Revocation is limited to a chat's exact server-issued token.
 """
 from typing import Annotated, Literal
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
 from . import db as d
 from .browse import BrowseTask
@@ -25,6 +25,45 @@ class PendingBase(Strict):
     cart: str
     revision: int = Field(ge=0)
     expires_at: float
+
+
+class LiteralLimitTurn(Strict):
+    """An admitted exact user statement, never a model proposal."""
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+    request: str = Field(pattern=r"^[0-9a-f]{64}$")
+    payload: str = Field(pattern=r"^[0-9a-f]{64}$")
+    turn: int = Field(ge=1)
+    text: str = Field(min_length=1, max_length=800)
+
+
+class LiteralLimitQuestion(PendingBase):
+    """OFF-mode budget clarification, deliberately not an approval question.
+
+    The authoritative request/proof and literal fields are checked again on
+    consumption. Stored money/operation claims alone grant no cart authority.
+    """
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, allow_inf_nan=False)
+    kind: Literal["literal_order_limit"] = "literal_order_limit"
+    scope_key: str = Field(pattern=r"^[0-9a-f]{64}$")
+    generation: int = Field(ge=1)
+    issued_at: float
+    requested_field: Literal["scope", "amount"]
+    origin: LiteralLimitTurn
+    scope_answer: LiteralLimitTurn | None = None
+
+    @model_validator(mode="after")
+    def check_scope(self):
+        if self.cart != self.actor:
+            raise ValueError("Literal limit clarification requires personal scope.")
+        if not self.issued_at < self.expires_at <= self.issued_at + PENDING_TTL:
+            raise ValueError("Invalid literal limit question expiry.")
+        if self.scope_answer is not None and (
+            self.requested_field != "amount"
+            or self.scope_answer.turn != self.origin.turn + 1
+            or self.scope_answer.request == self.origin.request
+        ):
+            raise ValueError("Invalid literal limit question lineage.")
+        return self
 
 
 class CartEdit(Strict):
