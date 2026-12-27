@@ -61,6 +61,7 @@ from .intent import (
     requested_allergens,
 )
 from .money import MoneyRange, additional_browse, candidate_unit_bounds, parse_money
+from .order_intents import order_reply, parse_order_request, select_owned_order
 from .pending import (
     BudgetQuestion,
     CartEdit,
@@ -423,6 +424,12 @@ class Turn:
         self.quantity_followup = None
         self.quantity_line_id = None
         self.init_pending()
+        order_focus = self.mem.get("order_status_context")
+        order_request = parse_order_request(self.text, context=bool(order_focus))
+        if order_request is None:
+            # Order references are immediate, view-scoped conversation context,
+            # not a durable authority that survives an unrelated browse turn.
+            self.mem.pop("order_status_context", None)
         if self.invalidate_stale_personalization():
             return result("Preference memory changed. Ask for fresh options or review your current cart.", "clarify")
         if full:
@@ -515,6 +522,10 @@ class Turn:
             self.discard_question()
             self.retire_options()
             return result("Please ask for one cart change at a time. I haven’t changed any items.", "clarify")
+        if order_request is not None:
+            self.discard_question()
+            self.retire_options()
+            return await self.order_request(order_request, order_focus)
         if line_question:
             selected = matching_line(line_question, s)
             if selected:
@@ -554,28 +565,6 @@ class Turn:
             "review cart",
         ):
             return {"phase": "review"}
-        if re.match(r"^(track|where is|cancel)( my| the)?( last)? order", s):
-            oid = self.mem.get("order")
-            if not oid:
-                with d.transaction(False) as db:
-                    oid = db.scalar(
-                        select(d.Order.id)
-                        .where(d.Order.owner == self.user.id)
-                        .order_by(d.Order.created.desc())
-                    )
-            if not oid:
-                return result("There’s no recent order to check.", "clarify")
-            receipt = await self.tool(
-                "cancel_order" if s.startswith("cancel") else "track_order",
-                order_id=oid,
-            )
-            if not receipt["ok"]:
-                return result(receipt["message"], "blocked")
-            return result(
-                "Order " + receipt["status"].lower().replace("_", " ") + ".",
-                "order",
-                order=receipt,
-            )
         if s.startswith(("remember ", "forget ", "disable memory", "enable memory", "turn on memory")):
             def save_preferences(db, actor):
                 u = db.scalar(
@@ -699,6 +688,40 @@ class Turn:
         self.mem.pop("browse_context", None)
         return result("Your cart is empty. I kept your order restrictions.", "cart", cart=cart)
 
+    async def order_request(self, request, focus):
+        if request.operation == "decline":
+            self.mem.pop("order_status_context", None)
+            return result("Okay. I haven’t checked or changed any order.", "declined")
+        if request.operation == "clarify":
+            self.mem.pop("order_status_context", None)
+            return result("I haven’t cancelled anything. Ask for order status or specify the exact order you want to cancel.", "clarify")
+        with d.transaction(False) as db:
+            selection = select_owned_order(
+                db, self.user.id, self.cart_id, request,
+                focus if isinstance(focus, str) else None,
+            )
+        if not selection.order_id:
+            # Only support a read clarification as context, never a generic
+            # `yes` capability to cancel a potentially different order.
+            if request.operation == "track" and selection.reason == "ambiguous":
+                self.mem["order_status_context"] = True
+            else:
+                self.mem.pop("order_status_context", None)
+            if selection.reason == "missing":
+                return result("There’s no recent order to check.", "clarify")
+            if selection.reason == "unavailable":
+                return result("Order unavailable. Please check the exact order ID or dish.", "blocked")
+            return result("Which order do you mean? Please specify its exact order ID.", "clarify")
+        receipt = await self.tool(
+            "cancel_order" if request.operation == "cancel" else "track_order",
+            order_id=selection.order_id,
+        )
+        if not receipt["ok"]:
+            self.mem.pop("order_status_context", None)
+            return result(receipt["message"], "blocked")
+        self.mem["order_status_context"] = selection.order_id
+        return result(order_reply(receipt, request), "order", order=receipt)
+
     async def interpret_candidate(self):
         from .conversation_runtime import verified_turn
         try:
@@ -782,6 +805,7 @@ class Turn:
             return result(answer["message"], "blocked")
         self.mem.clear()
         self.mem["order"] = answer["order_id"]
+        self.mem["order_status_context"] = answer["order_id"]
         return result(f"Order placed for ₹{answer['total']}. I’ll show delivery updates here.", "order", order=answer)
 
     async def review(self, state=None):
