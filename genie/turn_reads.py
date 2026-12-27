@@ -108,6 +108,8 @@ def legacy_browse_task(browse: BrowseState | None) -> dict | None:
     if browse is None:
         return None
     browse = _checked_browse(browse)
+    if browse.dish_type is not None:
+        raise UnsupportedLegacyFilter("legacy_bridge_unsupported_filter", "diet")
     if browse.max_dish_rating is not None or browse.max_restaurant_rating is not None:
         raise UnsupportedLegacyFilter("legacy_bridge_unsupported_filter", "rating")
     if browse.ranking_mode not in (None, "default"):
@@ -746,6 +748,10 @@ def prepare_read_turn(resolution, context) -> ReadTurnCommand:
         browse = decision.browse
         if browse is None or browse != resolution.proposed_browse:
             return _reject("invalid_input")
+        if context.browse_context is not None and context.browse_context.dish_type is not None:
+            # The frozen public proposal cannot express the existing positive
+            # dish-type requirement. Preserve it on the deterministic route.
+            return _bound_command(resolution, kind="clarify", reason="legacy_bridge_unsupported_filter", required_field="diet")
         if decision.reason == "read_history" and not context.memory_enabled:
             return _reject("memory_disabled")
         if not context.memory_enabled and _history_dependent(browse):

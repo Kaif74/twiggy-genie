@@ -149,8 +149,16 @@ _TOPIC_NAMES = frozenset({
     "veg dum biryani", "veg hakka noodles", "veg manchurian", "veg thali",
 })
 _TOPIC_ALTERNATION = "|".join(map(re.escape, sorted(_TOPIC_NAMES, key=lambda n: (-len(n), n))))
+# A requested dish type is a category preference, not an ingredient name.
+# Use a bounded nonmedical topic shape; the existing conjunction handling
+# preserves any subsequent true ingredient exclusion.
+_NONVEG_TOPIC = (
+    r"(?:non[ -]?veg(?:etarian)?|मांसाहारी|नॉन\s+वेज)"
+    r"(?:\s+(?:chinese|south indian|north indian|street food|seafood|healthy))?"
+    r"(?:\s+(?:food|dishes?|meals?|items?|options?|khana|khaana|खाना))?"
+)
 _ORDINARY_TOPIC_REJECTION = re.compile(
-    rf"(?<![\w\u0900-\u097f])no\s+(?:any\s+)?(?:{_TOPIC_ALTERNATION})(?![\w\u0900-\u097f])"
+    rf"(?<![\w\u0900-\u097f])no\s+(?:any\s+)?(?:{_TOPIC_ALTERNATION}|{_NONVEG_TOPIC})(?![\w\u0900-\u097f])"
     r"(?=\s*(?:$|[.,;!?]|\b(?:and|or|aur|under|over|below|above|within|from|"
     r"please|today|thanks|instead|any|but|lekin|magar|for)\b|"
     r"(?:under|over|below|above|within)(?=\s*₹?\s*\d)))"

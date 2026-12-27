@@ -246,10 +246,102 @@ def _catalogue_topic(query, cuisine, dishes, restaurants):
     return ReadTopic(status="unresolved")
 
 
+_JAIN_GENERAL = re.compile(
+    r"(?:(?:please|now)\s+)?(?:(?:show|find|suggest|recommend|list)\s+(?:(?:me|us)\s+)?)?"
+    r"(?:(?:mujhe|kuchh?|koi)\s+)?(?:jain|जैन)\s+"
+    r"(?:khaana|khana|food|dishes|meal|options?|खाना|भोजन)"
+    r"(?:\s+(?:dikhao|batao|hai kya|chahiye|दिखाओ|बताओ|चाहिए))?"
+)
+_NONVEG_TYPE = re.compile(
+    r"(?<!\w)(?:non\s*veg(?:etarian)?|meat\s+only|meat(?=\s+(?:dishes|food|options)))(?!\w)|मांसाहारी|नॉन\s+वेज"
+)
+_OTHER_DISH_DIET = re.compile(r"(?<!\w)(?:veg|vegetarian|jain|eggetarian|vegan)(?!\w)|शाकाहारी|जैन")
+_POSITIVE_TYPE_READ = re.compile(
+    r"^(?:(?:hi|hello|hey|namaste)\s+)?(?:(?:please|now)\s+)?"
+    r"(?:(?:can|could|would|may)\s+(?:you|i|we)\s+)?"
+    r"(?:(?:show|find|suggest|recommend|list|get|have)\b|i\s+(?:want|am\s+looking\s+for)\b)"
+)
+_BARE_TYPE_PREFIX = re.compile(
+    r"(?:(?:please|now|mujhe|kuchh?|koi|some|any|only)\s+)*"
+    r"(?:(?:chinese|south indian|north indian|street food|healthy|seafood|biryani)\s+)?"
+)
+
+
+def jain_generic(subject):
+    return _JAIN_GENERAL.fullmatch(words(subject)) is not None
+
+
+def requested_dish_type(subject):
+    """Positive browse selection is independent of permissive diet rules.
+
+    Return (required dish type, unresolved type request). Only authored,
+    affirmative current read subjects qualify. Non-veg dietary permission
+    alone is not a meat-only filter, and ambiguous/negative scopes are not
+    silently widened or turned into a write.
+    """
+    source = unicodedata.normalize("NFKC", subject).casefold().replace("’", "'")
+    normalized = words(source)
+    matches = list(_NONVEG_TYPE.finditer(normalized))
+    if not matches:
+        return None, False
+    if len(matches) != 1:
+        return None, True
+    match = matches[0]
+    before, after = normalized[:match.start()].strip(), normalized[match.end():].strip()
+    remainder = before + " " + after
+    if (
+        re.search(r"\b(?:if|suppose|imagine|what if|said|says|my friend|my colleague|he wants|she wants|they want)\b", source)
+        or re.search(r"\b(?:do not|don t|never)\s+(?:show|find|suggest|recommend|list|want|get|have|order|eat)\b", normalized)
+        or re.search(r"\b(?:no|not|without|avoid|exclude)\s*(?:(?:any|some|the|a|an)\s+)*$", before + " ")
+        or re.match(r"(?:nahi|nahin|nhi|mat|नहीं|मत)(?:\s|$)", after)
+        or _OTHER_DISH_DIET.search(remainder)
+        or any(mark in source for mark in ('"', "“", "”", "‘"))
+        or re.search(r"(?<!\w)'[^']+'(?!\w)", source)
+    ):
+        return None, True
+    if not (_POSITIVE_TYPE_READ.match(normalized) or _BARE_TYPE_PREFIX.fullmatch(before + (" " if before else ""))):
+        return None, True
+    return "nonveg", False
+
+
+_TYPE_GENERAL_PREFIX = re.compile(
+    r"(?:(?:hi|hello|hey|namaste)\s+)?(?:(?:please|now)\s+)?"
+    r"(?:(?:(?:can|could|would|may)\s+(?:you|i|we)\s+)?"
+    r"(?:show|find|suggest|recommend|list|get|have)(?:\s+(?:me|us))?\s+"
+    r"|i\s+(?:want|am\s+looking\s+for)\s+)?"
+    r"(?:(?:mujhe|kuchh?|koi|some|any|only)\s+)*"
+)
+_KNOWN_TYPE_INGREDIENT = r"(?:peanuts?|nuts?|tree nuts?|milk|dairy|gluten|wheat|eggs?|soy|soya|shellfish)"
+_TYPE_GENERAL_SUFFIX = re.compile(
+    r"(?:(?:food|foods|dishes?|items?|meals?|options?|khana|khaana|खाना|भोजन|व्यंजन)(?:\s+|$))?"
+    r"(?:(?:please|dikhao|batao|hai kya|chahiye|दिखाओ|बताओ|चाहिए)(?:\s+|$))?"
+    rf"(?:(?:without|no|avoid|exclude)\s+{_KNOWN_TYPE_INGREDIENT}"
+    rf"(?:\s+(?:and|aur|or)\s+{_KNOWN_TYPE_INGREDIENT})*)?"
+)
+
+
+def explicit_type_generic(subject):
+    """Type is the complete subject only when all remaining words are read syntax.
+
+    A type adjective never replaces an unknown requested dish: 'nonveg
+    unicorn' and 'nonveg meaning' must keep unresolved semantic residue.
+    """
+    normalized = words(subject)
+    matches = list(_NONVEG_TYPE.finditer(normalized))
+    if len(matches) != 1:
+        return False
+    match = matches[0]
+    return bool(
+        _TYPE_GENERAL_PREFIX.fullmatch(normalized[:match.start()])
+        and _TYPE_GENERAL_SUFFIX.fullmatch(normalized[match.end():].strip())
+    )
+
+
 def explicit_generic(subject, *, excluded=False):
     normalized = words(subject)
     return bool(
         _GENERIC.fullmatch(normalized)
+        or jain_generic(subject)
         or (excluded and re.fullmatch(
             r"(?:do you have|is there|are there)\s+anything(?:\s+please)?"
             r"|(?:dusra|doosra|dusri|doosri)\s+kuchh?|kuchh?\s+aur|दूसरा कुछ|कुछ और", normalized,

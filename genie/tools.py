@@ -9,7 +9,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import chat_replay as replay
-from .catalog import Diet, Restrictions, catalogue
+from .catalog import Diet, DishType, Restrictions, catalogue
 from .commerce import NeedsBudget, cart, change, place, preview, track
 from .db import Problem, identify, transaction
 
@@ -216,6 +216,7 @@ def search_restaurants(
     cuisine: str | None = None,
     veg_only: bool = False,
     diet: Diet | None = None,
+    dish_type: DishType | None = None,
     allergens: list[str] | None = None,
     max_price: Annotated[int | None, Field(ge=0)] = None,
     min_price: Annotated[int | None, Field(ge=0)] = None,
@@ -233,7 +234,7 @@ def search_restaurants(
     quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
     shared: bool = False,
 ) -> Search:
-    """Search by city, cuisine, dish, rating, dietary needs, inclusive unit-price minimum/maximum in INR and ETA in minutes. Each match has an eligible dish. Set query_scope=dish to match dish names only. For cart recommendations include cart_id to enforce current cart policy, delivery location and quantity; shared=True for a shared dish."""
+    """Search by city, cuisine, dish, rating, dietary needs, inclusive unit-price minimum/maximum in INR and ETA in minutes. dish_type selects an exact veg/egg/nonveg dish type without relaxing any dietary restrictions. Each match has an eligible dish. Set query_scope=dish to match dish names only. For cart recommendations include cart_id to enforce current cart policy, delivery location and quantity; shared=True for a shared dish."""
     return call(Search, catalogue, **locals())
 
 
@@ -243,6 +244,7 @@ def get_menu(
     query: str = "",
     veg_only: bool = False,
     diet: Diet | None = None,
+    dish_type: DishType | None = None,
     allergens: list[str] | None = None,
     max_price: Annotated[int | None, Field(ge=0)] = None,
     min_price: Annotated[int | None, Field(ge=0)] = None,
@@ -257,7 +259,7 @@ def get_menu(
     quantity: Annotated[int, Field(ge=1, le=100, strict=True)] = 1,
     shared: bool = False,
 ) -> Menu:
-    """List compatible dishes for a restaurant ID, with inclusive unit-price filters in INR, allergens, spice and ETA. Optional cuisine and dish-only query scope keep category and dish filters distinct. For cart recommendations include cart_id and the latest revision; shared=True for shared dishes."""
+    """List compatible dishes for a restaurant ID, with inclusive unit-price filters in INR, allergens, spice and ETA. dish_type selects an exact veg/egg/nonveg dish type without relaxing any dietary restrictions. Optional cuisine and dish-only query scope keep category and dish filters distinct. For cart recommendations include cart_id and the latest revision; shared=True for shared dishes."""
     return call(Menu, catalogue, **locals())
 
 

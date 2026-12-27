@@ -51,14 +51,16 @@ def eligible(text, memory):
     if os.getenv("GENIE_CONVERSATION_MODE") not in {"reads", "verified", "full"}:
         return None
     s = text.casefold().strip(" \n.!?,")
+    frame = memory.get("browse_context")
+    literal_type = isinstance(frame, dict) and frame.get("dish_type") is not None
     if os.getenv("GENIE_CONVERSATION_MODE") == "full":
         if re.fullmatch(
             r"(?:what about |how about |instead )?" + _PRICE, s
-        ) and memory.get("browse_context"):
+        ) and memory.get("browse_context") and not literal_type:
             return "read"
         if re.fullmatch(r"(?:isko|ise) [1-9] kar ?do", s):
             return "quantity"
-    if _READ.fullmatch(s) or (memory.get("browse_context") and re.fullmatch(_PRICE, s)):
+    if not literal_type and (_READ.fullmatch(s) or (memory.get("browse_context") and re.fullmatch(_PRICE, s))):
         return "read"
     if os.getenv("GENIE_CONVERSATION_MODE") in {"verified", "full"}:
         if (
