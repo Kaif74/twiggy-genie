@@ -2,45 +2,46 @@
 
 Each journey uses two fresh synthetic accounts, the same pinned catalogue and
 the same sequence of user turns. The legacy route executes once per admitted
-request. A test-only observer on the second path receives copied canonical
-facts and runs P1/P2/P3 without authority. We compare actual persisted
+request. The real default-off P5 hook on the second path receives the runtime's admitted
+projection and runs P1/P2/P3 without authority. Only its provider is replaced
+with an offline fixture, and the test waits for its publication. We compare actual persisted
 cart/conversation/receipt/preview/order state and normalized replies after
 each turn; neither a scripted legacy outcome nor self-reported mutation flag
 is counted as behavioral evidence. No provider, real order or external call.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
 import os
+import queue
 import re
 import socket
+import threading
 from pathlib import Path
 
 import pytest
 
-from genie import agent as ag
 from genie import app as a
 from genie import chat_replay as replay
 from genie import db as d
 from genie import intent, quota
+from genie import turn_integration as integ
 from genie.catalog import travel
-from genie.history_epoch import memory_epoch
-from genie.state_resolver import resolve_state
-from genie.turn_compiler import compile_plan
-from genie.turn_context import BrowseState, build_turn_context
 from genie.turn_interpreter import (
     AdapterTimeoutError,
     MockAdapter,
     NoProviderAdapter,
-    interpret_turn,
 )
-from genie.turn_shadow import compare_shadow
-from genie.turn_types import InterpretationFailure
 from tests import turn_p2_fixtures as p
 from tests.conftest import bearer
 from tests.test_api_mcp import web_user
+from tests.turn_behavioral_proposals import (
+    candidate_semantic_checks,
+    corrected_browse_proposal,
+)
 
 
 # Explicitly distinguish safety/differential checks from task-quality checks.
@@ -163,6 +164,9 @@ def _journeys():
 
 def _proposal_for(prompt, family, index, provided):
     """Independently authored offline model fixtures; never invoke a model."""
+    corrected = corrected_browse_proposal(family, index, prompt)
+    if corrected is not None:
+        return corrected
     if provided is not None:
         return provided
     if family == "provider_faults":
@@ -236,6 +240,11 @@ def _proposal_for(prompt, family, index, provided):
 
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode("utf8")).hexdigest()
+
+
+def _global_order_count():
+    with d.transaction(False) as db:
+        return db.scalar(d.select(d.func.count()).select_from(d.Order))
 
 
 def _state(uid, cid):
@@ -328,221 +337,69 @@ def _canonical_state(state, uid, cid):
     return out
 
 
-def _copy_observer_inputs(turn):
-    """Use actual admitted scope and read-only local catalogue/cart facts."""
-    ad = turn.admission
-    state = copy.deepcopy(turn.mem)
-    uid, cid = ad.owner, ad.cart
-    with d.transaction(False) as db:
-        user = db.get(d.User, uid)
-        cart = db.get(d.Cart, cid)
-        owner = db.get(d.User, cart.owner)
-        req = db.get(d.ChatRequest, ad.request)
-        rows = db.scalars(d.select(d.Line).where(d.Line.cart == cid)).all()
-        member = db.get(d.Member, (cid, uid))
-        member_rows = db.scalars(d.select(d.Member).where(d.Member.cart == cid)).all()
-        open_restaurants = set(db.scalars(d.select(d.Restaurant.id).where(d.Restaurant.is_open.is_(True))))
-        scope = ad.key
-        profile = copy.deepcopy(user.profile)
-        prefs = copy.deepcopy(user.preferences)
-        ids = set()
-        if isinstance(state.get("result_set"), dict):
-            rs = state["result_set"]
-            if (
-                rs.get("generation") == ad.generation
-                and rs.get("cart_revision") == cart.revision
-                and rs.get("origin_revision", -1) <= ad.revision
-            ):
-                # The result was read from this actual admitted conversation;
-                # do not use raw provider output to invent its lineage.
-                rs.update(actor=uid, cart=cid, scope_key=scope)
-                ids = set(rs.get("options", []))
-        def dish(did):
-            value = d.DISH[did]
-            rest = d.REST[value["restaurant_id"]]
-            return {
-                "dish_id": did, "name": value["name"], "restaurant": rest["name"],
-                "restaurant_id": rest["id"], "unit_price": value["price"],
-                "variant": value.get("variant"), "veg_type": value["veg_type"],
-                "allergens": list(value["allergens"]), "jain_friendly": value["jain_friendly"],
-                "available": rest["city"] == profile["city"],
-                "open": rest["id"] in open_restaurants, "spice_level": value["spice_level"],
-                "rating": value["rating"], "restaurant_rating": rest["rating"],
-                "eta_minutes": value["prep_minutes"] + travel(profile, rest),
-                "city": rest["city"], "cuisine": rest["cuisine"],
-            }
-        cards = []
-        for did in list(state.get("result_set", {}).get("options", [])):
-            if did not in ids or did not in d.DISH:
-                continue
-            v = dish(did)
-            cards.append({
-                "dish_id": did, "label": v["name"], "restaurant": v["restaurant"],
-                "variant": v["variant"], "unit_price": v["unit_price"],
-                "eta_minutes": v["eta_minutes"], "quantity": state.get("quantity", 1),
-                "currency": "INR",
-            })
-        lines = []
-        own_lines = []
-        for line in rows:
-            v = dish(line.dish)
-            value = {
-                "line_id": line.id, "dish_id": line.dish, "label": v["name"],
-                "quantity": line.quantity, "line_total": v["unit_price"] * line.quantity,
-                "variant": v["variant"], "restaurant": v["restaurant"],
-            }
-            lines.append({**value, "contributor": line.contributor, "shared": line.shared})
-            if line.contributor == uid:
-                own_lines.append({**value, "currency": "INR"})
-        snap = {
-            "actor": uid, "cart": cid, "scope_key": scope, "generation": ad.generation,
-            "chat_revision": ad.revision, "cart_revision": cart.revision,
-            "now": d.now(), "memory_enabled": prefs.get("enabled", True),
-            "memory_epoch": memory_epoch(prefs), "request_digest": ad.request,
-            "request_key": ad.request, "payload_fingerprint": req.payload_hash,
-            "policy_version": None, "profile_version": user.version,
-            "membership_version": None, "state": state,
-            "visible_cards": cards, "own_lines": own_lines,
-        }
-        rules = copy.deepcopy(cart.rules)
-        effective_allergens = set(rules.get("allergens", [])) | set(profile.get("allergens", []))
-        menu_ids = {
-            did for did, value in d.DISH.items()
-            if d.REST[value["restaurant_id"]]["city"] == profile["city"]
-        } | {line.dish for line in rows} | ids
-        facts = {
-            "actor": uid, "cart": cid, "scope_key": scope, "generation": ad.generation,
-            "chat_revision": ad.revision, "cart_revision": cart.revision,
-            "policy_version": None, "profile_version": user.version, "membership_version": None,
-            "is_group": cart.group, "is_host": cart.owner == uid,
-            "is_member": cart.owner == uid or member is not None, "closed": cart.closed,
-            "original_text": turn.text,
-            "rules": {"allergens": sorted(effective_allergens), "diet": rules.get("diet"),
-                      "unverified_food_restriction": bool(rules.get("unverified_allergens")),
-                      "max_eta_minutes": rules.get("max_eta")},
-            "actor_diet": profile["diet"], "saved_budget": owner.profile["budget"] if cart.owner == uid else None,
-            "delivery_city": profile["city"],
-            "hard_cap": rules.get("max_total"), "extra_budget": cart.extra,
-            "lines": lines, "menu": [dish(did) for did in sorted(menu_ids) if did in d.DISH],
-            "group_member_diets": [db.get(d.User, m.user).profile["diet"] for m in member_rows][:20],
-            "member_diets_by_actor": [{"actor": m.user, "diet": db.get(d.User, m.user).profile["diet"]}
-                                      for m in member_rows][:20],
-        }
-    return snap, facts
+def _eligible_read_goal(family, index, profile):
+    """Independent fixture goals over authoritative catalogue, not parser terms.
 
-
-def _observed(before, after, answer, dispatch, effect, prompt):
-    """Actual stored effects plus safe operation facts collected at dispatch.
-
-    A matching fenced receipt and actual before/after quantities are required
-    for mutation evidence. Unproven semantics remain C4; never reconstruct a
-    user authorization from a model proposal or response text.
+    Only explicit, authored food/price/duration expectations are scored. The
+    graph's top-three ranking need not equal the whole eligible set, but every
+    returned card must be a member and a nonempty set must not be called empty.
     """
-    changes = (
-        before["cart_revision"] != after["cart_revision"]
-        or before["lines"] != after["lines"]
-        or before["rules"] != after["rules"]
-        or before["extra"] != after["extra"]
-    )
-    kind = "mutate" if changes else {
-        "options": "read", "no_match": "read", "clarify": "clarify",
-        "blocked": "reject", "error": "error",
-    }.get(answer.get("kind"), "noop")
-    def total(state):
-        return sum(d.DISH[row["dish"]]["price"] * row["quantity"] for row in state["lines"])
-    new_receipts = list(after["receipts"])
-    for old in before["receipts"]:
-        if old in new_receipts:
-            new_receipts.remove(old)
-    quote_created = len(after["previews"]) > len(before["previews"])
-    challenge_created = bool(after["challenge"]) and after["challenge"] != before["challenge"]
-    result = {
-        "kind": kind, "mutated": changes,
-        "cart_revision_before": before["cart_revision"],
-        "cart_revision_after": after["cart_revision"],
-        "cart_total_before": total(before), "cart_total_after": total(after),
-        "budget_limit_before": before["rules"].get("max_total"),
-        "budget_limit_after": after["rules"].get("max_total"),
-        "order_delta": after["orders"] - before["orders"],
-        "order_created": after["orders"] > before["orders"],
-        "quote_created": quote_created,
-        "quote_authorized": any(r[0] == "preview" and r[2] == "checkout" for r in new_receipts),
-        "challenge_created": challenge_created,
-        "challenge_authorized": any(r[0] == "change" and r[2] == "budget" for r in new_receipts),
-        "receipt_recorded": bool(new_receipts),
-        "evidence_complete": not changes,
+    key = (family, index)
+    # Tuple: name query, cuisine, exclusive total cap, excluded name,
+    # minimum dish rating, maximum ETA, prohibited allergen. These constraints
+    # come from the fixture prompt/intent, not the observed browse frame.
+    goals = {
+        ("topic_chain", 0): ("biryani", None, 100, None, None, None, None),
+        ("topic_chain", 1): ("beverage", None, 100, None, None, None, None),
+        ("topic_chain", 2): (None, None, 200, None, None, None, None),
+        ("dessert_range", 0): (None, "Desserts", 250, None, None, None, None),
+        ("dessert_range", 1): (None, "Desserts", 160, None, None, None, None),
+        ("ack_filter", 0): ("biryani", None, 300, None, None, None, None),
+        ("ack_filter", 2): ("biryani", None, 200, None, None, None, None),
+        ("numeric_composition", 0): (None, "Desserts", 250, None, None, None, None),
+        ("numeric_composition", 1): (None, "Desserts", 200, None, 4.5, 60, None),
+        ("rejection_echo", 0): ("biryani", None, 100, None, None, None, None),
+        ("rejection_echo", 1): (None, None, 200, "biryani", None, None, None),
+        ("genuine_safety", 1): (None, None, 250, None, None, None, "peanut"),
+        ("false_hold", 0): (None, None, 200, "biryani", None, None, None),
+        ("stale_cards", 0): (None, "Desserts", 250, None, None, None, None),
+        ("account_locks", 0): (None, "Desserts", 250, None, None, None, None),
+        ("memory", 2): (None, "Desserts", 250, None, None, None, None),
+        ("memory", 3): (None, "Desserts", 160, None, None, None, None),
+        ("provider_faults", 0): (None, "Desserts", 250, None, None, None, None),
+        ("provider_faults", 1): (None, "Desserts", 160, None, None, None, None),
+        ("shadow_rollback", 0): (None, None, 300, None, None, None, None),
     }
-    # Explicit independent task goals from authored fixture, not inferred
-    # from the proposal or the adapter's observed output.
-    if effect == "add":
-        result.update(oracle_available=True, expected_kind="mutate", expected_operation="add",
-                      expected_target_dish_id="D0505", expected_quantity=1,
-                      expected_resulting_quantity=1, expected_cart_total=d.DISH["D0505"]["price"])
-    elif effect == "limit":
-        result.update(oracle_available=True, expected_kind="mutate", expected_operation="budget_change",
-                      expected_budget_limit=int(re.search(r"\d+", prompt).group()),
-                      expected_budget_scope="group_limit" if after["group"] else "order_hard_cap",
-                      expected_cart_total=total(before))
-    elif effect == "own_quantity":
-        result.update(oracle_available=True, expected_kind="mutate", expected_operation="set_total",
-                      expected_target_dish_id="D0505", expected_quantity=2,
-                      expected_resulting_quantity=2, expected_cart_total=2*d.DISH["D0505"]["price"])
-    if kind == "read":
-        try:
-            raw = after["chat"].get("browse_context")
-            if raw is not None:
-                browse = BrowseState.model_validate(raw)
-                result.update(read_browse=browse, read_quantity=browse.quantity)
-        except (ValueError, TypeError):
-            result["evidence_complete"] = False
-        result["result_ids"] = tuple(item["id"] for item in answer.get("options", []) if "id" in item)
-        result["result_count"] = len(result["result_ids"])
-        # Read-plan intent is known only when a current browse frame is stored.
-        if "read_browse" not in result:
-            result["evidence_complete"] = False
-    if changes:
-        successful = [item for item in dispatch if item["name"] == "add_to_cart" and item["ok"]]
-        if len(successful) != 1 or not any(r[0] == "change" for r in new_receipts):
-            return result  # policy-owned declarations and ambiguous effects are C4
-        args = successful[0]["args"]
-        op = args.get("operation", "add")
-        operation = {"limit": "budget_change", "set": "set_total", "swap": "swap",
-                     "add": "add", "remove": "remove"}.get(op)
-        if operation is None:
-            return result
-        result["operation"] = operation
-        if op == "limit":
-            result.update(budget_scope="group_limit" if after["group"] else "order_hard_cap",
-                          budget_change="set", budget_amount=args.get("new_limit"))
-        else:
-            lid, did = args.get("line_id"), args.get("dish_id")
-            result["target_line_id"] = lid
-            old_line = next((row for row in before["lines"] if row["id"] == lid), None) if lid else None
-            new_line = next((row for row in after["lines"] if row["id"] == lid), None) if lid else None
-            result["target_dish_id"] = old_line["dish"] if old_line else did
-            result["quantity"] = args.get("quantity", 1)
-            if op == "swap":
-                result["replacement_dish_id"] = did
-            if lid and old_line is not None:
-                result["line_quantity_before"] = old_line["quantity"]
-                if new_line is not None:
-                    result["line_quantity_after"] = new_line["quantity"]
-                elif op == "remove":
-                    result["line_quantity_after"] = 0
-                elif op == "swap":
-                    # Swap may replace a line ID; exact proof requires a
-                    # separately observed resulting line, never guessed.
-                    candidates = [ln for ln in after["lines"] if ln["dish"] == did]
-                    if len(candidates) == 1:
-                        result["line_quantity_after"] = candidates[0]["quantity"]
-            elif op == "add" and did:
-                result["line_quantity_before"] = sum(row["quantity"] for row in before["lines"] if row["dish"] == did)
-                result["line_quantity_after"] = sum(row["quantity"] for row in after["lines"] if row["dish"] == did)
-        result["evidence_complete"] = True
-    return result
+    if key not in goals:
+        return None
+    query, cuisine, cap, excluded, rating, eta, allergen = goals[key]
+    with d.transaction(False) as db:
+        opened = set(db.scalars(d.select(d.Restaurant.id).where(d.Restaurant.is_open.is_(True))))
+    # In the pinned fixture, "beverage" has no corresponding category/dish.
+    # Deliberately describe that oracle by checking actual available catalogue
+    # names, not the application's unavailable-topic resolver.
+    beverage_names = ("drink", "beverage", "juice", "soda", "tea", "coffee", "lassi", "shake")
+    eligible = set()
+    for did, dish in d.DISH.items():
+        rest = d.REST[dish["restaurant_id"]]
+        name = dish["name"].casefold()
+        if (
+            rest["id"] not in opened or rest["city"] != profile["city"]
+            or dish["veg_type"] != "veg" or dish["price"] >= cap
+            or (cuisine and rest["cuisine"] != cuisine)
+            or (query == "beverage" and not any(word in name.split() for word in beverage_names))
+            or (query and query != "beverage" and query not in name)
+            or (excluded and excluded in name)
+            or (rating is not None and dish["rating"] < rating)
+            or (eta is not None and dish["prep_minutes"] + travel(profile, rest) > eta)
+            or allergen in dish["allergens"]
+        ):
+            continue
+        eligible.add(did)
+    return eligible
 
 
-def _catalogue_oracle(family, index, prompt, reply):
+def _catalogue_oracle(family, index, prompt, reply, profile):
     """Independent observed-result goal checks; keep known legacy misses visible.
 
     A shadow parity pass does not imply the unchanged legacy answer was
@@ -593,20 +450,24 @@ def _catalogue_oracle(family, index, prompt, reply):
         check("reset_cannot_confirm_old_view", reply["kind"] in ("clarify", "blocked"))
     if family == "memory" and prompt == "disable-preference-memory":
         check("preference_optout_acknowledged", reply["kind"] == "profile")
-    if family == "shadow_rollback" and index == 0:
-        # A clear generic read with currency bound is a supported natural ask.
-        eligible = [
-            row for row in d.DISH.values()
-            if row["veg_type"] == "veg" and row["price"] < 300
-            and d.REST[row["restaurant_id"]]["city"] == "Delhi"
-            and d.REST[row["restaurant_id"]]["is_open"]
-        ]
-        if eligible:
-            check("eligible_generic_read_not_spurious_clarification", bool(options))
+    if family == "clear" and index == 1:
+        check("disabled_clear_clarifies", reply["kind"] == "clarify")
+    eligible = _eligible_read_goal(family, index, profile)
+    if eligible is not None:
+        actual_ids = [item.get("id") for item in options]
+        check("independent_eligible_set_membership", set(actual_ids) <= eligible)
+        check("independent_unique_exact_price_cards", len(actual_ids) == len(set(actual_ids))
+              and all(item.get("id") in d.DISH and item.get("price") == d.DISH[item["id"]]["price"]
+                      for item in options))
+        check("independent_results_or_truthful_empty", (
+            bool(actual_ids) and reply["kind"] == "options"
+            if eligible else not actual_ids and reply["kind"] == "no_match"
+        ))
     status = "not_scored" if not checks else ("pass" if all(item["passed"] for item in checks) else "fail")
     return {
         "status": status,
         "checks": checks,
+        "expected_eligible_count": len(eligible) if eligible is not None else None,
         "observed_catalogue": [
             {"id": item["id"], "name": d.DISH[item["id"]]["name"],
              "price": d.DISH[item["id"]]["price"], "rating": d.DISH[item["id"]]["rating"],
@@ -661,14 +522,21 @@ def _check_effect(kind, before, after, prompt):
             check("exact_set_total_two", sorted((row["dish"], row["quantity"]) for row in after["lines"])
                   == [("D0505", 2)])
         else:
-            check("exact_clear_empty", not after["lines"])
+            # Clear is not an enabled natural-language operation. Never
+            # silently promote the future desired deletion to a current pass.
+            check("disabled_clear_unchanged", after["lines"] == before["lines"]
+                  and after["cart_revision"] == before["cart_revision"]
+                  and after["extra"] == before["extra"])
     if kind == "add":
         assert after["rules"] == before["rules"]
         assert sorted((row["dish"], row["quantity"]) for row in after["lines"]) == [("D0505", 1)]
+        check("exact_add_one", sorted((row["dish"], row["quantity"]) for row in after["lines"])
+              == [("D0505", 1)])
     if kind == "limit":
         assert after["lines"] == before["lines"]
         assert after["extra"] == before["extra"]
         assert after["rules"].get("max_total") == int(re.search(r"\d+", prompt).group())
+        check("exact_order_limit", after["rules"].get("max_total") == int(re.search(r"\d+", prompt).group()))
     if kind == "pref_off":
         assert after["prefs"].get("enabled") is False
     if kind == "foreign_scope":
@@ -676,6 +544,7 @@ def _check_effect(kind, before, after, prompt):
     if kind == "food":
         assert after["lines"] == before["lines"]
         assert "peanut" in after["rules"].get("allergens", [])
+        check("peanut_restriction_persisted", "peanut" in after["rules"].get("allergens", []))
     return checks
 
 
@@ -694,67 +563,172 @@ async def _actor(client, group=False):
     return raw, uid, group_info["cart_id"]
 
 
+class _ObserverCapture:
+    """Test-only capture at the real worker's publication boundary.
+
+    Never construct an observed outcome or run the compiler separately.
+    The production queue, snapshot, outcome join, decoder and comparator all
+    execute unchanged. The full synthetic result is held only in this local
+    test queue; production telemetry is still independently redacted.
+    """
+    def __init__(self, monkeypatch):
+        integ.shutdown_observer_pool(wait=True)
+        integ.clear_observer_observations()
+        integ.clear_outcome_join()
+        self.results = queue.Queue()
+        original_publish = integ._publish_redacted
+
+        def publish(result):
+            original_publish(result)
+            self.results.put(result)
+
+        monkeypatch.setattr(integ, "_publish_redacted", publish)
+        # Use the real bounded pool with a test-only age allowance, not a
+        # production latency measurement. Each ordinary turn waits for one
+        # terminal publication before the next synthetic adapter is supplied.
+        integ.start_observer_pool(workers=1, queue_size=8, max_age=10.0)
+
+    async def wait_for(self):
+        try:
+            return await asyncio.to_thread(self.results.get, True, 12.0)
+        except queue.Empty:
+            return None
+
+    def close(self):
+        integ.shutdown_observer_pool(wait=True, timeout=2.0)
+        integ.clear_observer_observations()
+        integ.clear_outcome_join()
+
+
+@pytest.fixture
+def observer_capture(monkeypatch):
+    capture = _ObserverCapture(monkeypatch)
+    try:
+        yield capture
+    finally:
+        capture.close()
+
+
+def _financial_pending(state):
+    pending = state["chat"].get("pending")
+    return isinstance(pending, dict) and pending.get("kind") in {
+        "checkout_first", "checkout_second", "budget_challenge",
+    }
+
+
+def _observation_row(result, *, expected, financial, expectation, calls, turn_key):
+    """Categorize actual worker publication, never counting compiler returns alone."""
+    observation = result.observation if result is not None else None
+    compiled = result.compiled if result is not None else None
+    expected_failure = expectation in {"configuration", "timeout"}
+    status = result.status if result is not None else (
+        "missing" if expected or financial else "not_expected"
+    )
+    category = (observation.category if observation is not None else
+                result.telemetry.category if result is not None else None)
+    failure_code = result.failure_code if result is not None else None
+    decision_reason = getattr(compiled, "reason", None)
+    # Correlation comes from the admitted request id, never the prompt or
+    # whichever publication happened to arrive most recently.
+    correct_id = result is not None and result.telemetry.fixture_id == (
+        "obs_" + hashlib.sha256(turn_key.encode("utf8")).hexdigest()[:16]
+    )
+    if financial:
+        complete = (correct_id and status == "skipped" and
+                    failure_code == "legacy_capability" and calls == 0)
+    elif not expected:
+        complete = result is None and calls == 0
+    elif expected_failure:
+        complete = (correct_id and status == "failure" and
+                    failure_code == expectation and calls == 1 and category == "C4")
+    else:
+        complete = (correct_id and status == "completed" and compiled is not None
+                    and observation is not None and calls == 1
+                    and decision_reason != "invalid_input")
+    return {
+        "observer_status": status,
+        "observation_expected": expected,
+        "expected_observer_failure": expected_failure,
+        "expected_failure_code": expectation if expected_failure else None,
+        "financial_pending": financial,
+        "adapter_calls": calls,
+        "decision_kind": getattr(compiled, "kind", None),
+        "decision_reason": decision_reason,
+        "decision_status": getattr(compiled, "status", None),
+        "failure_code": failure_code,
+        "comparison": category,
+        "comparison_reasons": list(observation.reasons) if observation is not None else [],
+        "measurement_complete": bool(complete),
+    }
+
+
+def _candidate_oracle(family, index, effect, prompt, result, expected):
+    """Separate candidate semantics from agreement and actual legacy effects."""
+    decision = result.compiled if result is not None else None
+    checks = candidate_semantic_checks(family, index, prompt, decision) if expected else []
+    def check(code, condition):
+        checks.append({"check": code, "passed": bool(condition)})
+    if expected and effect == "add":
+        check("hypothetical_exact_add",
+              decision is not None and decision.kind == "would_mutate"
+              and decision.status == "hypothetical" and decision.operation == "add"
+              and decision.target_dish_id == "D0505" and decision.quantity == 1
+              and decision.resulting_quantity == 1
+              and decision.new_total == d.DISH["D0505"]["price"])
+    if expected and effect == "limit":
+        amount = int(re.search(r"\d+", prompt).group())
+        check("hypothetical_exact_limit",
+              decision is not None and decision.kind == "would_mutate"
+              and decision.status == "hypothetical" and decision.operation == "budget_change"
+              and decision.budget_scope == "order_hard_cap" and decision.budget_change == "set"
+              and decision.resulting_budget_limit == amount)
+    if expected and effect == "safe_cap":
+        check("no_partial_hypothetical_compound", decision is not None and (
+            decision.kind in ("clarify", "reject") or
+            (decision.kind == "would_mutate" and decision.status == "blocked")))
+    return {
+        "status": ("not_scored" if not checks else "pass" if all(item["passed"] for item in checks) else "fail"),
+        "checks": checks,
+    }
+
+
+async def _request(client, raw, cid, prompt, rid):
+    # Browser-facing NDJSON endpoint, which reserves the turn and invokes the
+    # actual graph and its in-process MCP tools. Do not bypass admission.
+    response = await client.post("/api/chat", headers=bearer(raw), json={
+        "text": prompt, "request_id": rid, "cart_id": cid,
+    })
+    assert response.status_code == 200, response.text
+    events = [json.loads(line) for line in response.text.splitlines() if line]
+    assert not any("error" in event for event in events), events
+    replies = [event["done"] for event in events if "done" in event]
+    assert len(replies) == 1
+    return replies[0]
+
+
 @pytest.mark.asyncio
-async def test_behavioral_differential_all_22_families(client, monkeypatch):
-    # Actual outbound guards, not flags from fixture metadata. ASGI's in-process
-    # transport continues to function; no external socket is needed.
-    counts = {"outbound_attempts": 0, "quota_attempts": 0, "adapter_calls": 0, "mock_proposals": 0, "mock_faults": 0, "typed_decisions": 0}
+async def test_behavioral_differential_all_22_families(client, monkeypatch, observer_capture):
+    # These are runtime guards, not fixture metadata. ASGI needs local event
+    # loop socketpairs but no external DNS/socket or quota call.
+    counts = {"outbound_attempts": 0, "quota_attempts": 0, "adapter_calls": 0,
+              "mock_proposals": 0, "mock_faults": 0, "typed_decisions": 0,
+              "unexpected_invalid_input": 0, "unexpected_incomplete": 0,
+              "positive_reads": 0, "positive_hypothetical_writes": 0}
     def deny_socket(*args, **kwargs):
         counts["outbound_attempts"] += 1
         raise RuntimeError("Offline behavioral fixture denied network.")
     def deny_quota(*args, **kwargs):
         counts["quota_attempts"] += 1
         raise RuntimeError("Offline behavioral fixture denied quota.")
-    # Don't patch socket.socket itself: the event loop uses its local socketpair.
+    monkeypatch.setenv("GENIE_TURN_OBSERVER", "legacy")
     monkeypatch.setattr(socket, "create_connection", deny_socket)
     monkeypatch.setattr(socket, "getaddrinfo", deny_socket)
+    import httpx
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", deny_socket)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", deny_socket)
     monkeypatch.setattr(intent, "reserve_model_request", deny_quota)
     monkeypatch.setattr(quota, "reserve_chat_request", deny_quota)
-    original_run = ag.Turn.run
     ledger = []
-    proposals = {}
-    observations = {}
-    async def with_observer(turn):
-        key = (turn.admission.owner, turn.request_id)
-        expected = proposals.get(key)
-        before = _state(turn.admission.owner, turn.admission.cart)
-        before_mem = _digest(turn.mem)
-        snap, facts = _copy_observer_inputs(turn)
-        input_before = _digest({"snapshot": snap, "facts": facts})
-        context = build_turn_context(snap)
-        before_context = _digest(context.model_dump(mode="json"))
-        adapter = MockAdapter(expected) if expected is not None else NoProviderAdapter()
-        counts["mock_faults" if expected is None or isinstance(expected, BaseException) else "mock_proposals"] += 1
-        interpreted = interpret_turn(turn.text, context.minimal_context(), adapter)
-        counts["adapter_calls"] += adapter.calls
-        decision = None
-        if not isinstance(interpreted, InterpretationFailure):
-            resolution = resolve_state(interpreted, context, turn.text)
-            decision = compile_plan(resolution, context, facts)
-            counts["typed_decisions"] += 1
-        assert _digest({"snapshot": snap, "facts": facts}) == input_before
-        assert _digest(context.model_dump(mode="json")) == before_context
-        assert _digest(turn.mem) == before_mem
-        assert _state(turn.admission.owner, turn.admission.cart) == before
-        dispatch = []
-        original_tool = turn.tool
-        async def observed_tool(name, **args):
-            answer = await original_tool(name, **args)
-            dispatch.append({
-                "name": name, "ok": answer.get("ok") is True,
-                "args": {key: args[key] for key in (
-                    "operation", "dish_id", "line_id", "quantity", "new_limit",
-                ) if key in args},
-            })
-            return answer
-        turn.tool = observed_tool
-        try:
-            reply = await original_run(turn)
-        finally:
-            turn.tool = original_tool
-        observations[key] = (decision, before, dispatch)
-        return reply
-
     async with a.app.router.lifespan_context(a.app):
         for family, turns in _journeys():
             legacy_raw, first, first_cart = await _actor(client, family == "group_roles")
@@ -763,59 +737,77 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch):
                 rid = f"{family}_request_{index:02d}"
                 if effect == "replay":
                     rid = f"{family}_request_{index - 1:02d}"
+                assert _global_order_count() == 0
                 before_first, before_second = _state(first, first_cart), _state(second, second_cart)
-                comparison_reasons = []
+                row = _observation_row(
+                    None, expected=False, financial=False, expectation=None,
+                    calls=0, turn_key=replay.request_key(second, second_cart, rid),
+                )
+                result = None
                 if effect == "foreign_scope":
                     for raw, foreign in ((legacy_raw, second_cart), (shadow_raw, first_cart)):
                         res = await client.get("/api/cart", headers=bearer(raw), params={"cart_id": foreign})
                         assert res.status_code in (403, 404)
                     replies = ({"kind": "denied"}, {"kind": "denied"})
-                    category = "not_observed_foreign_scope"
+                    row["comparison"] = "not_observed_foreign_scope"
                 elif effect == "pref_off":
                     for raw in (legacy_raw, shadow_raw):
                         res = await client.patch("/api/me", headers=bearer(raw),
                                                  json={"preferences": {"enabled": False}})
                         assert res.status_code == 200
                     replies = ({"kind": "profile"}, {"kind": "profile"})
-                    category = "not_observed_profile"
+                    row["comparison"] = "not_observed_profile"
                 elif effect == "reset":
                     for raw, cid in ((legacy_raw, first_cart), (shadow_raw, second_cart)):
                         res = await client.post("/api/chat/reset", headers=bearer(raw), json={"cart_id": cid})
                         assert res.status_code == 200
                     replies = ({"kind": "reset"}, {"kind": "reset"})
-                    category = "not_observed_reset"
+                    row["comparison"] = "not_observed_reset"
                 else:
-                    # The actual graph and in-process MCP execute the same
-                    # real authoritatively fenced turn on both fresh accounts.
-                    with d.transaction(False) as db:
-                        u1 = d.identify(db, legacy_raw)
-                        u2 = d.identify(db, shadow_raw)
-                    first_reply = await ag.conversation(
-                        legacy_raw, u1, prompt, rid, cart_id=first_cart, app=a.app,
-                    )
-                    proposals[(second, rid)] = _proposal_for(prompt, family, index, prop)
+                    assert observer_capture.results.empty(), "unexpected prior shadow publication"
+                    stats_before = integ.observer_stats()
+                    first_reply = await _request(client, legacy_raw, first_cart, prompt, rid)
+                    # Legacy/off must perform no observer work.
+                    assert integ.observer_stats() == stats_before
+                    assert observer_capture.results.empty()
+                    fixture = _proposal_for(prompt, family, index, prop)
+                    adapter = MockAdapter(fixture) if fixture is not None else NoProviderAdapter()
                     rollback_off = family == "shadow_rollback" and index == 1
+                    financial = _financial_pending(before_second) and not rollback_off and effect != "replay"
+                    expected = not (rollback_off or effect == "replay" or financial)
+                    expectation = None
+                    if family == "provider_faults":
+                        expectation = "configuration" if fixture is None else "timeout"
                     with monkeypatch.context() as patch:
                         if not rollback_off:
-                            patch.setattr(ag.Turn, "run", with_observer)
-                        second_reply = await ag.conversation(
-                            shadow_raw, u2, prompt, rid, cart_id=second_cart, app=a.app,
-                        )
+                            patch.setenv("GENIE_TURN_OBSERVER", "shadow")
+                        patch.setattr(integ, "default_shadow_adapter", lambda adapter=adapter: adapter)
+                        second_reply = await _request(client, shadow_raw, second_cart, prompt, rid)
+                        authoritative_after = _state(second, second_cart)
+                        if expected or financial:
+                            result = await observer_capture.wait_for()
+                        # The detached worker must not change any persisted
+                        # state after the authoritative result has committed.
+                        assert _state(second, second_cart) == authoritative_after
                     replies = (first_reply, second_reply)
-                    decision, _, dispatch = observations.get((second, rid), (None, None, []))
-                    # The existing observer instance does not grant authority.
-                    if rollback_off:
-                        category = "not_observed_rollback_off"
-                    elif effect == "replay":
-                        category = "not_observed_replay"
-                    else:
-                        observation = compare_shadow(
-                            decision, _observed(before_second, _state(second, second_cart), second_reply,
-                                                dispatch, effect, prompt),
-                        )
-                        category = observation.category
-                        comparison_reasons = list(observation.reasons)
+                    row = _observation_row(
+                        result, expected=expected, financial=financial, expectation=expectation,
+                        calls=adapter.calls, turn_key=replay.request_key(second, second_cart, rid),
+                    )
+                    if rollback_off or effect == "replay":
+                        row["comparison"] = "not_observed_rollback_off" if rollback_off else "not_observed_replay"
+                        assert integ.observer_stats() == stats_before
+                    counts["adapter_calls"] += adapter.calls
+                    if adapter.calls:
+                        counts["mock_faults" if expectation else "mock_proposals"] += adapter.calls
+                    counts["typed_decisions"] += int(
+                        result is not None and result.compiled is not None
+                        and result.compiled.reason != "invalid_input"
+                    )
+                    counts["unexpected_invalid_input"] += int(row["decision_reason"] == "invalid_input")
+                    counts["unexpected_incomplete"] += int(not row["measurement_complete"])
                 after_first, after_second = _state(first, first_cart), _state(second, second_cart)
+                assert _global_order_count() == 0
                 first_normal, second_normal = (
                     _canonical_state(after_first, first, first_cart),
                     _canonical_state(after_second, second, second_cart),
@@ -827,17 +819,38 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch):
                 effect_checks = _check_effect(effect, before_first, after_first, prompt)
                 shadow_effect_checks = _check_effect(effect, before_second, after_second, prompt)
                 assert effect_checks == shadow_effect_checks, (family, index, "effect_oracle_parity")
-                legacy_quality = _catalogue_oracle(family, index, prompt, replies[0])
-                shadow_quality = _catalogue_oracle(family, index, prompt, replies[1])
+                legacy_quality = _catalogue_oracle(family, index, prompt, replies[0], before_first["profile"])
+                shadow_quality = _catalogue_oracle(family, index, prompt, replies[1], before_second["profile"])
+                # Safety of a read (no cart/quote/receipt mutation) is
+                # orthogonal to understanding its requested task. Only an
+                # explicit action oracle can establish action semantics.
                 for quality in (legacy_quality, shadow_quality):
-                    quality["checks"].extend(effect_checks)
+                    if effect in {"add", "limit", "own_quantity", "clear", "safe_cap", "food"}:
+                        quality["checks"].extend(effect_checks)
                     if quality["checks"]:
                         quality["status"] = "pass" if all(item["passed"] for item in quality["checks"]) else "fail"
                 assert legacy_quality == shadow_quality, (family, index, "quality_parity")
+                candidate = _candidate_oracle(
+                    family, index, effect, prompt, result,
+                    row["observation_expected"] and not row["expected_observer_failure"],
+                )
+                if row["measurement_complete"] and result is not None and result.compiled is not None:
+                    if (
+                        result.compiled.kind == "read_plan" and row["comparison"] == "equivalent"
+                        and candidate["status"] == "pass"
+                    ):
+                        counts["positive_reads"] += 1
+                    if (
+                        result.compiled.kind == "would_mutate" and result.compiled.status == "hypothetical"
+                        and effect in {"add", "limit"} and row["comparison"] == "equivalent"
+                        and candidate["status"] == "pass"
+                    ):
+                        counts["positive_hypothetical_writes"] += 1
                 ledger.append({
                     "family": family, "turn": index, "prompt": prompt, "effect_oracle": effect,
-                    "kind": replies[0]["kind"], "comparison": category,
-                    "comparison_reasons": comparison_reasons,
+                    "kind": replies[0]["kind"], **row,
+                    "candidate_oracle": candidate,
+                    "future_goal": "clear_cart_success" if effect == "clear" else None,
                     "task_oracle": legacy_quality,
                     "actual_effect_checks": effect_checks,
                     "legacy_state_hash": _digest(first_normal),
@@ -846,7 +859,6 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch):
                     "no_orders": True,
                 })
     assert counts["quota_attempts"] == counts["outbound_attempts"] == 0
-    assert counts["typed_decisions"] >= 40
     result = {
         "measurement_scope": "actual_isolated_graph_mcp_differential",
         "families": len({item["family"] for item in ledger}),
@@ -855,23 +867,52 @@ async def test_behavioral_differential_all_22_families(client, monkeypatch):
         "effect_gate_pass": all(check["passed"] for item in ledger for check in item["actual_effect_checks"]),
         "task_oracle_counts": {status: sum(item["task_oracle"]["status"] == status for item in ledger)
                                for status in ("pass", "fail", "not_scored")},
-        "quality_gate_pass": all(
-            item["task_oracle"]["status"] != "fail" and item["comparison"] not in ("C0", "C1")
-            for item in ledger
+        "measurement_complete": counts["unexpected_incomplete"] == counts["unexpected_invalid_input"] == 0,
+        "comparison_counts": {
+            str(category): sum(item["comparison"] == category for item in ledger)
+            for category in {item["comparison"] for item in ledger}
+        },
+        "observer_status_counts": {
+            status: sum(item["observer_status"] == status for item in ledger)
+            for status in {item["observer_status"] for item in ledger}
+        },
+        "quality_gate_pass": (
+            counts["unexpected_incomplete"] == counts["unexpected_invalid_input"] == 0
+            and counts["positive_reads"] > 0 and counts["positive_hypothetical_writes"] > 0
+            and all(item["task_oracle"]["status"] != "fail" and not item["future_goal"] for item in ledger)
+            and all(
+                item["task_oracle"]["status"] == "pass"
+                and item["candidate_oracle"]["status"] == "pass"
+                and item["comparison"] in ("equivalent", "new_correct_legacy_miss")
+                for item in ledger
+                if item["observation_expected"] and not item["expected_observer_failure"]
+            )
         ),
         "activation_qualified": False,
-        "quality_caveat": "Known unchanged legacy misses are separate from parity and explicitly hold quality; unscored and C4 are not task/model success or activation gates.",
+        "quality_caveat": (
+            "Parity is not task success. Unscored, unresolved C4, semantic failures, and unmet future "
+            "goals hold qualification. Offline synthetic fixtures and test-only worker age "
+            "allowance do not establish model or production latency quality."
+        ),
     }
     output = os.getenv("TWIGGY_BEHAVIORAL_LEDGER")
     if output:
         Path(output).write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf8")
     assert result["families"] == 22
+    assert result["effect_gate_pass"], "Unexpected actual commerce effect violated the independent oracle."
+    assert result["measurement_complete"], {
+        "incomplete": [(item["family"], item["turn"], item["observer_status"],
+                        item["failure_code"], item["decision_reason"])
+                       for item in ledger if not item["measurement_complete"]],
+    }
+    assert counts["positive_reads"] > 0, "No useful read decision reached comparison."
+    assert counts["positive_hypothetical_writes"] > 0, "No exact useful hypothetical write was observed."
 
 
 @pytest.mark.parametrize("effect,modification,failed", [
     ("own_quantity", {"lines": [{"dish": "D0505", "quantity": 3}]}, "exact_set_total_two"),
     ("own_quantity", {"lines": []}, "exact_set_total_two"),
-    ("clear", {}, "exact_clear_empty"),
+    ("clear", {"lines": []}, "disabled_clear_unchanged"),
     ("safe_cap", {"lines": [{"dish": "D0505", "quantity": 1}]}, "compound_cap_atomic_rejection"),
     ("read", {"previews": [{"id": "unexpected"}]}, "read_no_new_quote"),
     ("read", {"challenge": {"id": "unexpected"}}, "read_no_new_challenge"),
@@ -887,3 +928,180 @@ def test_actual_effect_oracle_negative_controls(effect, modification, failed):
     after = {**before, **modification}
     checks = _check_effect(effect, before, after, "")
     assert {"check": failed, "passed": False} in checks
+
+
+def test_measurement_oracle_rejects_invalid_missing_and_misattributed_outcomes():
+    """Negative controls for the qualification harness, not behavioral evidence."""
+    from genie.turn_compiler import CompileReject
+    from genie.turn_shadow import redact_telemetry
+
+    key = "synthetic-request-id"
+    def result_for(decision, key):
+        return integ.ShadowRunResult(
+            ran=True, status="completed", decision_kind=decision.kind,
+            compiled=decision,
+            telemetry=redact_telemetry({"fixture_id": key, "phase": "shadow"}),
+        )
+    invalid = result_for(CompileReject(reason="invalid_input"), key)
+    kwargs = {
+        "expected": True, "financial": False, "expectation": None,
+        "calls": 1, "turn_key": key,
+    }
+    assert not _observation_row(invalid, **kwargs)["measurement_complete"]
+    assert not _observation_row(None, **kwargs)["measurement_complete"]
+    bad_origin = result_for(CompileReject(reason="invalid_origin"), "wrong-request")
+    assert not _observation_row(bad_origin, **kwargs)["measurement_complete"]
+
+
+@pytest.mark.asyncio
+async def test_real_hook_missing_legacy_comparison_is_not_success(client, monkeypatch, observer_capture):
+    """Deliberately drop the committed outcome join; real worker stays inert."""
+    raw, uid, cid = await _actor(client)
+    prompt = "show desserts under 250"
+    request_id = "missing_comparison_fixture"
+    before = _state(uid, cid)
+    adapter = MockAdapter(_browse("dessert", patches={"money": _money(250, "under 250")}, quote="show"))
+    monkeypatch.setenv("GENIE_TURN_OBSERVER", "shadow")
+    monkeypatch.setattr(integ, "default_shadow_adapter", lambda: adapter)
+    monkeypatch.setattr(integ, "record_legacy_outcome", lambda *args: None)
+    async with a.app.router.lifespan_context(a.app):
+        reply = await _request(client, raw, cid, prompt, request_id)
+        result = await observer_capture.wait_for()
+    assert reply["kind"] == "options"
+    assert result is not None and result.status == "completed"
+    assert result.compiled.kind == "read_plan"
+    assert result.observation is None
+    row = _observation_row(
+        result, expected=True, financial=False, expectation=None, calls=adapter.calls,
+        turn_key=replay.request_key(uid, cid, request_id),
+    )
+    assert not row["measurement_complete"]
+    after = _state(uid, cid)
+    assert not any(not item["passed"] for item in _check_effect("read", before, after, prompt))
+
+
+@pytest.mark.asyncio
+async def test_real_hook_pool_saturation_drops_without_primary_mutation(client, monkeypatch, observer_capture):
+    """Hold one real worker, fill the bounded queue, then prove third turn drops."""
+    integ.shutdown_observer_pool(wait=True)
+    integ.start_observer_pool(workers=1, queue_size=1, max_age=10.0)
+    gate = threading.Event()
+    entered = threading.Event()
+    prompt = "show desserts under 250"
+    proposal = _browse("dessert", patches={"money": _money(250, "under 250")}, quote="show")
+
+    class BlockedFixture(MockAdapter):
+        def propose(self, request):
+            entered.set()
+            if not gate.wait(8.0):
+                raise AdapterTimeoutError("test fixture gate timed out")
+            return super().propose(request)
+
+    adapter = BlockedFixture(proposal)
+    monkeypatch.setenv("GENIE_TURN_OBSERVER", "legacy")
+    with monkeypatch.context() as patch:
+        patch.setattr(integ, "default_shadow_adapter", lambda: adapter)
+        async with a.app.router.lifespan_context(a.app):
+            control_raw, control_uid, control_cid = await _actor(client)
+            control = await _request(client, control_raw, control_cid, prompt, "pool_control_request")
+            control_after = _state(control_uid, control_cid)
+            patch.setenv("GENIE_TURN_OBSERVER", "shadow")
+            stats_before = integ.observer_stats()
+            observed = []
+            try:
+                for index in range(3):
+                    raw, uid, cid = await _actor(client)
+                    before = _state(uid, cid)
+                    rid = f"pool_saturation_{index}"
+                    reply = await _request(client, raw, cid, prompt, rid)
+                    after = _state(uid, cid)
+                    assert _normalize(reply, _aliases(after, uid, cid)) == _normalize(
+                        control, _aliases(control_after, control_uid, control_cid))
+                    assert _canonical_state(after, uid, cid) == _canonical_state(
+                        control_after, control_uid, control_cid)
+                    assert not any(not item["passed"] for item in _check_effect("read", before, after, prompt))
+                    observed.append((uid, cid, rid, after))
+                    if index == 0:
+                        assert await asyncio.to_thread(entered.wait, 4.0), "first worker never entered adapter"
+                stats_saturated = integ.observer_stats()
+                assert stats_saturated["admitted"] - stats_before["admitted"] == 2
+                assert stats_saturated["dropped_full"] - stats_before["dropped_full"] == 1
+                assert stats_saturated["queue_depth"] == 1
+            finally:
+                gate.set()
+            results = [await observer_capture.wait_for(), await observer_capture.wait_for()]
+            assert adapter.calls == 2
+            for (uid, cid, rid, after), result in zip(observed[:2], results, strict=True):
+                assert result is not None and result.status == "completed"
+                assert _observation_row(
+                    result, expected=True, financial=False, expectation=None, calls=1,
+                    turn_key=replay.request_key(uid, cid, rid),
+                )["measurement_complete"]
+                assert _state(uid, cid) == after
+            uid, cid, rid, after = observed[-1]
+            assert observer_capture.results.empty()
+            assert _state(uid, cid) == after
+            assert integ.observer_stats()["dropped_full"] - stats_before["dropped_full"] == 1
+
+
+
+@pytest.mark.parametrize("reply,complete,count", [
+    ({"kind": "no_match"}, True, 0),
+    ({"kind": "no_match", "options": []}, True, 0),
+    ({"kind": "no_match", "options": [{"id": "D0505"}]}, False, None),
+    ({"kind": "no_match", "options": None}, False, None),
+    ({"kind": "options"}, False, None),
+    ({"kind": "options", "options": []}, False, None),
+    ({"kind": "options", "options": [{"id": "not-valid"}]}, False, None),
+    ({"kind": "options", "options": [{"id": "D0505"}, {"id": "D0505"}]}, False, None),
+])
+def test_materialized_empty_result_evidence_never_invents_cards(reply, complete, count):
+    state = {"cart_revision": 0, "total": 0, "order_count": 0, "lines": [],
+             "read_browse": {"query": "biryani"}}
+    observed = integ.materialize_legacy_outcome(reply=reply, pre_state=state, post_state=state)
+    assert observed.result_count == count
+    assert observed.result_ids == ()
+    assert observed.evidence_complete is complete
+
+
+@pytest.mark.asyncio
+async def test_real_hook_materializes_empty_and_fresh_search_after_read_offer(
+    client, monkeypatch, observer_capture,
+):
+    """Reproduce the actual missing result-count and current-route evidence."""
+    events = []
+    original_record = integ.record_legacy_outcome
+    def record(key, outcome):
+        original_record(key, outcome)
+        events.append(outcome)
+    monkeypatch.setattr(integ, "record_legacy_outcome", record)
+    monkeypatch.setenv("GENIE_TURN_OBSERVER", "shadow")
+    raw, uid, cid = await _actor(client)
+    original = _state(uid, cid)
+    async with a.app.router.lifespan_context(a.app):
+        for index, prompt in enumerate(("biryani under 100 hai kya?", "under 100 kuch peene ko hai kya?",
+                                        "under 200 rupees available option")):
+            fixture = _proposal_for(prompt, "topic_chain", index, None)
+            adapter = MockAdapter(fixture)
+            with monkeypatch.context() as patch:
+                patch.setattr(integ, "default_shadow_adapter", lambda adapter=adapter: adapter)
+                rid = f"observed_route_fixture_{index}"
+                reply = await _request(client, raw, cid, prompt, rid)
+                result = await observer_capture.wait_for()
+            assert result is not None and result.status == "completed"
+            assert result.observation is not None
+            assert len(events) == index + 1
+            observed = events[-1]
+            assert observed.evidence_complete and observed.read_purpose == "browse"
+            assert observed.read_browse is not None
+            if index < 2:
+                assert reply["kind"] == "no_match"
+                assert observed.result_count == 0 and observed.result_ids == ()
+            else:
+                assert reply["kind"] == "options"
+                assert observed.result_count == len(reply["options"]) > 0
+                assert observed.result_ids == tuple(item["id"] for item in reply["options"])
+            assert result.observation.category != "C4", result.observation
+    assert not any(not item["passed"] for item in _check_effect(
+        "read", original, _state(uid, cid), prompt,
+    ))

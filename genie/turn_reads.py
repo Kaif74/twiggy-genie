@@ -15,6 +15,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from genie.browse_ranking import cheapest_patch, cheapest_topic_residue, rating_patch
+from genie.cart_actions import quantity_like
 from genie.cart_actions import subject as literal_subject
 from genie.duration import parse_duration
 from genie.money import normalize_money_text, parse_browse_quantity, parse_money
@@ -386,6 +387,79 @@ def _literal_read_filter_issue(resolution: Resolution, ctx: ImmutableTurnContext
 _READ_ACCEPT = re.compile(r"^(?:yes(?: please)?(?: do it)?|haan|ha|haan kar ?do|ha kar ?do|हाँ|हां|हाँ कर दो|sure|go ahead|ok(?:ay)?)$")
 _READ_DECLINE = re.compile(r"^(?:no|nope|stop|no thanks|nahi|nahin|नहीं|नही|mat karo|मत करो|don\'t do it|no don\'t do it|not now|no cancel it|cancel checkout|don\'t place it)$")
 _GREETING = re.compile(r"^(?:hi|hello|hey|namaste|नमस्ते)(?:\s+(?:genie|there))?$")
+# A conventional salutation before an explicit read is not a food topic.
+# Strip only this bounded prefix, never arbitrary unknown topic words. Policy
+# and polarity checks still see the complete original utterance.
+_READ_INTRO = re.compile(r"^\s*(?:hi|hello|hey|namaste|नमस्ते)(?:\s+genie)?[\s,!.?:]+(?=\S)")
+# Conservative read boundary, not a parser for write authorization. These
+# explicit cart/action cues must stay on the established path even if a model
+# proposes a valid-looking browse subject. An order noun in ordinary price or
+# owned-history questions is not a verb ("my last order", "total order price").
+_READ_WRITE_CUE = re.compile(
+    r"\bcheckout\b"
+    r"|\b(?:clear|empty|view|show|review)\s+(?:(?:my|our|the|this)\s+)?(?:cart|basket)\b"
+    r"|\b(?:cart|basket)\s+(?:me|mein|mai)\s+(?:daal|dal|dalo|daalo|rakh)\b"
+    r"|\b(?:add|order|remove|swap|replace)\b[^.!?;,]{0,70}\b(?:kar\s*(?:do|dena)|karo|kardo|kardena)\b"
+    r"|(?<![\w\u0900-\u097f])(?:जोड़ो|जोड़\s*दो|हटाओ|हटा\s*दो|मंगाओ|मंगा\s*दो|"
+    r"खरीदो|खरीद\s*लो|ऑर्डर\s*(?:करो|कर\s*दो)|कार्ट\s*(?:खाली\s*करो|में\s*डाल\s*दो))"
+    r"(?![\w\u0900-\u097f])"
+)
+# Check every action-shaped word, rather than enumerating possible polite
+# command prefixes. Only the same occurrence inside a bounded, provably read
+# phrase is exempt. A second cart verb anywhere in a compound turn is still
+# a reason to stay on the legacy path.
+_READ_ACTION_WORD = re.compile(r"\b(?:add(?:ing)?|remove|removing|swap(?:ping)?|replace|replacing|buy(?:ing)?|purchase|order(?:ing)?)\b")
+_READ_OPTIONS_ACTION = re.compile(
+    r"\b(?:options?|choices?|suggestions?|dishes)\s+(?:to\s+|(?:(?:that|which)\s+)?(?:i|we)\s+(?:can|could)\s+)(?:add|order|buy)\b"
+)
+_READ_QUESTION_ACTION = re.compile(
+    r"(?:^|[.!?;,]\s*)\s*(?:what|which)\b[^.!?;,]{0,70}?\b(?:can|could)\s+(?:i|we)\s+(?P<action>add|order|buy)\b"
+)
+_READ_PRICE_ORDER_NOUN = re.compile(
+    r"\b(?:(?:for|per)\s+(?:(?:the|my|our|this)\s+)?(?:(?:whole|entire|total)\s+)?order|"
+    r"(?:whole|entire|total)\s+order)\b"
+)
+_READ_HISTORY_ORDER_NOUN = re.compile(r"\b(?:(?:usual|regular|last|previous|favou?rite|go[- ]to)\s+order|order\s+history)\b")
+_READ_REMOVE_FILTER = re.compile(r"\bremove\s+(?:the\s+)?(?:price|budget|time|rating|spice|diet)\s+filter\b")
+_READ_GET_PHRASE = re.compile(r"\bget me\b")
+
+
+def _explicit_read_write_cue(text, act_kind):
+    if _READ_WRITE_CUE.search(text):
+        return True
+    after_greeting = _READ_INTRO.sub("", text, count=1)
+    if quantity_like(after_greeting):
+        return True
+
+    allowed = []
+    # Do not grant an unrelated browse model the history-noun exception.
+    if act_kind == "read_history":
+        allowed.extend(match.span() for match in _READ_HISTORY_ORDER_NOUN.finditer(text))
+    elif act_kind in ("browse", "refine", "budget_change"):
+        for pattern in (_READ_OPTIONS_ACTION, _READ_REMOVE_FILTER):
+            allowed.extend(match.span() for match in pattern.finditer(text))
+        # The question's subject may itself contain a separate cart verb.
+        # Exempt only the interrogative verb, not the whole matched phrase.
+        allowed.extend(match.span("action") for match in _READ_QUESTION_ACTION.finditer(text))
+        # Only a valid literal price constraint can exempt an order noun.
+        # "Order history" or an isolated "order" is not a price modifier.
+        money = parse_money(text)
+        if money.money is not None and not money.error:
+            allowed.extend(match.span() for match in _READ_PRICE_ORDER_NOUN.finditer(text))
+    for match in _READ_ACTION_WORD.finditer(text):
+        if not any(lo <= match.start() and match.end() <= hi for lo, hi in allowed):
+            return True
+
+    # "Get me dessert options" is a read; an unqualified "get me a dosa"
+    # belongs with the established exact cart/choice route. The read word must
+    # be in the same clause, not a later compound instruction.
+    for match in _READ_GET_PHRASE.finditer(text):
+        clause = re.split(r"[.!?;,]|\b(?:and then|and|then|aur|phir)\b", text[match.end():], maxsplit=1)[0]
+        if not re.search(r"\b(?:options?|choices?|menu|suggestions?)\b", clause):
+            return True
+    return False
+
+
 _ACK = re.compile(r"^(?:thank(?:s| you)(?: so much)?|great|nice|cool|good|sounds good|alright|ok(?:ay)?|badhiya(?: hai)?|achha|acha|theek hai|thik hai|ठीक है|बहुत बढ़िया|बढ़िया|धन्यवाद|h+m+|mm-hmm|uh-huh)(?:\s+(?:thanks|please|ok(?:ay)?))?$")
 # This is a conservative routing boundary, not an allergen/restriction parser.
 # Any recognized safety declaration stays with the existing policy engine.
@@ -476,11 +550,18 @@ def _semantic_read_issue(resolution: Resolution, ctx: ImmutableTurnContext) -> s
         return "scope"
     if decision.kind != "read_plan":
         return None
+    if _explicit_read_write_cue(text, act.kind):
+        return "scope"
     if _unconsumed_negative_read(text, act, ctx):
         return "subject"
     if decision.reason == "read_offer_accepted":
         return None if act.kind == "pending_answer" and act.decision == "accept" and _READ_ACCEPT.fullmatch(reply) else "confirmation"
     if decision.reason == "read_history":
+        # The frozen ReadHistoryAct has no venue selector. A grounded history
+        # mode does not establish the requested venue; leave qualified history
+        # to the existing owned-history resolver instead of widening it.
+        if re.search(r"\b(?:from|at)\s+\S", text):
+            return "scope"
         modes = {mode for mode, pattern in _HISTORY.items() if _has(text, pattern)}
         selected = {mode for mode, pattern in _HISTORY.items() if _has(normalize_money_text(act.evidence.quote), pattern)}
         return None if act.kind == "read_history" and modes == selected == {act.scope} else "scope"
@@ -524,7 +605,7 @@ def _semantic_read_issue(resolution: Resolution, ctx: ImmutableTurnContext) -> s
 
     # Read-only diet choices require actual explicit lexical evidence. Personal
     # restrictions are routed to policy above; no inferred allergy/diet data.
-    normal = words(residue)
+    normal = words(_READ_INTRO.sub("", residue, count=1))
     def literal_diets(value):
         found = set()
         nonveg = r"\b(?:non veg|nonveg|non vegetarian|nonvegetarian)\b"

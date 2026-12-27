@@ -41,7 +41,30 @@ jobs:
         run: python -m ruff check genie evaluate.py tests scripts
 
       - name: Backend, API, MCP and evaluator tests
-        run: python -m pytest -q
+        env:
+          TWIGGY_BEHAVIORAL_LEDGER: test-results/turn-behavioral-ledger.json
+        run: |
+          mkdir -p test-results
+          python -m pytest -q
+
+      # Default-off code can pass CI while activation quality remains HOLD.
+      # Report the actual ledger produced by the tests, not the classifier smoke.
+      - name: Report turn behavioral evidence (not activation qualification)
+        run: |
+          python scripts/turn_scenario_runner.py \
+            --report-ledger test-results/turn-behavioral-ledger.json \
+            --output test-results/turn-qualification-summary.json \
+            --summary-markdown "$GITHUB_STEP_SUMMARY"
+
+      - name: Save synthetic turn evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turn-behavioral-evidence
+          path: |
+            test-results/turn-behavioral-ledger.json
+            test-results/turn-qualification-summary.json
+          if-no-files-found: warn
 
       - name: Production frontend build
         run: npm run build

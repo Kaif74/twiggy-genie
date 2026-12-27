@@ -951,6 +951,17 @@ class Turn:
         if (cart["cart_id"], cart["revision"]) != (request.cart, request.revision):
             return result("The cart changed. Review it again.", "clarify")
         self.mem["host"] = cart["host"]
+        # The current typed read offer is authoritative. Record its actual
+        # route (including early empty outcomes) for the detached observer;
+        # do not infer it later from a previously pending question.
+        if (shadow := getattr(self.admission, "shadow", None)) is not None:
+            shadow["read_offer"] = {
+                "read_purpose": request.purpose,
+                "read_limit": whole_cap if additional else request.limit,
+                "read_browse_spend": request.browse_spend,
+                "read_quantity": quantity,
+                "read_allow_other_dish": request.allow_other_dish,
+            }
         if task.topic_status == "unavailable":
             self.mem["browse_context"] = task.with_results([]).model_dump()
             return result("I couldn't find that kind of food or drink in the catalogue. Which topic or filter should change?", "no_match")
@@ -1736,6 +1747,13 @@ class Turn:
             task = (browse_task or BrowseFrame.from_intent(ai)).with_results([]) if is_search else None
             if task:
                 self.mem["browse_context"] = task.model_dump()
+                # This is the ordinary discover/search branch, not a resumed
+                # old offer. Preserve that proof even after a previous miss.
+                if (shadow := getattr(self.admission, "shadow", None)) is not None:
+                    shadow["read_offer"] = {
+                        "read_purpose": "browse",
+                        "read_quantity": task.quantity,
+                    }
                 if history_request:
                     self.mem["browse_personalization_epoch"] = self.personalization_epoch
             if history_request:
@@ -1829,6 +1847,12 @@ class Turn:
                     "restaurant_id": history_request.restaurant_id, "excluded_restaurant": history_request.excluded_restaurant,
                     "excluded_dish": history_request.excluded_dish, "exclude_last": history_request.exclude_last})
             self.mem["browse_context"] = task.with_results(selected).model_dump()
+            # Bind this actual fresh search to the current shadow outcome.
+            if (shadow := getattr(self.admission, "shadow", None)) is not None:
+                shadow["read_offer"] = {
+                    "read_purpose": "browse",
+                    "read_quantity": task.quantity,
+                }
             if self.personalization_epoch is not None:
                 self.mem["browse_personalization_epoch"] = self.personalization_epoch
         pick = selected[0]
