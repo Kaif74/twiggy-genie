@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import TypedDict
 
@@ -13,6 +14,7 @@ import httpx
 from langgraph.graph import END, START, StateGraph
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+from pydantic import ValidationError
 from sqlalchemy import select
 
 from . import chat_replay as replay
@@ -72,10 +74,13 @@ from .intent import (
 from .money import MoneyRange, additional_browse, candidate_unit_bounds, parse_money
 from .order_intents import order_reply, parse_order_request, select_owned_order
 from .pending import (
+    PENDING_TTL,
     BudgetQuestion,
     CartEdit,
     CheckoutFirst,
     CheckoutSecond,
+    LiteralLimitQuestion,
+    LiteralLimitTurn,
     QuantityQuestion,
     ReadOffer,
     SwapQuestion,
@@ -445,6 +450,10 @@ class Turn:
         clear_request = self.mem.pop("clear_request", None)
         full = os.getenv("GENIE_CONVERSATION_MODE") == "full"
         self.mem.pop("limit_question", None)
+        # Never feed OFF-only literal questions into the active/model bridge.
+        # Any new turn consumes this separate one-purpose question, even if
+        # the turn is unrelated, declined, interrupted or changed mode.
+        literal_limit_question = self.mem.pop("literal_limit_question", None)
         self.active = getattr(self.admission, "active", None) if self.live and not self.cart_id else None
         self.swap_answer = None
         self.quantity_followup = None
@@ -674,6 +683,16 @@ class Turn:
         from .conversation_runtime import MAX_ORDER_LIMIT, literal_budget_route
 
         budget_command, budget_scope, budget_change, budget_amount = literal_budget_route(self.text)
+        if (
+            literal_limit_question is not None and not self.active
+            and os.getenv("GENIE_CONVERSATION_MODE", "off") == "off"
+            and not budget_command and (budget_scope is not None or budget_amount is not None)
+        ):
+            resumed = self.resume_literal_limit(literal_limit_question)
+            if not isinstance(resumed, tuple):
+                return resumed
+            budget_scope, budget_change, budget_amount = resumed
+            budget_command = True  # same deterministic, revision-checked limit dispatch below
         if budget_scope == "saved_profile" and (budget_command or budget_change is None):
             self.discard_question()
             return result(
@@ -698,6 +717,11 @@ class Turn:
                     "clarify",
                 )
             if budget_scope is None:
+                if self.issue_literal_limit("scope"):
+                    return result(
+                        "Is this just for this order? Reply ‘for this order’. To change a saved budget, use Profile.",
+                        "clarify",
+                    )
                 order_hint = f"set order limit to ₹{budget_amount}" if budget_amount is not None and budget_change == "set" else "set order limit to an exact amount"
                 return result(
                     f"Is this just for this order? Say ‘{order_hint}’. "
@@ -705,6 +729,8 @@ class Turn:
                     "clarify",
                 )
             if budget_amount is None:
+                if budget_scope == "order_hard_cap" and self.issue_literal_limit("amount"):
+                    return result("What is the exact rupee limit for this order? Reply with the amount.", "clarify")
                 return result("What is the exact rupee limit for this order? Say ‘set order limit to’ and the amount.", "clarify")
             if budget_scope not in ("order_hard_cap", "group_limit"):
                 return result("Specify the current order or group limit.", "clarify")
@@ -838,6 +864,148 @@ class Turn:
                 self.mem.pop("require_explicit_dish", None)
             return {"phase": "choice"}
         return {"phase": "discover"}
+
+    @staticmethod
+    def literal_limit_claims(text):
+        """Do not let the literal parser erase interrogative punctuation."""
+        from .conversation_runtime import literal_budget_route
+        raw = unicodedata.normalize("NFKC", text).strip()
+        if not raw or "?" in raw or raw[0] in ".!।":
+            return False, None, None, None
+        return literal_budget_route(text)
+
+    def literal_limit_turn(self):
+        admission = self.admission
+        if (
+            admission is None or self.cart_id or self.active
+            or os.getenv("GENIE_CONVERSATION_MODE", "off") != "off"
+            or admission.owner != self.user.id or admission.cart != self.user.id
+            or admission.selection is not None
+        ):
+            return None
+        payload = replay.hash_object(
+            [self.text, admission.cart] if admission.view_id is None
+            else [self.text, admission.cart, admission.view_id, None]
+        )
+        if payload != admission.payload_fingerprint:
+            return None
+        return LiteralLimitTurn(
+            request=admission.request, payload=payload, turn=admission.revision,
+            text=self.text,
+        )
+
+    def issue_literal_limit(self, field):
+        turn = self.literal_limit_turn()
+        command, scope, change, amount = self.literal_limit_claims(self.text)
+        if (
+            turn is None or not command or change is None
+            or (field == "scope" and scope is not None)
+            or (field == "amount" and (scope != "order_hard_cap" or amount is not None))
+        ):
+            return False
+        # Anchor expiration to the immutable admitted request's timestamp,
+        # not a refreshable time supplied by stored question memory.
+        with d.transaction(False) as db:
+            origin = db.get(d.ChatRequest, turn.request)
+            if (
+                origin is None or origin.status != "running"
+                or (origin.owner, origin.cart, origin.chat_scope, origin.generation,
+                    origin.revision, origin.cart_revision, origin.payload_hash)
+                != (self.admission.owner, self.admission.cart, self.admission.key,
+                    self.admission.generation, turn.turn, self.admission.cart_revision, turn.payload)
+                or not origin.created <= d.now() < origin.created + PENDING_TTL
+            ):
+                return False
+            issued_at = origin.created
+        question = LiteralLimitQuestion(
+            actor=self.user.id, cart=self.admission.cart, revision=self.admission.cart_revision,
+            scope_key=self.admission.key, generation=self.admission.generation,
+            issued_at=issued_at, expires_at=issued_at + PENDING_TTL, requested_field=field, origin=turn,
+        )
+        self.mem["literal_limit_question"] = question.model_dump(mode="json")
+        return True
+
+    def current_literal_limit(self, raw):
+        admission = self.admission
+        if self.literal_limit_turn() is None:
+            return None
+        try:
+            question = LiteralLimitQuestion.model_validate(raw)
+        except ValidationError:
+            return None
+        if (
+            (question.actor, question.cart, question.scope_key, question.generation, question.revision)
+            != (admission.owner, admission.cart, admission.key, admission.generation, admission.cart_revision)
+            or not question.issued_at <= d.now() < question.expires_at
+        ):
+            return None
+        proofs = [question.origin]
+        if question.scope_answer is not None:
+            proofs.append(question.scope_answer)
+        if proofs[-1].turn != admission.revision - 1:
+            return None
+        # Re-read the original completed, admitted request(s), not merely a
+        # value in memory. The payload includes the exact view/selection.
+        with d.transaction(False) as db:
+            for index, proof in enumerate(proofs):
+                payload = replay.hash_object(
+                    [proof.text, admission.cart] if admission.view_id is None
+                    else [proof.text, admission.cart, admission.view_id, None]
+                )
+                row = db.get(d.ChatRequest, proof.request)
+                if (
+                    payload != proof.payload or row is None or row.status != "done"
+                    or (row.owner, row.cart, row.chat_scope, row.generation, row.revision,
+                        row.cart_revision, row.payload_hash)
+                    != (question.actor, question.cart, question.scope_key, question.generation,
+                        proof.turn, question.revision, payload)
+                    or not question.issued_at <= row.created < question.expires_at
+                    or (index == 0 and (question.issued_at != row.created
+                        or question.expires_at != row.created + PENDING_TTL))
+                ):
+                    return None
+        return question
+
+    def resume_literal_limit(self, raw):
+        stale = result("No current order-limit question. Specify the exact order limit again.", "clarify")
+        question = self.current_literal_limit(raw)
+        if question is None:
+            return stale
+        command, scope, change, amount = self.literal_limit_claims(question.origin.text)
+        if not command or change is None:
+            return stale
+        if question.scope_answer is not None:
+            previous_command, previous_scope, previous_change, previous_amount = self.literal_limit_claims(question.scope_answer.text)
+            if scope is not None or previous_command or previous_scope != "order_hard_cap" or previous_change is not None or previous_amount is not None:
+                return stale
+            scope = previous_scope
+        new_command, new_scope, new_change, new_amount = self.literal_limit_claims(self.text)
+        if new_command or new_change is not None:
+            return stale
+        if question.requested_field == "scope":
+            if scope is not None or new_amount is not None:
+                return stale
+            if new_scope == "saved_profile":
+                return result("To change your saved budget for future orders, use Profile. I haven’t changed this order’s limit.", "clarify")
+            if new_scope != "order_hard_cap":
+                return stale
+            scope = new_scope
+            if amount is None:
+                # The only allowed progression is a literal scope-only
+                # answer followed by a literal amount; original TTL holds.
+                question = LiteralLimitQuestion.model_validate({
+                    **question.model_dump(mode="python"), "requested_field": "amount",
+                    "scope_answer": self.literal_limit_turn(),
+                })
+                self.mem["literal_limit_question"] = question.model_dump(mode="json")
+                return result("What is the exact rupee limit for this order? Reply with the amount.", "clarify")
+        elif question.requested_field == "amount":
+            if scope != "order_hard_cap" or amount is not None or new_scope is not None or new_amount is None:
+                return stale
+            amount = new_amount
+        if scope != "order_hard_cap" or amount is None:
+            return stale
+        return scope, change, amount
 
     async def clear_personal(self, pending):
         from .commerce import clear_personal_lines
