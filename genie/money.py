@@ -85,17 +85,52 @@ _OTHER_UNITS = (
 _TIME_AFTER = re.compile(rf"\s*(?:{_OTHER_UNITS})\b")
 _NON_MONEY_BEFORE = re.compile(rf"\b(?:{_OTHER_UNITS}|eta|delivery time)\s*$")
 _DURATION_BEFORE = re.compile(r"\b\d+\s*(?:mins?|minutes?|मिनट)\s*$")
+# A plural food subject can be generic or cuisine/diet-qualified. Its
+# following bare comparator is a rupee filter, not a dish-count filter.
+# Keep the grammar bounded to actual food qualifiers and read verbs; a
+# count/number/quantity/unit phrase is never a browsing subject.
+_FOOD_QUALIFIER = (
+    r"(?:chinese|south indian|north indian|street food|seafood|biryani|desserts?|"
+    r"healthy|vegetarian|veg|non[ -]?veg(?:etarian)?|eggetarian|jain|vegan|"
+    r"spicy|mild|tasty|delicious|popular|cheap|affordable|sweet|savoury|savory)"
+)
+_READ_COUNT = r"(?:[1-9]\d?|one|two|three|four|five|ek|do|teen|chaar)"
 _GENERIC_READ_PRICE_SUBJECT = re.compile(
-    r"^(?:(?:please|now)\s+)?(?:show|find|list|suggest|recommend)\s+"
-    r"(?:(?:me|us)\s+)?(?:(?:some|any|available)\s+)?(?:dishes|items)\s*$"
+    r"^(?:(?:hi|hello|hey|namaste)[,!.]?\s+)?(?:(?:please|now)\s+)?"
+    r"(?:(?:can|could|would|may)\s+(?:you|i|we)\s+)?"
+    r"(?:show|find|list|suggest|recommend|get|have)\s+"
+    r"(?:(?:me|us)\s+)?(?:(?:some|any|all|available)\s+)?"
+    rf"(?:{_READ_COUNT}\s+)?(?:dishes|items)\s*$"
+)
+_QUALIFIED_FOOD_PRICE_SUBJECT = re.compile(
+    rf"(?<!\w)(?:{_FOOD_QUALIFIER}\s+){{1,4}}(?:dishes|items)\s*$"
+)
+_COUNT_SUBJECT_CUE = re.compile(
+    r"\b(?:(?:total\s+)?(?:number|count|quantity)\s+of\b|how\s+many\b)"
+)
+_COUNT_CLAUSE_BREAK = re.compile(
+    r"[,;.!?।]|\b(?:and|but|then)\s+(?=(?:please\s+)?(?:show|find|list|suggest|recommend)\b)"
 )
 
 
 def _non_money_before(before):
-    # In a complete explicit read topic, 'show me dishes under 500' is
-    # a price query, not a request for fewer than 500 dishes. Keep actual
-    # quantity phrases (e.g. 'quantity under 2') on the non-money path.
-    return bool(_NON_MONEY_BEFORE.search(before) and not _GENERIC_READ_PRICE_SUBJECT.fullmatch(before.strip()))
+    # Inspect the local culinary noun phrase, not an arbitrary fixed tail
+    # or a list of conversational introductions. A greeting, modal request,
+    # or negated action does not change the numeric role of "Chinese dishes
+    # under 400". Explicit count/quantity phrases remain non-money. This
+    # parser never grants add/order authority; action polarity is separate.
+    if not _NON_MONEY_BEFORE.search(before):
+        return False
+    if _GENERIC_READ_PRICE_SUBJECT.fullmatch(before.strip()):
+        return False
+    qualified = _QUALIFIED_FOOD_PRICE_SUBJECT.search(before)
+    if qualified is None:
+        return True
+    # A count head can govern the culinary noun across modifiers such as
+    # "number of available/very tasty Chinese dishes". A separate authored
+    # browse clause begins a different numeric role.
+    count_head = _COUNT_CLAUSE_BREAK.split(before[:qualified.start()])[-1]
+    return bool(_COUNT_SUBJECT_CUE.search(count_head))
 _UNIT_SCOPE = re.compile(
     r"\b(?:per\s+(?:item|person|serving|portion|dish|piece|plate|head)|each|apiece)\b"
 )
@@ -219,7 +254,7 @@ def _unresolved_comparison(subject, spans):
                 continue
             if not _OTHER_OPERAND.match(after):
                 return True
-        if _non_money_before(before) or _OTHER_OPERAND.match(after):
+        if _non_money_before(remainder[:match.start()]) or _OTHER_OPERAND.match(after):
             continue
         if cue in {"price range", "budget"} and re.match(r"\s*\x00", after):
             continue
@@ -565,7 +600,7 @@ def parse_money(text: str) -> MoneyParse:
         )
 
     def non_money(match):
-        before = subject[max(0, match.start() - 35) : match.start()]
+        before = subject[:match.start()]
         fragment = match.group()
         return not _CURRENCY_RE.search(fragment) and (
             _TIME_AFTER.match(subject[match.end() :])
