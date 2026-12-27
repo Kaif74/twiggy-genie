@@ -112,3 +112,11 @@ def split_venue(phrase, restaurants):
                 return dish, None, False
             return dish, ids[0], True
     return phrase, None, True
+
+
+def multi_target_replacement(phrase, dishes, restaurants):
+    """Deny unresolved replacement lists, not literal known dish labels."""
+    if not re.search(r"\b(?:and|aur|plus|then)\b|[;&+]|और|तथा", phrase):
+        return False
+    target, _, valid = split_venue(phrase, restaurants)
+    return not (valid and exact_dish_ids(target, dishes))
