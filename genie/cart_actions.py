@@ -45,6 +45,12 @@ class ChoiceReference:
     index: int | None = None
     requires_two: bool = False
     shared: bool = False
+    # Explicit natural selection count; None inherits the displayed count.
+    quantity: int | None = None
+    requires_unique: bool = False
+    visible_only: bool = False
+    read_only: bool = False
+    ambiguous: bool = False
 
 
 @dataclass(frozen=True)
@@ -173,6 +179,147 @@ def choice_reference(text):
         index = {"first": 0, "second": 1, "third": 2, "last": -1, "latter": 1}[ordinal[1]]
         return ChoiceReference(index=index, requires_two=ordinal[1] == "latter")
     return None
+
+
+# The runtime's richer grammar is kept separate from choice_reference, used
+# by the pure compiler. These forms consume the *entire* explicit command;
+# never treat an arbitrary prefix/suffix or provider intent as write authority.
+_SELECT_AMOUNT = r"(?:\d+|" + "|".join(_WORD_NUMBERS) + r"|ek|do|teen|एक|दो|तीन)"
+_SELECT_ORDINAL = {
+    "first": 0, "second": 1, "third": 2, "last": -1, "latter": 1,
+    "pehla": 0, "pahla": 0, "dusra": 1, "doosra": 1, "teesra": 2,
+    "पहला": 0, "दूसरा": 1, "तीसरा": 2,
+}
+_ORDINAL_WORD = r"(?:" + "|".join(_SELECT_ORDINAL) + r")"
+_SELECT_PREFIX = r"(?:(?:yes|yeah|yep|haan|ha|हाँ|हां)[,]?\s+)?" + _POLITE
+_SELECT_SUFFIX = r"(?: please)?"
+_SELECT_PRONOUN = r"(?:it|this|that|this one|that one|of these|of those|of this|of that|of them)"
+_SELECT_NUMBERS = {"ek": 1, "do": 2, "teen": 3, "एक": 1, "दो": 2, "तीन": 3}
+
+
+def _select_amount(value):
+    if value in _SELECT_NUMBERS:
+        return _SELECT_NUMBERS[value]
+    return _amount(value)
+
+
+def visible_choice_reference(text, option_ids, dishes, restaurants):
+    """Resolve bounded text against the actual current result IDs only.
+
+    A simple new named order for a dish not in the shown set remains the
+    legacy discover path; explicit references (of these/first/etc.) never
+    fall through to a fresh search. The returned reference is not authority:
+    the caller must still validate its origin, revision, policy and menu.
+    """
+    s = subject(text)
+    legacy = choice_reference(s)
+    if legacy is not None:
+        # Historical explicit current-first shortcut (also used by the
+        # competition evaluator). Quantity-bearing deictic phrases below
+        # require a unique result; existing exact/ordinal/shortcut semantics
+        # remain unchanged and still require current scoped evidence.
+        return legacy
+    # Avoid creating a new write language by accepting negative/conditional/
+    # quoted commands. The fullmatches below also reject unconsumed text.
+    if negative_action(s) or re.search(r"\b(?:don't|do not|never|not|if|unless|suppose|what if)\b", s):
+        return None
+
+    def ordinal(word, quantity=None, read_only=False):
+        return ChoiceReference(
+            index=_SELECT_ORDINAL[word], requires_two=word == "latter",
+            quantity=quantity, visible_only=True, read_only=read_only,
+        )
+
+    read = re.fullmatch(
+        r"(?:show(?: me)?|tell me about|how much is|what is)\s+(?:the\s+)?"
+        r"(?P<ord>" + _ORDINAL_WORD + r")\s+(?:one|option)" + _SELECT_SUFFIX, s,
+    )
+    if read:
+        return ordinal(read["ord"], read_only=True)
+    count_ord = re.fullmatch(
+        _SELECT_PREFIX + r"(?:add|order|get me)\s+(?P<qty>" + _SELECT_AMOUNT + r")\s+(?:of\s+)?"
+        r"(?:the\s+)?(?P<ord>" + _ORDINAL_WORD + r")\s+(?:one|option)" + _SELECT_SUFFIX, s,
+    )
+    if count_ord:
+        return ordinal(count_ord["ord"], _select_amount(count_ord["qty"]))
+    hindi_ord = re.fullmatch(
+        _SELECT_PREFIX + r"(?P<ord>" + _ORDINAL_WORD + r")\s+(?:wala|waala|वाला)\s+"
+        r"(?:(?P<qty>" + _SELECT_AMOUNT + r")\s+)?"
+        r"(?:add\s*(?:kar\s*do|karo|kar\s*dena)?|जोड़\s*दो|जोड़ो|कर\s*दो|kar\s*do)" + _SELECT_SUFFIX, s,
+    )
+    if hindi_ord:
+        return ordinal(hindi_ord["ord"], _select_amount(hindi_ord["qty"]) if hindi_ord["qty"] else None)
+    pronoun = re.fullmatch(
+        _SELECT_PREFIX + r"(?:add|order|get me)\s+(?P<qty>" + _SELECT_AMOUNT + r")\s+"
+        + _SELECT_PRONOUN + _SELECT_SUFFIX, s,
+    )
+    if pronoun:
+        return ChoiceReference(
+            index=0, requires_unique=True, visible_only=True,
+            quantity=_select_amount(pronoun["qty"]) if pronoun["qty"] else None,
+        )
+    # Deliberate exact code with an explicit count is not a ranked browse.
+    exact = re.fullmatch(
+        _SELECT_PREFIX + r"(?:add|order|get me)\s+(?P<qty>" + _SELECT_AMOUNT + r")\s+(?:of\s+)?"
+        r"(?P<did>d\d{4})" + _SELECT_SUFFIX, s,
+    )
+    if exact:
+        return ChoiceReference(dish_id=exact["did"].upper(), quantity=_select_amount(exact["qty"]))
+
+    # Three natural named-selection forms. A name *before* "add" is accepted
+    # only when it names an actual currently displayed dish, not merely
+    # because the utterance contains an action verb.
+    post = re.fullmatch(
+        r"(?P<name>.+?)\s+add\s+(?P<qty>" + _SELECT_AMOUNT + r")\s+"
+        r"(?:of these|of those|of this|of that|of them)" + _SELECT_SUFFIX, s,
+    )
+    hindi_post = re.fullmatch(
+        r"(?P<name>.+?)\s+(?:isko|ise|इसको|इसे)\s+(?P<qty>" + _SELECT_AMOUNT + r")"
+        r"\s+(?:add\s*(?:karo|kar\s*do)|जोड़\s*दो)" + _SELECT_SUFFIX, s,
+    )
+    hi = re.fullmatch(
+        r"(?:mujhe|मुझे)\s+(?:(?P<qty>" + _SELECT_AMOUNT + r")\s+)?"
+        r"(?P<name>.+?)\s+(?:chahiye|चाहिए)" + _SELECT_SUFFIX, s,
+    )
+    simple = re.fullmatch(
+        _SELECT_PREFIX + r"(?:(?:can|could|would|will) you\s+)?(?:add|order|get me)\s+"
+        r"(?:(?P<qty>" + _SELECT_AMOUNT + r")\s+(?:of\s+)?)?(?P<name>.+?)" + _SELECT_SUFFIX, s,
+    )
+    match = post or hindi_post or hi or simple
+    if not match:
+        return None
+    raw_name = match["name"].strip()
+    # Exact optional venue, not a fuzzy alias. No constraint/discourse words
+    # may be discarded from the customer's prompt.
+    venue = None
+    if m := re.fullmatch(r"(.+?)\s+(?:from|at)\s+(.+)", raw_name):
+        raw_name, raw_venue = m.groups()
+        venue = next((rid for rid, row in restaurants.items() if row["name"].casefold() == raw_venue), None)
+        if venue is None:
+            return None
+    target = norm(re.sub(r"^(?:a|an|the)\s+", "", raw_name))
+    if not target:
+        return None
+    # A known variant name matches the same variant only. Bare base names
+    # may match variants, but two current matches are not a ranking invitation.
+    matches = [
+        did for did in option_ids
+        if did in dishes
+        and (venue is None or dishes[did]["restaurant_id"] == venue)
+        and target in {norm(dishes[did]["name"]), norm(dishes[did]["name"].split("(")[0])}
+    ]
+    if len(matches) > 1:
+        return ChoiceReference(ambiguous=True, visible_only=True)
+    if len(matches) != 1:
+        # A postfix reference explicitly depends on the display. Never let
+        # it silently select from an unrelated catalogue or foreign tab.
+        if post or hindi_post:
+            return ChoiceReference(ambiguous=True, visible_only=True)
+        return None
+    return ChoiceReference(
+        dish_id=matches[0], visible_only=True,
+        quantity=_select_amount(match["qty"]) if match["qty"] else 1,
+    )
 
 
 _COMMAND = re.compile(
