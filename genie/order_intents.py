@@ -109,7 +109,11 @@ _ETA_FOLLOWUP = re.compile(
     r"(?:(?:iska|is\s+ka|uska|delivery)\s+)?kitn[aei]\s+(?:time|samay|der|waqt|minute[s]?)"
     r"(?:\s+(?:aur\s+)?(?:lageg[ai]|lageng[ei]|lagenge|baaki\s+hai))?|"
     r"(?:(?:इसमें|इसके लिए|इसको)\s+)?कितन[ाेी]\s+(?:समय|देर|टाइम|मिनट)"
-    r"(?:\s+(?:और\s+)?(?:लगेग[ाीे]|लगेंगे|बाकी\s+है))?)", re.IGNORECASE,
+    r"(?:\s+(?:और\s+)?(?:लगेग[ाीे]|लगेंगे|बाकी\s+है))?"
+    r"|kitn[aei]\s+(?:time|samay|der|waqt|minute[s]?)\s+(?:mein|me|men)\s+"
+    r"(?:aa\s*jaa?yeg[ai]|aa\s*jaeg[ai]|pahunch\s+jaa?yeg[ai])"
+    r"|कितन[ाेी]\s+(?:समय|देर|टाइम|मिनट)\s+में\s+"
+    r"(?:आ\s*जाएग[ाी]|पहुँच\s+जाएग[ाी]|पहुंच\s+जाएग[ाी]))", re.IGNORECASE,
 )
 _LOCATION_FOLLOWUP = re.compile(
     r"(?:where(?:'s|\s+is)\s+(?:it|that)|where\s+has\s+it\s+reached|"
