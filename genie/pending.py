@@ -275,9 +275,9 @@ def revoke_capability_digest(db, actor_id, cart, kind, digest):
         cart.challenge = {}
 
 
-def digest_scope_matches(db, actor_id, cart_id, kind, digest, chat_scope):
+def digest_scope_matches(db, actor_id, cart_id, kind, digest, chat_scope, *, require_issued=False):
     if chat_scope is None:
-        return True
+        return not require_issued
     scopes = set(db.scalars(
         d.select(d.ChatRequest.chat_scope)
         .join(d.ChatActionReceipt, d.ChatActionReceipt.request == d.ChatRequest.id)
@@ -290,7 +290,7 @@ def digest_scope_matches(db, actor_id, cart_id, kind, digest, chat_scope):
     # Legacy typed pending rows may predate receipt association. Never invent
     # their ownership. When exact issuance is recorded, it must belong only
     # to this view, including a quote promoted to its second stage.
-    return not scopes or scopes == {chat_scope}
+    return scopes == {chat_scope} or (not require_issued and not scopes)
 
 
 def revoke_chat_capability(db, user, cart_id, raw_pending, *, cart=None, chat_scope=None):
@@ -329,7 +329,7 @@ def revoke_chat_capability(db, user, cart_id, raw_pending, *, cart=None, chat_sc
         revoke_capability_digest(db, user.id, cart, capability_kind, digest)
 
 
-def checkout_capability_current(db, question, *, chat_scope=None):
+def checkout_capability_current(db, question, *, chat_scope=None, require_issued_scope=False):
     """A checkout token must belong to the exact scoped and displayed quote.
 
     Commerce validates the cart snapshot and redemption again under lock;
@@ -337,8 +337,39 @@ def checkout_capability_current(db, question, *, chat_scope=None):
     cart's otherwise valid token belonging to the same actor.
     """
     digest = d.digest(question.confirmation_id)
-    if not digest_scope_matches(db, question.actor, question.cart, "checkout", digest, chat_scope):
+    if not digest_scope_matches(
+        db, question.actor, question.cart, "checkout", digest, chat_scope,
+        require_issued=require_issued_scope,
+    ):
         return False
+    if require_issued_scope:
+        # Additional language is authorized only against the immediately
+        # preceding completed visible reply in this generation. An
+        # interrupted/older/tampered pending row cannot launder a receipt
+        # from a historical preview or a previous second-stage challenge.
+        chat = db.get(d.Chat, chat_scope)
+        if chat is None:
+            return False
+        operation, outcome = ("preview", "OK") if isinstance(question, CheckoutFirst) else (
+            "place", "SECOND_CONFIRMATION_REQUIRED",
+        )
+        issued = db.scalar(d.select(d.ChatActionReceipt.id).join(
+            d.ChatRequest, d.ChatActionReceipt.request == d.ChatRequest.id,
+        ).where(
+            d.ChatRequest.owner == question.actor,
+            d.ChatRequest.cart == question.cart,
+            d.ChatRequest.chat_scope == chat_scope,
+            d.ChatRequest.generation == chat.generation,
+            d.ChatRequest.revision == chat.revision - 1,
+            d.ChatRequest.cart_revision == question.revision,
+            d.ChatRequest.status == "done",
+            d.ChatActionReceipt.operation == operation,
+            d.ChatActionReceipt.outcome == outcome,
+            d.ChatActionReceipt.capability_kind == "checkout",
+            d.ChatActionReceipt.capability_hash == digest,
+        ).limit(1))
+        if issued is None:
+            return False
     quote = db.scalar(d.select(d.Preview).where(
         d.Preview.id == digest,
         d.Preview.owner == question.actor, d.Preview.cart == question.cart,
